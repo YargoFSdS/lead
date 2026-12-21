@@ -53,6 +53,22 @@ O texto da decisão não bastava para um implementador sem contexto; a spec fixo
 - **P1 → opção B.** A separação de segredos por serviço de D4 é desfeita: `api` e `worker` voltam a receber o `.env` inteiro (`env_file: .env`), e o validador de `Settings` não muda. Fica de D4 só a separação de redes (`db_api` e `db_worker`): o worker não alcança a API. `build_deps` não muda.
 - **P2, P3, P4:** adotadas as propostas da tabela acima (o `BudgetGate` converte `Decimal` em `str`; `bool` é recusado como valor de metadado; `outcome = "orphan"` fica como está).
 
+### Ajustes de segurança da revisão do núcleo (2026-12-21, decididos pelo orquestrador dentro do "sim" do dono)
+
+- `Settings`: `hide_input_in_errors=True`; `get_settings()` relança só os códigos; pepper de produção recusa `DEV_PEPPER`; checagens de segredo com `.strip()`; `allow_inf_nan=False`; `CRAWLER_USER_AGENT` sem caracteres de controle.
+- `tariffs`: provedor diferente de `fake` não pode ter tarifa zero; `on` do tipo `datetime` é recusado.
+- `logging`: `mask_text` também é aplicado à linha JSON final; padrões extras de telefone e CPF brasileiros (só para log, depois dos normativos); erro de formatação não sobe para quem loga.
+- `tests/conftest.py`: `TEST_DATABASE_URL` só aceita host local ou `postgres_test` e banco terminado em `_test`; a guarda de rede cobre `gethostbyname_ex`, `gethostbyaddr`, `getnameinfo` e recusa `enable_socket` e `allow_hosts` manuais.
+- `egress-rules.sh`: aplicação transacional por `iptables-restore --noflush`, cadeia por interface.
+
+### Avisos para as trilhas (sem mudança de spec agora)
+
+- **T3/T4:** `normalize_fqdn` aceita nomes que resolvem para rede interna (`127.0.0.1.nip.io`, `localtest.me`, `*.home.arpa`); a validação do IP resolvido e a fixação do IP no fetcher são a barreira. Sufixos privados da PSL (`github.io`, `wixsite.com`, `blogspot.com`): o registrável é a plataforma, então nenhuma corroboração de identidade pode se apoiar em `registrable_domain` nesses casos. Homógrafos (`xn--` com escrita mista) devem ser sinal para o matcher. Buscar sempre a partir do FQDN normalizado, nunca da URL bruta (`\@`, `\n`).
+- **T2/T5:** `strip_cpf` não pega CPF com espaços entre blocos, com zero à esquerda perdido (10 dígitos), colado a letras ou mascarado com `X`/`#`; rótulos `C.P.F.`, `CPF/MF`, `CPF nº` sobram. Reavaliar com dados reais.
+- **T8:** e-mail que começa com `-` e todo telefone E.164 (`+`) precisam da sanitização de fórmula no CSV. `+tag` e caracteres de largura total no e-mail não são dobrados: contornam a supressão por hash (decisão da spec, registrar no relatório da T8).
+- **T6:** o adaptador pago chama `report_usage` uma vez por requisição HTTP; `run_in_executor` não copia o contexto (usar `contextvars.copy_context().run`).
+- **app/main.py:** loggers com handler próprio e `propagate=False` (uvicorn) escapam do filtro do raiz; configurar o log do uvicorn para usar o raiz.
+
 ## Alternativas consideradas
 | Alternativa | Por que não |
 |---|---|
