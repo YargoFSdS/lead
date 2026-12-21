@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
 from app.core.hashing import value_hash
+from app.domain.constants import JOB_ITEM_LEASE_SECONDS
 from app.domain.enums import (
     CompanyDomainState,
     ContactOrigin,
@@ -24,6 +25,7 @@ from app.domain.enums import (
     EvidenceSourceType,
     ImportKind,
     JobStatus,
+    Step,
     SuppressionReason,
 )
 from app.domain.models import JobOptions
@@ -33,6 +35,7 @@ from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
+from app.repositories import job_items as items_repo
 from app.repositories import jobs as jobs_repo
 from app.repositories import provider_usage as usage_repo
 from app.repositories import suppression as suppression_repo
@@ -57,12 +60,14 @@ from tests.acceptance.conftest import (
     contact_type_of,
     decide_for,
     ensure_import,
+    find_item,
     propose_candidate,
     save_company_contact,
     save_site_contact,
     website_link,
 )
 from tests.conftest import TEST_NOW
+from tests.fixtures.cnpj import CnpjFactory
 
 scenarios("f0/repositorios.feature")
 
@@ -576,64 +581,142 @@ def _then_37(n: int, ctx: ScenarioState, db_session: AsyncSession, run: Callable
 
 
 @given(parsers.parse("um job em execução confirmado no banco com {n:d} itens {step} pendentes"))
-def _given_38(n: int, step: str) -> None:
-    raise NotImplementedError(
-        "F0-33: um job em execução confirmado no banco com {n:d} itens {step} pendentes"
-    )
+def _given_38(
+    n: int,
+    step: str,
+    ctx: ScenarioState,
+    committed_session_factory: Any,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    ctx.extra["factory"] = committed_session_factory
+
+    async def _setup() -> None:
+        async with committed_session_factory() as s:
+            import_id, _ = await imports_repo.create_import(
+                s,
+                kind=ImportKind.COMPANIES,
+                filename="cenario.csv",
+                sha256=hashlib.sha256(b"r19").hexdigest(),
+                now=clock.now(),
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("10"))
+            ctx.job_id, _ = await jobs_repo.create_job(s, data, now=clock.now())
+            await jobs_repo.set_job_status(s, ctx.job_id, JobStatus.RUNNING, now=clock.now())
+            company_ids = []
+            for _i in range(n):
+                company_id, _ = await companies_repo.upsert_company(
+                    s,
+                    CompanyUpsert(cnpj=cnpj_factory.numeric(), import_id=import_id),
+                    now=clock.now(),
+                )
+                company_ids.append(company_id)
+            await items_repo.enqueue_items(s, ctx.job_id, company_ids, Step[step], now=clock.now())
+            await s.commit()
+
+    run(_setup())
 
 
 @when(parsers.parse("dois workers reservam até {n:d} itens cada ao mesmo tempo"))
-def _when_39(n: int) -> None:
-    raise NotImplementedError("F0-33: dois workers reservam até {n:d} itens cada ao mesmo tempo")
+def _when_39(n: int, ctx: ScenarioState, run: Callable[..., Any], clock: FrozenClock) -> None:
+    factory = ctx.extra["factory"]
+    barrier = asyncio.Barrier(2)
+
+    async def _worker() -> list[Any]:
+        async with factory() as s:
+            await barrier.wait()
+            claimed = await items_repo.claim_items(s, now=clock.now(), limit=n, job_id=ctx.job_id)
+            await asyncio.sleep(0.05)  # segura as travas: o outro worker precisa pular os itens
+            await s.commit()
+            return claimed
+
+    async def _both() -> list[list[Any]]:
+        return list(await asyncio.gather(_worker(), _worker()))
+
+    ctx.extra["batches"] = run(_both())
 
 
 @then(parsers.parse("os dois workers juntos reservaram {n:d} itens distintos"))
-def _then_40(n: int) -> None:
-    raise NotImplementedError("F0-33: os dois workers juntos reservaram {n:d} itens distintos")
+def _then_40(n: int, ctx: ScenarioState) -> None:
+    ids = [c.id for batch in ctx.extra["batches"] for c in batch]
+    assert len(set(ids)) == n
 
 
 @then(parsers.parse("nenhum item foi reservado pelos dois"))
-def _then_41() -> None:
-    raise NotImplementedError("F0-33: nenhum item foi reservado pelos dois")
+def _then_41(ctx: ScenarioState) -> None:
+    first, second = ({c.id for c in batch} for batch in ctx.extra["batches"])
+    assert not first & second
 
 
 @when(parsers.parse("um worker reserva até {n:d} itens"))
-def _when_42(n: int) -> None:
-    raise NotImplementedError("F0-33: um worker reserva até {n:d} itens")
+def _when_42(
+    n: int,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.result = run(items_repo.claim_items(db_session, now=clock.now(), limit=n))
 
 
 @then(parsers.parse('o item {step} da empresa "{nome}" foi reservado de novo'))
-def _then_43(step: str, nome: str) -> None:
-    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" foi reservado de novo')
+def _then_43(step: str, nome: str, ctx: ScenarioState) -> None:
+    assert [(c.company_id, c.step) for c in ctx.result] == [(ctx.companies[nome], Step[step])]
 
 
 @then(parsers.parse('o item {step} da empresa "{nome}" tem {n:d} tentativas'))
-def _then_44(step: str, nome: str, n: int) -> None:
-    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" tem {n:d} tentativas')
+def _then_44(
+    step: str,
+    nome: str,
+    n: int,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    item = find_item(ctx, nome, step, db_session, run)
+    assert item is not None
+    assert item.attempt_count == n
 
 
 @then(parsers.parse("nenhum item foi reservado"))
-def _then_45() -> None:
-    raise NotImplementedError("F0-33: nenhum item foi reservado")
+def _then_45(ctx: ScenarioState) -> None:
+    assert ctx.result == []
 
 
 @given(
     parsers.parse('o item {step} da empresa "{nome}" já foi reservado {n:d} vezes e a posse venceu')
 )
-def _given_46(step: str, nome: str, n: int) -> None:
-    raise NotImplementedError(
-        'F0-33: o item {step} da empresa "{nome}" já foi reservado {n:d} vezes e a posse venceu'
+def _given_46(
+    step: str,
+    nome: str,
+    n: int,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    run(
+        items_repo.enqueue_items(
+            db_session, ctx.job_id, [ctx.companies[nome]], Step[step], now=clock.now()
+        )
     )
+    for _ in range(n):
+        claimed = run(items_repo.claim_items(db_session, now=clock.now(), limit=1))
+        assert len(claimed) == 1
+        clock.advance(timedelta(seconds=JOB_ITEM_LEASE_SECONDS + 1))
 
 
 @when(parsers.parse("as posses esgotadas são encerradas"))
-def _when_47() -> None:
-    raise NotImplementedError("F0-33: as posses esgotadas são encerradas")
+def _when_47(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    ctx.result = run(items_repo.fail_exhausted_leases(db_session, now=clock.now()))
 
 
 @then(parsers.parse("o worker reservou {n:d} item"))
-def _then_48(n: int) -> None:
-    raise NotImplementedError("F0-33: o worker reservou {n:d} item")
+def _then_48(n: int, ctx: ScenarioState) -> None:
+    assert len(ctx.result) == n
 
 
 @when(

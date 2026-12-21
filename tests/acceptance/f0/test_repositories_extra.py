@@ -16,7 +16,11 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.hashing import value_hash
-from app.domain.constants import REJECTED_REPORT_MAX_ENTRIES
+from app.domain.constants import (
+    JOB_ITEM_LEASE_SECONDS,
+    REJECTED_REPORT_MAX_ENTRIES,
+    STEP_PRIORITY,
+)
 from app.domain.enums import (
     CompanyDomainState,
     ContactOrigin,
@@ -34,12 +38,14 @@ from app.domain.enums import (
     EvidenceSourceType,
     ImportKind,
     ImportStatus,
+    JobItemStatus,
     JobStatus,
     MxStatus,
     PhoneCheckStatus,
     PhoneLineType,
     RegistryStatus,
     SharedReason,
+    Step,
     SuppressionReason,
 )
 from app.domain.models import JobOptions
@@ -49,6 +55,7 @@ from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
+from app.repositories import job_items as items_repo
 from app.repositories import jobs as jobs_repo
 from app.repositories import provider_usage as usage_repo
 from app.repositories import registry as registry_repo
@@ -62,6 +69,7 @@ from app.repositories.models import (
     DomainRow,
     EvidenceRow,
     ImportRow,
+    JobItemRow,
     JobRow,
     ProviderUsageRow,
     SuppressionRow,
@@ -1823,3 +1831,270 @@ def test_reserva_concorrente_nao_passa_do_limite(
 
 async def _gather(*aws: Any) -> list[Any]:
     return list(await asyncio.gather(*aws))
+
+
+# ---------- fila de itens (R19) ----------
+
+
+def _companies(
+    run: Callable[..., Any], s: AsyncSession, n: int, import_id: uuid.UUID, seed: int = 7
+) -> list[uuid.UUID]:
+    factory = CnpjFactory(seed)
+    ids = []
+    for _ in range(n):
+        company_id, _ = run(
+            companies_repo.upsert_company(
+                s, CompanyUpsert(cnpj=factory.numeric(), import_id=import_id), now=TEST_NOW
+            )
+        )
+        ids.append(company_id)
+    return ids
+
+
+def _queue(
+    run: Callable[..., Any], s: AsyncSession, n: int = 1, status: JobStatus = JobStatus.RUNNING
+) -> tuple[uuid.UUID, list[uuid.UUID]]:
+    job_id = _job(run, s)
+    import_id = _get_job(run, s, job_id).import_id
+    run(jobs_repo.set_job_status(s, job_id, status, now=TEST_NOW))
+    return job_id, _companies(run, s, n, import_id)
+
+
+def _item(
+    run: Callable[..., Any], s: AsyncSession, job_id: uuid.UUID, company_id: uuid.UUID, step: Step
+) -> JobItemRow:
+    run(s.flush())
+    s.expire_all()
+    row = run(
+        s.scalar(
+            select(JobItemRow).where(
+                JobItemRow.job_id == job_id,
+                JobItemRow.company_id == company_id,
+                JobItemRow.step == step,
+            )
+        )
+    )
+    assert row is not None
+    return cast(JobItemRow, row)
+
+
+def test_enqueue_items_idempotente_e_com_prioridade(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 2)
+    assert (
+        run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+        == 2
+    )
+    assert (
+        run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+        == 0
+    )
+    assert run(items_repo.enqueue_items(db_session, job_id, [], Step.REGISTRY, now=TEST_NOW)) == 0
+    row = _item(run, db_session, job_id, companies[0], Step.REGISTRY)
+    assert row.status == JobItemStatus.PENDING
+    assert row.priority == STEP_PRIORITY[Step.REGISTRY]
+    assert row.attempt_count == 0
+    assert row.created_at == TEST_NOW
+
+
+def test_claim_items_ordena_por_prioridade_e_seq(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 3)
+    run(
+        items_repo.enqueue_items(
+            db_session, job_id, [companies[2], companies[0]], Step.REGISTRY, now=TEST_NOW
+        )
+    )
+    run(
+        items_repo.enqueue_items(
+            db_session, job_id, [companies[1]], Step.VALIDATE_FREE, now=TEST_NOW
+        )
+    )
+    claimed = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10))
+    assert [(c.company_id, c.step) for c in claimed] == [
+        (companies[1], Step.VALIDATE_FREE),
+        (companies[2], Step.REGISTRY),
+        (companies[0], Step.REGISTRY),
+    ]
+    first = claimed[0]
+    assert first.attempt == 1
+    assert first.locked_until == TEST_NOW + timedelta(seconds=JOB_ITEM_LEASE_SECONDS)
+    assert first.options == JobOptions()
+    assert first.job_id == job_id
+    row = _item(run, db_session, job_id, companies[1], Step.VALIDATE_FREE)
+    assert row.status == JobItemStatus.RUNNING
+    assert row.locked_until == first.locked_until
+    assert row.attempt_count == 1
+    assert run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10)) == []
+
+
+def test_claim_items_respeita_limit(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, companies = _queue(run, db_session, 3)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    claimed = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=2))
+    assert [c.company_id for c in claimed] == companies[:2]
+
+
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.CANCELLED, JobStatus.COMPLETED])
+def test_claim_items_ignora_job_fora_de_running_e_paused(
+    db_session: AsyncSession, run: Callable[..., Any], status: JobStatus
+) -> None:
+    job_id, companies = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    run(jobs_repo.set_job_status(db_session, job_id, status, now=TEST_NOW))
+    assert run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10)) == []
+
+
+def test_claim_items_filtra_por_job(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_a, companies_a = _queue(run, db_session, 1)
+    job_b, companies_b = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_a, companies_a, Step.REGISTRY, now=TEST_NOW))
+    run(items_repo.enqueue_items(db_session, job_b, companies_b, Step.REGISTRY, now=TEST_NOW))
+    claimed = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10, job_id=job_b))
+    assert [c.job_id for c in claimed] == [job_b]
+
+
+def test_claim_items_etapa_paga(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, companies = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.DOMAIN_PAID, now=TEST_NOW))
+    assert run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10, allow_paid=False)) == []
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.PAUSED_BUDGET, now=TEST_NOW))
+    assert run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10)) == []
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.RUNNING, now=TEST_NOW))
+    assert len(run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10))) == 1
+
+
+def test_claim_items_etapa_gratuita_em_job_pausado(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 1, JobStatus.PAUSED_BUDGET)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    assert len(run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10))) == 1
+
+
+def test_claim_items_retry_futuro_nao_sai(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    retry_at = TEST_NOW + timedelta(seconds=60)
+    run(db_session.execute(update(JobItemRow).values(next_retry_at=retry_at)))
+    assert run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10)) == []
+    assert len(run(items_repo.claim_items(db_session, now=retry_at, limit=10))) == 1
+
+
+def test_claim_items_posse_vencida_volta_com_attempt_2_ate_o_limite(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    lease = timedelta(seconds=10)
+    now = TEST_NOW
+    attempts = []
+    for _ in range(4):
+        claimed = run(items_repo.claim_items(db_session, now=now, limit=1, lease_seconds=10))
+        attempts.extend(c.attempt for c in claimed)
+        assert run(items_repo.claim_items(db_session, now=now, limit=1)) == []  # dentro da posse
+        now += lease + timedelta(seconds=1)
+    assert attempts == [1, 2, 3]  # a 4a reserva é recusada: tentativas esgotadas
+
+
+def test_extend_lease_devolve_token_novo_e_o_antigo_morre(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    (old,) = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=1))
+    later = TEST_NOW + timedelta(seconds=100)
+    new = run(items_repo.extend_lease(db_session, old, now=later, lease_seconds=500))
+    assert new is not None
+    assert new.locked_until == later + timedelta(seconds=500)
+    assert (new.id, new.attempt, new.options) == (old.id, old.attempt, old.options)
+    assert run(items_repo.extend_lease(db_session, old, now=later)) is None
+    assert run(items_repo.extend_lease(db_session, new, now=later)) is not None
+
+
+def test_fail_exhausted_leases(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, companies = _queue(run, db_session, 2)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    now = TEST_NOW
+    for _ in range(3):
+        run(items_repo.claim_items(db_session, now=now, limit=1, lease_seconds=10))
+        now += timedelta(seconds=11)
+    # item 0 esgotado e vencido; item 1 ainda PENDING
+    assert run(items_repo.fail_exhausted_leases(db_session, now=TEST_NOW)) == []
+    failed = run(items_repo.fail_exhausted_leases(db_session, now=now))
+    assert [(f.company_id, f.attempt) for f in failed] == [(companies[0], 3)]
+    assert failed[0].locked_until == now - timedelta(seconds=11) + timedelta(seconds=10)
+    row = _item(run, db_session, job_id, companies[0], Step.REGISTRY)
+    assert (row.status, row.error_code, row.locked_until) == (
+        JobItemStatus.FAILED,
+        "WORKER_MAX_ATTEMPTS_EXCEEDED",
+        None,
+    )
+    assert (
+        _item(run, db_session, job_id, companies[1], Step.REGISTRY).status == JobItemStatus.PENDING
+    )
+    assert run(items_repo.fail_exhausted_leases(db_session, now=now)) == []
+
+
+def test_contagens_da_fila(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, companies = _queue(run, db_session, 2)
+    assert run(items_repo.count_items_by_status(db_session, job_id)) == {}
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    run(items_repo.enqueue_items(db_session, job_id, companies[:1], Step.DOMAIN_FREE, now=TEST_NOW))
+    run(items_repo.claim_items(db_session, now=TEST_NOW, limit=1))  # DOMAIN_FREE, prioridade maior
+    assert run(items_repo.count_items_by_status(db_session, job_id)) == {
+        JobItemStatus.PENDING: 2,
+        JobItemStatus.RUNNING: 1,
+    }
+    assert run(items_repo.count_items_by_step_status(db_session, job_id)) == {
+        (Step.REGISTRY, JobItemStatus.PENDING): 2,
+        (Step.DOMAIN_FREE, JobItemStatus.RUNNING): 1,
+    }
+    assert run(items_repo.count_pending(db_session, job_id, Step.REGISTRY)) == 2
+    assert run(items_repo.count_pending(db_session, job_id, Step.DOMAIN_FREE)) == 0
+
+
+def test_claim_concorrente_nunca_entrega_o_mesmo_item(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    async def _setup() -> uuid.UUID:
+        async with committed_session_factory() as s:
+            import_id, _ = await imports_repo.create_import(
+                s, kind=ImportKind.COMPANIES, filename="a.csv", sha256=SHA, now=TEST_NOW
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("1"))
+            job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+            await jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW)
+            factory = CnpjFactory(11)
+            ids = []
+            for _ in range(10):
+                company_id, _ = await companies_repo.upsert_company(
+                    s, CompanyUpsert(cnpj=factory.numeric(), import_id=import_id), now=TEST_NOW
+                )
+                ids.append(company_id)
+            await items_repo.enqueue_items(s, job_id, ids, Step.REGISTRY, now=TEST_NOW)
+            await s.commit()
+            return cast(uuid.UUID, job_id)
+
+    job_id = run(_setup())
+    barrier = asyncio.Barrier(3)
+
+    async def _worker() -> list[uuid.UUID]:
+        async with committed_session_factory() as s:
+            await barrier.wait()
+            claimed = await items_repo.claim_items(s, now=TEST_NOW, limit=6, job_id=job_id)
+            await asyncio.sleep(0.1)  # as travas seguem presas; os outros precisam pular
+            await s.commit()
+            return [c.id for c in claimed]
+
+    async def _three() -> list[list[uuid.UUID]]:
+        return list(await asyncio.gather(_worker(), _worker(), _worker()))
+
+    batches = run(_three())
+    all_ids = [i for batch in batches for i in batch]
+    assert len(all_ids) == len(set(all_ids)) == 10
+    assert sorted(len(b) for b in batches) == [0, 4, 6]

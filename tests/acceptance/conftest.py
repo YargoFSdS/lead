@@ -27,9 +27,11 @@ from app.domain.enums import (
     Eligibility,
     EmailDomainKind,
     ImportKind,
+    JobItemStatus,
     JobStatus,
     RegistryStatus,
     SharedReason,
+    Step,
     SuppressionReason,
 )
 from app.domain.models import JobOptions
@@ -38,10 +40,11 @@ from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import imports as imports_repo
+from app.repositories import job_items as items_repo
 from app.repositories import jobs as jobs_repo
 from app.repositories import registry as registry_repo
 from app.repositories import suppression as suppression_repo
-from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow
+from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow, JobItemRow
 from app.repositories.types import (
     ContactUpsert,
     JobCreate,
@@ -440,16 +443,68 @@ def _given_20(
     run(jobs_repo.set_job_status(db_session, ctx.job_id, JobStatus[status], now=clock.now()))
 
 
+def find_item(
+    ctx: ScenarioState,
+    nome: str,
+    step: str,
+    session: AsyncSession,
+    run: Callable[..., Any],
+) -> JobItemRow | None:
+    """Relê do banco o item `(job, empresa, etapa)` do cenário (ou `None`)."""
+    run(session.flush())
+    session.expire_all()
+    row = run(
+        session.scalar(
+            select(JobItemRow).where(
+                JobItemRow.job_id == ctx.job_id,
+                JobItemRow.company_id == ctx.companies[nome],
+                JobItemRow.step == Step[step],
+            )
+        )
+    )
+    return row  # type: ignore[no-any-return]
+
+
 @given(parsers.parse('o item {step} da empresa "{nome}" está pendente'))
-def _given_21(step: str, nome: str) -> None:
-    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" está pendente')
+def _given_21(
+    step: str,
+    nome: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    run(
+        items_repo.enqueue_items(
+            db_session, ctx.job_id, [ctx.companies[nome]], Step[step], now=clock.now()
+        )
+    )
 
 
 @given(parsers.parse('o item {step} da empresa "{nome}" foi reservado com posse de {n:d} segundos'))
-def _given_22(step: str, nome: str, n: int) -> None:
-    raise NotImplementedError(
-        'F0-33: o item {step} da empresa "{nome}" foi reservado com posse de {n:d} segundos'
+def _given_22(
+    step: str,
+    nome: str,
+    n: int,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    company_id = ctx.companies[nome]
+    if find_item(ctx, nome, step, db_session, run) is None:
+        run(
+            items_repo.enqueue_items(
+                db_session, ctx.job_id, [company_id], Step[step], now=clock.now()
+            )
+        )
+    claimed = run(
+        items_repo.claim_items(
+            db_session, now=clock.now(), limit=1, job_id=ctx.job_id, lease_seconds=n
+        )
     )
+    assert [(c.company_id, c.step) for c in claimed] == [(company_id, Step[step])]
+    ctx.extra["claimed"] = claimed[0]
 
 
 @given(parsers.parse('o orçamento disponível é de "{valor}" dólares'))
@@ -722,8 +777,14 @@ def _then_57(ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., An
 
 
 @then(parsers.parse("o job tem {n:d} itens no total"))
-def _then_58(n: int) -> None:
-    raise NotImplementedError("F0-33: o job tem {n:d} itens no total")
+def _then_58(n: int, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    run(db_session.flush())
+    total = run(
+        db_session.scalar(
+            select(func.count()).select_from(JobItemRow).where(JobItemRow.job_id == ctx.job_id)
+        )
+    )
+    assert total == n
 
 
 @then(parsers.parse('o contador "{chave}" do job vale {n:d}'))
@@ -738,18 +799,38 @@ def _then_59(
 
 
 @then(parsers.parse('o item {step} da empresa "{nome}" fica {status}'))
-def _then_60(step: str, nome: str, status: str) -> None:
-    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" fica {status}')
+def _then_60(
+    step: str,
+    nome: str,
+    status: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    item = find_item(ctx, nome, step, db_session, run)
+    assert item is not None
+    assert item.status == JobItemStatus[status]
 
 
 @then(parsers.parse('o item {step} da empresa "{nome}" tem o erro "{codigo}"'))
-def _then_61(step: str, nome: str, codigo: str) -> None:
-    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" tem o erro "{codigo}"')
+def _then_61(
+    step: str,
+    nome: str,
+    codigo: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    item = find_item(ctx, nome, step, db_session, run)
+    assert item is not None
+    assert item.error_code == codigo
 
 
 @then(parsers.parse('a empresa "{nome}" não tem item {step}'))
-def _then_62(nome: str, step: str) -> None:
-    raise NotImplementedError('F0-33: a empresa "{nome}" não tem item {step}')
+def _then_62(
+    nome: str, step: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert find_item(ctx, nome, step, db_session, run) is None
 
 
 @then(parsers.parse("o worker processou {n:d} itens nesta rodada"))
