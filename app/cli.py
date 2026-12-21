@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib
 import re
 import sys
 from collections.abc import Sequence
@@ -12,19 +11,12 @@ from pathlib import Path
 
 from app.core.errors import AppError
 from app.core.logging import configure_logging
-from app.domain.deps import Deps
 from app.services.domain_discovery.evaluation import evaluate_domains
 from app.services.ingestion.importer import import_companies
 from app.services.registry.loader import load_registry
+from app.wiring import build_deps
 
 _SNAPSHOT = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
-
-
-def build_deps() -> Deps:
-    # Import tardio: `app.wiring` é da F0-40; os testes trocam este nome por fakes.
-    wiring = importlib.import_module("app.wiring")
-    deps: Deps = wiring.build_deps()
-    return deps
 
 
 def _snapshot(valor: str) -> str:

@@ -10,6 +10,7 @@ import os
 import socket
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -32,11 +33,27 @@ from sqlalchemy.pool import NullPool
 from app.core.clock import FrozenClock
 from app.core.logging import JsonFormatter, RedactingFilter
 from app.core.settings import Settings
-from app.domain.enums import ImportKind
+from app.core.tariffs import Tariffs, load_tariffs
+from app.domain.deps import Deps
+from app.domain.enums import ImportKind, Step
+from app.domain.ports import StepHandler
+from app.providers.fakes import (
+    FakeBudgetGate,
+    FakeCompanyMatcher,
+    FakeContactClassifier,
+    FakeDnsResolver,
+    FakeEmailVerifier,
+    FakePageFetcher,
+    FakeRateLimits,
+    FakeReviewApplier,
+    FakeSearchProvider,
+    FakeSuppressionChecker,
+)
 from app.repositories import companies as companies_repo
 from app.repositories import imports as imports_repo
 from app.repositories.models import Base, CompanyRow
 from app.repositories.types import CompanyUpsert
+from app.wiring import build_handlers
 from tests.fixtures.cnpj import CnpjFactory
 
 T = TypeVar("T")
@@ -255,6 +272,72 @@ def settings() -> Settings:
         suppression_pepper="test-pepper",
         crawler_user_agent="LeadIntelligenceBR-Test/0.1",
     )
+
+
+@dataclass
+class Fakes:
+    search: FakeSearchProvider
+    matcher: FakeCompanyMatcher
+    email_verifier: FakeEmailVerifier
+    fetcher: FakePageFetcher
+    dns: FakeDnsResolver
+    classifier: FakeContactClassifier
+    suppression: FakeSuppressionChecker
+    budget: FakeBudgetGate
+    rate_limits: FakeRateLimits
+    review_applier: FakeReviewApplier
+
+
+@pytest.fixture(scope="session")
+def tariffs() -> Tariffs:
+    return load_tariffs()
+
+
+@pytest.fixture
+def fakes(tariffs: Tariffs, clock: FrozenClock) -> Fakes:
+    return Fakes(
+        search=FakeSearchProvider(),
+        matcher=FakeCompanyMatcher(),
+        email_verifier=FakeEmailVerifier(),
+        fetcher=FakePageFetcher(),
+        dns=FakeDnsResolver(),
+        classifier=FakeContactClassifier(),
+        suppression=FakeSuppressionChecker(),
+        budget=FakeBudgetGate(tariffs, clock),
+        rate_limits=FakeRateLimits(),
+        review_applier=FakeReviewApplier(),
+    )
+
+
+@pytest.fixture
+def deps(
+    settings: Settings,
+    clock: FrozenClock,
+    session_factory: async_sessionmaker[AsyncSession],
+    tariffs: Tariffs,
+    fakes: Fakes,
+) -> Deps:
+    return Deps(
+        settings=settings,
+        clock=clock,
+        session_factory=session_factory,
+        tariffs=tariffs,
+        search=fakes.search,
+        matcher=fakes.matcher,
+        email_verifier=fakes.email_verifier,
+        fetcher=fakes.fetcher,
+        dns=fakes.dns,
+        classifier=fakes.classifier,
+        suppression=fakes.suppression,
+        budget=fakes.budget,
+        rate_limits=fakes.rate_limits,
+        review_applier=fakes.review_applier,
+    )
+
+
+@pytest.fixture
+def handlers(deps: Deps) -> dict[Step, StepHandler]:
+    return build_handlers(deps)
 
 
 def _host_allowed(host: object, allowed: set[str]) -> bool:

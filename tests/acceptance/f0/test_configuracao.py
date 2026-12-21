@@ -25,6 +25,7 @@ from app.core.usage import Charge, MetadataValue, current_charge, report_usage
 from app.domain.enums import DomainLinkKind, DomainSource, EmailCheckStatus, MatchDecision
 from app.domain.models import CandidateDossier, CompanyIdentity
 from app.providers.fakes import FakeCompanyMatcher, FakeEmailVerifier, FakeSearchProvider
+from app.wiring import build_deps
 from tests.acceptance.conftest import ScenarioState
 from tests.conftest import allowed_network_hosts
 
@@ -52,8 +53,9 @@ def _given_3(ctx: ScenarioState, caminho: str) -> None:
 
 
 @when(parsers.parse("as dependências são compostas"))
-def _when_1() -> None:
-    raise NotImplementedError("F0-40: as dependências são compostas")
+def _when_1(ctx: ScenarioState) -> None:
+    env = {nome.lower(): valor for nome, valor in ctx.extra.get("env", {}).items()}
+    ctx.result = build_deps(Settings(_env_file=None, **env))
 
 
 @when(parsers.parse("a configuração é carregada"))
@@ -121,18 +123,18 @@ def _when_6(ctx: ScenarioState) -> None:
 
 
 @then(parsers.parse("o provedor de busca é o fake"))
-def _then_1() -> None:
-    raise NotImplementedError("F0-40: o provedor de busca é o fake")
+def _then_1(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.result.search, FakeSearchProvider)
 
 
 @then(parsers.parse("o matcher é o fake"))
-def _then_2() -> None:
-    raise NotImplementedError("F0-40: o matcher é o fake")
+def _then_2(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.result.matcher, FakeCompanyMatcher)
 
 
 @then(parsers.parse("o verificador de e-mail é o fake"))
-def _then_3() -> None:
-    raise NotImplementedError("F0-40: o verificador de e-mail é o fake")
+def _then_3(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.result.email_verifier, FakeEmailVerifier)
 
 
 @then(parsers.parse('a configuração é recusada com o erro "{codigo}"'))
