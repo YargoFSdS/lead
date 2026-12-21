@@ -3,29 +3,51 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.constants import REJECTED_REPORT_MAX_ENTRIES
 from app.domain.enums import (
     CompanyDomainState,
+    DecidedBy,
     DnsStatus,
+    DomainLinkKind,
+    DomainLinkStatus,
+    DomainSource,
     Eligibility,
     EmailDomainKind,
+    EvidenceKind,
+    EvidenceSourceType,
     ImportKind,
     ImportStatus,
     MxStatus,
     RegistryStatus,
 )
 from app.repositories import companies as companies_repo
+from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
+from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
 from app.repositories import registry as registry_repo
-from app.repositories.models import CompanyRow, DomainRow, ImportRow
-from app.repositories.types import CompanyUpsert, RegistryRecordUpsert
+from app.repositories.models import (
+    CompanyDomainEvidenceRow,
+    CompanyDomainRow,
+    CompanyRow,
+    DomainRow,
+    EvidenceRow,
+    ImportRow,
+)
+from app.repositories.types import (
+    CompanyUpsert,
+    EvidenceCreate,
+    LinkProposal,
+    RegistryRecordUpsert,
+)
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -415,3 +437,184 @@ def test_atualizacoes_de_dominio(db_session: AsyncSession, run: Callable[..., An
     assert read().crawled_at is None
     run(domains_repo.mark_crawled(s, dom.id, now=TEST_NOW))
     assert read().crawled_at == TEST_NOW
+
+
+# --- F0-27: vínculos e evidência (R16) ---
+
+
+def _link_setup(
+    run: Callable[..., Any],
+    s: AsyncSession,
+    make_company: Callable[..., CompanyRow],
+    fqdn: str = "empresa.example",
+) -> tuple[Any, Any]:
+    company = make_company()
+    domain = run(domains_repo.get_or_create_domain(s, fqdn))
+    return company.id, domain.id
+
+
+def _proposal(company_id: Any, domain_id: Any, source: DomainSource) -> LinkProposal:
+    return LinkProposal(
+        company_id=company_id, domain_id=domain_id, kind=DomainLinkKind.WEBSITE, source=source
+    )
+
+
+def test_propose_link_novo_e_origem_mais_forte(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    cid, did = _link_setup(run, db_session, make_company)
+    first = run(
+        links_repo.propose_link(
+            db_session, _proposal(cid, did, DomainSource.HEURISTIC), now=TEST_NOW
+        )
+    )
+    link = run(links_repo.get_link(db_session, cid, did, DomainLinkKind.WEBSITE))
+    assert link is not None
+    assert link.id == first
+    assert (link.status, link.decided_by) == (DomainLinkStatus.CANDIDATE, None)
+    weaker = run(
+        links_repo.propose_link(db_session, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    assert weaker == first
+    link = run(links_repo.get_link(db_session, cid, did, DomainLinkKind.WEBSITE))
+    assert link is not None
+    assert link.source == DomainSource.HEURISTIC
+    run(
+        links_repo.propose_link(
+            db_session, _proposal(cid, did, DomainSource.INFORMED), now=TEST_NOW
+        )
+    )
+    link = run(links_repo.get_link(db_session, cid, did, DomainLinkKind.WEBSITE))
+    assert link is not None
+    assert link.source == DomainSource.INFORMED
+    assert run(links_repo.get_link_by_id(db_session, first, for_update=True)) is not None
+    assert run(links_repo.get_link_by_id(db_session, uuid.uuid4())) is None
+
+
+def test_propose_link_nao_desfaz_decisao(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    cid, did = _link_setup(run, db_session, make_company)
+    link_id = run(
+        links_repo.propose_link(db_session, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    run(
+        db_session.execute(
+            update(CompanyDomainRow)
+            .where(CompanyDomainRow.id == link_id)
+            .values(status=DomainLinkStatus.CONFIRMED, decided_by=DecidedBy.RULE)
+        )
+    )
+    run(
+        links_repo.propose_link(
+            db_session, _proposal(cid, did, DomainSource.INFORMED), now=TEST_NOW
+        )
+    )
+    link = run(links_repo.get_link_by_id(db_session, link_id))
+    assert link is not None
+    assert (link.status, link.decided_by) == (DomainLinkStatus.CONFIRMED, DecidedBy.RULE)
+
+
+def _evidence(domain_id: Any, company_id: Any, excerpt: str = "trecho") -> EvidenceCreate:
+    return EvidenceCreate(
+        domain_id=domain_id,
+        company_id=company_id,
+        source_type=EvidenceSourceType.PAGE_TEXT,
+        kind=EvidenceKind.CNPJ_EXACT,
+        source_url="https://empresa.example/",
+        excerpt=excerpt,
+        captured_at=TEST_NOW,
+    )
+
+
+def test_add_evidence_deduplica_e_calcula_hash(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    cid, did = _link_setup(run, db_session, make_company)
+    first = run(evidence_repo.add_evidence(db_session, _evidence(did, cid)))
+    again = run(evidence_repo.add_evidence(db_session, _evidence(did, cid)))
+    assert first == again
+    rows = run(db_session.execute(select(EvidenceRow).where(EvidenceRow.domain_id == did))).all()
+    assert len(rows) == 1
+    expected = hashlib.sha256(b"CNPJ_EXACT|https://empresa.example/|trecho").hexdigest()
+    assert rows[0][0].content_hash == expected
+    # sem empresa (evidência de contato) é outra chave de unicidade
+    no_company = run(evidence_repo.add_evidence(db_session, _evidence(did, None)))
+    assert no_company != first
+    assert run(evidence_repo.add_evidence(db_session, _evidence(did, None))) == no_company
+    assert run(evidence_repo.add_evidence(db_session, _evidence(did, cid, "x" * 300)))
+    with pytest.raises(ValueError, match="excerpt"):
+        run(evidence_repo.add_evidence(db_session, _evidence(did, cid, "x" * 301)))
+
+
+def test_attach_evidence_repetido(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    cid, did = _link_setup(run, db_session, make_company)
+    link_id = run(
+        links_repo.propose_link(db_session, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    ev = run(evidence_repo.add_evidence(db_session, _evidence(did, cid)))
+    run(links_repo.attach_evidence(db_session, link_id, [ev]))
+    run(links_repo.attach_evidence(db_session, link_id, [ev]))
+    run(links_repo.attach_evidence(db_session, link_id, []))
+    rows = run(
+        db_session.execute(
+            select(CompanyDomainEvidenceRow).where(
+                CompanyDomainEvidenceRow.company_domain_id == link_id
+            )
+        )
+    ).all()
+    assert len(rows) == 1
+
+
+def _set_link(
+    run: Callable[..., Any],
+    s: AsyncSession,
+    link_id: Any,
+    status: DomainLinkStatus,
+) -> None:
+    run(
+        s.execute(
+            update(CompanyDomainRow)
+            .where(CompanyDomainRow.id == link_id)
+            .values(status=status, decided_by=DecidedBy.RULE)
+        )
+    )
+
+
+def test_recompute_company_domain_state(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    cid, did = _link_setup(run, db_session, make_company)
+    link_id = run(
+        links_repo.propose_link(db_session, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+
+    def recompute(force: bool = False) -> CompanyDomainState:
+        return cast(
+            CompanyDomainState,
+            run(
+                links_repo.recompute_company_domain_state(
+                    db_session, cid, now=TEST_NOW, force=force
+                )
+            ),
+        )
+
+    def state() -> CompanyDomainState:
+        row = run(companies_repo.get_company(db_session, cid))
+        assert row is not None
+        return row.domain_state
+
+    start = state()
+    assert recompute() == start  # só candidato: mantém
+    assert recompute(force=True) == CompanyDomainState.FREE_EXHAUSTED
+    run(companies_repo.mark_searched(db_session, cid, now=TEST_NOW))
+    assert recompute(force=True) == CompanyDomainState.NOT_FOUND
+    _set_link(run, db_session, link_id, DomainLinkStatus.REVIEW_REQUIRED)
+    assert recompute() == CompanyDomainState.REVIEW_REQUIRED
+    _set_link(run, db_session, link_id, DomainLinkStatus.CONFIRMED)
+    assert recompute() == CompanyDomainState.CONFIRMED
+    _set_link(run, db_session, link_id, DomainLinkStatus.REJECTED)
+    assert recompute() == CompanyDomainState.CONFIRMED  # sem force não sai de CONFIRMED
+    assert recompute(force=True) == CompanyDomainState.NOT_FOUND

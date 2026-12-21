@@ -17,7 +17,7 @@ from app.repositories import companies as companies_repo
 from app.repositories import imports as imports_repo
 from app.repositories.models import CompanyRow, ImportRow
 from app.repositories.types import CompanyUpsert
-from tests.acceptance.conftest import ScenarioState
+from tests.acceptance.conftest import ScenarioState, propose_candidate
 
 scenarios("f0/repositorios.feature")
 
@@ -107,10 +107,15 @@ def _then_5(
         'o candidato "{fqdn}" é proposto de novo com origem {source} para a empresa "{nome}"'
     )
 )
-def _when_6(fqdn: str, source: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-27: o candidato "{fqdn}" é proposto de novo com origem {source} para a empresa "{nome}"'
-    )
+def _when_6(
+    fqdn: str,
+    source: str,
+    nome: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    propose_candidate(ctx, nome, fqdn, source, db_session, run)
 
 
 @when(

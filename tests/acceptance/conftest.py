@@ -9,16 +9,26 @@ from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
 from app.core.normalize import cnpj_is_head, is_free_email_domain, normalize_cnpj
-from app.domain.enums import CompanyDomainState, Eligibility, EmailDomainKind, RegistryStatus
+from app.domain.enums import (
+    CompanyDomainState,
+    DomainLinkKind,
+    DomainLinkStatus,
+    DomainSource,
+    Eligibility,
+    EmailDomainKind,
+    RegistryStatus,
+)
 from app.repositories import companies as companies_repo
+from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
 from app.repositories import registry as registry_repo
-from app.repositories.models import CompanyRow
-from app.repositories.types import RegistryRecordUpsert
+from app.repositories.models import CompanyDomainRow, CompanyRow
+from app.repositories.types import LinkProposal, RegistryRecordUpsert
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -159,11 +169,45 @@ def _given_8(fqdn: str, db_session: AsyncSession, run: Callable[..., Any]) -> No
     run(domains_repo.get_or_create_domain(db_session, fqdn))
 
 
-@given(parsers.parse('o candidato "{fqdn}" de origem {source} para a empresa "{nome}"'))
-def _given_9(fqdn: str, source: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-27: o candidato "{fqdn}" de origem {source} para a empresa "{nome}"'
+def propose_candidate(
+    ctx: ScenarioState,
+    nome: str,
+    fqdn: str,
+    source: str,
+    session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    """`get_or_create_domain` + `propose_link` (`kind = WEBSITE`); usado também pelo `Quando`."""
+    domain = run(domains_repo.get_or_create_domain(session, fqdn))
+    proposal = LinkProposal(
+        company_id=ctx.companies[nome],
+        domain_id=domain.id,
+        kind=DomainLinkKind.WEBSITE,
+        source=DomainSource(source),
     )
+    run(links_repo.propose_link(session, proposal, now=TEST_NOW))
+
+
+def _website_link(
+    ctx: ScenarioState, nome: str, fqdn: str, session: AsyncSession, run: Callable[..., Any]
+) -> CompanyDomainRow:
+    domain = run(domains_repo.get_domain_by_fqdn(session, fqdn))
+    assert domain is not None, f"domínio {fqdn} não existe"
+    link = run(links_repo.get_link(session, ctx.companies[nome], domain.id, DomainLinkKind.WEBSITE))
+    assert link is not None, f"sem vínculo de {nome} com {fqdn}"
+    return link  # type: ignore[no-any-return]
+
+
+@given(parsers.parse('o candidato "{fqdn}" de origem {source} para a empresa "{nome}"'))
+def _given_9(
+    fqdn: str,
+    source: str,
+    nome: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    propose_candidate(ctx, nome, fqdn, source, db_session, run)
 
 
 @given(parsers.parse('o domínio "{fqdn}" confirmado para a empresa "{nome}"'))
@@ -386,25 +430,64 @@ def _then_48(
 
 
 @then(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" fica {status}'))
-def _then_49(nome: str, fqdn: str, status: str) -> None:
-    raise NotImplementedError('F0-27: o vínculo da empresa "{nome}" com "{fqdn}" fica {status}')
+def _then_49(
+    nome: str,
+    fqdn: str,
+    status: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    assert _website_link(ctx, nome, fqdn, db_session, run).status == DomainLinkStatus(status)
 
 
 @then(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" não fica {status}'))
-def _then_50(nome: str, fqdn: str, status: str) -> None:
-    raise NotImplementedError('F0-27: o vínculo da empresa "{nome}" com "{fqdn}" não fica {status}')
+def _then_50(
+    nome: str,
+    fqdn: str,
+    status: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    assert _website_link(ctx, nome, fqdn, db_session, run).status != DomainLinkStatus(status)
 
 
 @then(parsers.parse('a empresa "{nome}" tem {n:d} vínculo com "{fqdn}"'))
-def _then_51(nome: str, n: int, fqdn: str) -> None:
-    raise NotImplementedError('F0-27: a empresa "{nome}" tem {n:d} vínculo com "{fqdn}"')
+def _then_51(
+    nome: str,
+    n: int,
+    fqdn: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    domain = run(domains_repo.get_domain_by_fqdn(db_session, fqdn))
+    count = 0
+    if domain is not None:
+        count = run(
+            db_session.scalar(
+                select(func.count())
+                .select_from(CompanyDomainRow)
+                .where(
+                    CompanyDomainRow.company_id == ctx.companies[nome],
+                    CompanyDomainRow.domain_id == domain.id,
+                )
+            )
+        )
+    assert count == n
 
 
 @then(parsers.parse('a origem do vínculo da empresa "{nome}" com "{fqdn}" é {source}'))
-def _then_52(nome: str, fqdn: str, source: str) -> None:
-    raise NotImplementedError(
-        'F0-27: a origem do vínculo da empresa "{nome}" com "{fqdn}" é {source}'
-    )
+def _then_52(
+    nome: str,
+    fqdn: str,
+    source: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    assert _website_link(ctx, nome, fqdn, db_session, run).source == DomainSource(source)
 
 
 @then(parsers.parse('a empresa "{nome}" tem {n:d} contatos'))
