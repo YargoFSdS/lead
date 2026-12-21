@@ -1,8 +1,484 @@
 # 02 — Cadastro da Receita (T2)
 
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21; ajustada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21
-> Dono: T2. Lê: README §2, §4, §5, §6.2, §9, §14 e §17; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`; `docs/adr/0005-remocao-travas-privacidade.md`.
-> Status: rascunho
+> Dono: T2. Lê: README §2, §4, §5, §6.2, §9, §14 e §17; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`; `docs/adr/0005-remocao-travas-privacidade.md`; `docs/adr/0008-radarlead-como-entrada-da-t1.md`; `docs/provider-contracts.md` (seção "RadarLead — exportação CSV").
+> Status: rascunho — escopo **reduzido** pelo ADR-0008 em 2026-12-21; aguarda aprovação do dono (decisões D3, D4 e D8 abaixo) e o ajuste do README pedido em PM2 do ADR. A T2 reduzida vem **logo depois da T1**.
+
+# Parte I — Escopo reduzido: registro a partir da lista do RadarLead (vigente)
+
+**Leia isto primeiro.** O ADR-0008 decidiu que este projeto **não** carrega os dados abertos da Receita: o RadarLead já tem essa base e entrega, por arquivo, as empresas ativas de um nicho. O que o agente da T2 implementa é **só esta Parte I**. A Parte II (texto original, modo "dados abertos") está **suspensa**: não implemente nada dela além das regras que a Parte I cita pelo número.
+
+| Regras da Parte II | Situação |
+|---|---|
+| R10 (snapshot e idempotência), R12 (etapa `REGISTRY`), R13 (sem custo), R14 (comando `registry load`), R16 (logs; os campos do evento `registry.load.completed` são os de I.10) | **Valem como estão escritas** |
+| R7 (classificação do domínio) | Vale sem a contagem: ver R20 |
+| R15 (erros de carga) | Vale o que não fala de layout: ver R17 e I.10 |
+| R1, R2, R3, R4, R5, R6, R8, R9, R11 | **Suspensas.** Substituídas por R17 a R22 |
+
+## I.1 Objetivo
+
+Entregar (a) a carga que lê os CSVs exportados pelo RadarLead de um diretório e grava em `registry_records` o registro das empresas **já importadas** (situação ativa e domínio do e-mail como sinal para a T3), e (b) o `StepHandler` da etapa `REGISTRY`, que decide a elegibilidade sem custo. As assinaturas congeladas não mudam: `load_registry(deps, *, directory, snapshot)` e `build_handler(deps)`.
+
+## I.2 Escopo
+
+**Dentro:**
+
+- Descoberta dos arquivos `.csv` do RadarLead num diretório local (R17).
+- Leitura só das colunas `CNPJ` e `E-mail` (R18) e cruzamento com `companies` (R19).
+- Gravação de `registry_records` com situação `ACTIVE`, domínio do e-mail e tipo (R20), com a regra de snapshot de R10.
+- Handler da etapa `REGISTRY` (R12 e R13 da Parte II, sem mudança).
+
+**Fora (não faça):**
+
+- Ler arquivos da Receita (Estabelecimentos, Empresas, Sócios), `.zip`, ou qualquer coisa da Parte II marcada como suspensa.
+- Gravar **contato**: os contatos da lista são gravados pela T1 na importação (spec 01, R24). A T2 não chama `upsert_contact`.
+- Criar linha em `domains`, chamar `mark_shared` ou `set_email_domain_stats`: não há contagem de raízes na base inteira (R20).
+- Abrir o `.json`, o `.xlsx` ou o `RESUMO*.md` do RadarLead (o JSON traz nomes de sócios).
+- Ler qualquer coluna além de `CNPJ` e `E-mail`.
+- Inventar situação cadastral, CNAE ou natureza jurídica: a lista de hoje não traz essas colunas; `cnae_main` e `legal_nature_code` ficam nulos.
+- Depender de coluna que o RadarLead ainda não exporta (`Situação Cadastral`, `CNAE Principal`, `Base CNPJ`): estão pedidas ao Pedro (ADR-0008).
+- Importar módulo de `app/services/ingestion/` (T1): as trilhas são independentes; a pequena repetição de R18 é intencional.
+- Conectar no banco do RadarLead (Opção A): fase posterior, com ADR próprio.
+- Tudo o que a seção 2 da Parte II já proíbe e continua fazendo sentido: rede, API de CNPJ de terceiros, gravar `companies.is_head`, lista própria de provedores gratuitos, registrar o comando `registry load`.
+
+## I.3 Caminhos próprios
+
+```text
+app/services/registry/
+├── __init__.py
+├── list_files.py      # R17: descoberta dos CSVs do RadarLead no diretório (sem Polars)
+├── list_reader.py     # R18: único módulo que importa Polars; projeta CNPJ e E-mail; lotes
+├── records.py         # R18–R20: funções puras (clean_list_cell, email_signal, build_record)
+├── status.py          # decide_eligibility (R12). map_status_code NÃO é criado nesta fase
+├── loader.py          # caminho fixo: load_registry(); run_load() com dependências injetáveis
+├── queries.py         # leituras da T2: CNPJs importados em páginas, última carga, domínios já compartilhados,
+│                      #   contagem de contatos REGISTRY da empresa (R12)
+├── handler.py         # caminho fixo: build_handler()
+└── errors.py          # RegistryLoadError (subclasse de PermanentError) e os códigos REGISTRY_*
+tests/unit/t2/
+tests/acceptance/t2/
+tests/fixtures/t2/radarlead/
+```
+
+Não são criados nesta fase: `layout.py`, `files.py`, `expressions.py`, `contacts.py` (são da Parte II).
+
+## I.4 Contratos consumidos
+
+Os da seção 4 da Parte II, menos o que deixou de ser usado: **não** importe `normalize_phone_br`, `ContactUpsert`, `upsert_contact`, `set_email_domain_stats`, `get_or_create_domain`, `mark_shared` nem `SharedReason`. Passam a ser usados também `normalize_cnpj`, `CnpjError`, `normalize_email` e `email_domain` de `app.core.normalize`. As regras de uso (repositórios como funções de módulo, transação aberta por quem chama, tempo só por `deps.clock.now()`) são as mesmas.
+
+## I.5 Contratos expostos
+
+```python
+# app/services/registry/loader.py — caminho fixo da spec 00 (assinatura congelada)
+async def load_registry(deps: Deps, *, directory: Path, snapshot: str) -> RegistryLoadSummary: ...
+
+# interno; os testes chamam para injetar um provedor gratuito fictício
+async def run_load(
+    deps: Deps, *, directory: Path, snapshot: str,
+    is_free_domain: Callable[[str], bool] = is_free_email_domain,
+) -> RegistryLoadSummary: ...
+
+# app/services/registry/list_files.py
+RADARLEAD_SIGNATURE: frozenset[str]     # {"id", "cnpj", "estado", "via/origem"} (provider-contracts.md)
+def find_list_files(directory: Path) -> ListFiles: ...
+# ListFiles(accepted: tuple[Path, ...], ignored: int)   — levanta RegistryLoadError (R17)
+
+# app/services/registry/records.py — funções puras
+def clean_list_cell(raw: str | None) -> str | None: ...                      # R18
+def email_signal(cell: str | None, *, is_free_domain: Callable[[str], bool],
+                 shared_domains: frozenset[str]) -> EmailSignal: ...         # R20
+# EmailSignal(domain: str | None, kind: EmailDomainKind | None, invalid: bool)
+def build_record(*, cnpj: str, email_cell: str | None, snapshot: str,
+                 is_free_domain: Callable[[str], bool],
+                 shared_domains: frozenset[str]) -> tuple[RegistryRecordUpsert, EmailSignal]: ...
+
+# app/services/registry/status.py — função pura (igual à da Parte II)
+def decide_eligibility(status: RegistryStatus | None, *, company_created_at: datetime,
+                       last_load_at: datetime | None) -> RegistryDecision: ...
+
+# app/services/registry/handler.py — caminho fixo da spec 00 (assinatura congelada)
+def build_handler(deps: Deps) -> StepHandler: ...        # handler.step == Step.REGISTRY
+```
+
+`RegistryLoadSummary` (tipo da spec 00): `snapshot` = o recebido; `files_read` = CSVs do RadarLead abertos; `rows_scanned` = linhas de dados lidas nesses arquivos; `rows_matched` = CNPJs distintos que casaram com `companies`. O resto vai no log (I.10).
+
+## I.6 Regras de negócio (novas)
+
+### R17 — Descoberta dos arquivos da lista
+
+- `directory` é a pasta onde o `radarlead exportar` gravou uma UF (por exemplo `<saida>/por-uf/SC/`), ou qualquer pasta onde o operador juntou os CSVs importados. Só arquivos **regulares diretamente** nessa pasta são considerados: não desce em subpasta e não segue link simbólico.
+- Candidato: nome terminado em `.csv` (qualquer caixa). Para cada candidato, lê só a primeira linha (até 64 KiB), tira o BOM, detecta o delimitador como na spec 01 R1 (`;` se a linha tem `;` e não tem `,`; senão `,`), aplica `strip()` e `lower()` a cada nome e confere a assinatura: o cabeçalho contém `id`, `cnpj`, `estado` e `via/origem`.
+- Com a assinatura: arquivo **aceito**. Sem ela: **ignorado** e contado (`files_ignored`); nada além da primeira linha é lido.
+- `.json`, `.xlsx`, `.md`, `.zip` e qualquer outro nome: **nunca abertos**, nem a primeira linha.
+- Erros, antes de qualquer escrita, como `RegistryLoadError`: `snapshot` fora do formato de R10 → `REGISTRY_SNAPSHOT_INVALID` (verificado antes de tocar o disco); diretório inexistente → `REGISTRY_DIR_NOT_FOUND`; nenhum arquivo aceito → `REGISTRY_FILES_MISSING`; primeira linha que não é UTF-8 válido → `REGISTRY_READ_ERROR`.
+
+### R18 — Leitura: só `CNPJ` e `E-mail`
+
+- `list_reader.py` lê cada arquivo aceito com Polars (`infer_schema=False`, `encoding="utf8"`, o delimitador de R17) e a **primeira** operação do plano é o `select` das colunas `cnpj` e `e-mail` (nomes normalizados). Nenhuma outra coluna vira objeto Python. Se o arquivo não tem a coluna `e-mail`, todas as linhas ficam sem e-mail. Confirme no Context7 os parâmetros do Polars da versão fixada no `pyproject.toml`.
+- Lotes de no máximo 50.000 linhas; a leitura é bloqueante e roda em `asyncio.to_thread`.
+- `clean_list_cell(raw)`: `None` → `None`; `strip()`; se começa com `'` e o caractere seguinte é `=`, `+`, `-` ou `@`, retira **um** apóstrofo (é a proteção contra fórmula do RadarLead); vazio → `None`.
+- CNPJ: `normalize_cnpj(clean_list_cell(célula))`. Célula vazia ou `CnpjError` → a linha é descartada e conta em `rows_malformed`. O motivo não é guardado e o valor não é logado.
+- Erro de leitura no meio de um arquivo (bytes inválidos, arquivo truncado) → `REGISTRY_READ_ERROR`; lotes já gravados permanecem e a carga pode ser repetida (R10). A mensagem do leitor não é logada nem impressa.
+
+### R19 — Cruzamento só com os CNPJs importados
+
+1. `queries.py` lê os CNPJs de `companies` em páginas de 50.000 e monta o conjunto `wanted`.
+2. Só linhas cujo CNPJ normalizado está em `wanted` seguem adiante. As demais contam só em `rows_scanned`.
+3. CNPJ repetido (no mesmo arquivo ou em dois arquivos da pasta): vale a **primeira** ocorrência, na ordem dos arquivos por nome e das linhas dentro do arquivo.
+4. `imported_without_record` (log) = CNPJs de `wanted` que não apareceram em nenhum arquivo aceito. Eles ficam sem registro; R12 decide o que a etapa faz (empresa de CSV genérico encerra como `NOT_IN_REGISTRY`; ver D4).
+
+### R20 — O registro gravado
+
+Para cada CNPJ cruzado, `build_record` monta:
+
+| Campo de `RegistryRecordUpsert` | Valor |
+|---|---|
+| `cnpj` | o CNPJ normalizado |
+| `status` | `RegistryStatus.ACTIVE`, **sempre**: o RadarLead só exporta lead com CNPJ de estabelecimento ativo na base dele (provider-contracts.md; D8) |
+| `status_date` | `None` (a lista não traz) |
+| `is_head` | `cnpj[8:12] == "0001"` |
+| `legal_nature_code`, `cnae_main` | `None` (a lista não traz) |
+| `email_domain`, `email_domain_kind` | de `email_signal` (abaixo) |
+| `snapshot` | o argumento |
+
+`email_signal(célula de E-mail)`:
+
+| Condição (primeira que casar) | `domain` | `kind` | `invalid` |
+|---|---|---|---|
+| `clean_list_cell` devolve `None` | `None` | `None` | `False` |
+| `normalize_email` devolve `None` | `None` | `None` | `True` |
+| `normalize_fqdn(email_domain(valor))` devolve `None` | `None` | `None` | `True` |
+| `is_free_domain(domínio)` | o domínio | `FREE_PROVIDER` | `False` |
+| o domínio está em `shared_domains` (os `fqdn` de `domains` com `is_shared = true`, lidos uma vez por carga em `queries.py`) | o domínio | `SHARED` | `False` |
+| caso contrário | o domínio | `CORPORATE` | `False` |
+
+- O endereço completo **não** é guardado em `registry_records` (só o domínio) e não vira contato aqui.
+- `email_domain_root_count` fica **nulo** em todo registro: `set_email_domain_stats` não é chamado. A T2 reduzida nunca marca domínio como compartilhado; só respeita a marca que já existe.
+- Gravação: `bulk_upsert_registry_records(session, rows, now=deps.clock.now())` em lotes de até 1.000, uma transação curta por lote. Vale a tabela de R10 (snapshot mais antigo não regride; `skipped_older_snapshot` = enviadas − devolvidas).
+
+### R21 — O que a carga não toca
+
+Depois de qualquer carga, por qualquer caminho, estas tabelas têm exatamente as mesmas linhas de antes: `companies`, `contacts`, `contact_checks`, `domains`, `company_domains`, `evidence`, `company_domain_evidence`, `suppression_list`, `jobs`, `job_items`, `provider_usage`. A carga só escreve em `registry_records`.
+
+### R22 — Ordem de operação
+
+1. `import-companies --file <lista>.csv` (T1) — cria as empresas e os contatos.
+2. `registry load --dir <pasta da lista> --snapshot <AAAA-MM>` (esta trilha) — `AAAA-MM` é o mês da base da Receita que o RadarLead usou (aparece no `RESUMO-<UF>.md` como "Base CNPJ"; formato exato a confirmar com o Pedro). Na dúvida, o operador usa o mês em que a lista foi exportada.
+3. Criação do job.
+
+Se o passo 2 for esquecido, a etapa `REGISTRY` falha com `REGISTRY_SNAPSHOT_MISSING` ou `REGISTRY_LOAD_STALE` (R12), sem custo: é a guarda que avisa o operador. A T2 não lê `imports` e não confere se o arquivo da pasta é o mesmo que foi importado: o cruzamento é por CNPJ.
+
+## I.7 Cenários de aceite (BDD)
+
+**Continua valendo, sem mudança de texto:** `tests/acceptance/t2/etapa_registry.feature` (Parte II, seção 7). Os steps desse arquivo gravam `registry_records` e contatos direto pelos repositórios; não dependem do formato da carga.
+
+**Suspensos (não ativar os steps; PM5 do ADR-0008):** `carga_receita.feature`, `sinal_dominio.feature` e `contatos_cadastro.feature`.
+
+**Novo, a escrever depois da aprovação:** `tests/acceptance/t2/registro_da_lista.feature`. Todos os cenários abaixo são novos e estão **a aprovar**. Convenções: "uma pasta de lista … com o arquivo …" gera em `tmp_path` um CSV com o cabeçalho real de 34 colunas do RadarLead (BOM, vírgula, CRLF); coluna não citada: `id` recebe o CNPJ sem máscara, `Estado` vale `confirmado`, `Via/Origem` vale `principal (porta1_receita)`, `E-mail` fica vazio, e **todas as outras** recebem o marcador `NAO-LER`; "a carga da lista … é executada" chama `run_load` via `run(...)`; "dado materializado pela carga" é qualquer lote entregue por `list_reader.py`, observado por espião; "arquivos abertos" é observado por espião de abertura de arquivo; os steps de registro, log e comando são os mesmos da Parte II.
+
+```gherkin
+# language: pt
+@t2 @radarlead
+Funcionalidade: Registro do cadastro a partir da lista do RadarLead
+  Para saber sem custo quais empresas seguem no pipeline, sem carregar a base da Receita
+  Como operador do lote
+  Quero que a lista exportada pelo RadarLead gere o registro das empresas que importei
+
+  Contexto:
+    Dado as empresas importadas com CNPJ "11222333000181", "11222333000262" e "A1B2C3D4000193"
+
+  # novo 2026-12-21 ADR-0008
+  @R17 @R19 @R20
+  Cenário: só os CNPJs importados ganham registro, todos ativos
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               | E-mail                         |
+      | 11.222.333/0001-81 | contato@empresa.example        |
+      | 11.222.333/0002-62 |                                |
+      | A1B2C3D4000193     |                                |
+      | 33.444.555/0001-81 | contato@nao-importada.example  |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então existem exatamente 3 registros do cadastro
+    E não existe registro do cadastro para o CNPJ "33444555000181"
+    E todos os registros do cadastro têm situação ACTIVE e snapshot "2026-12"
+    E o resumo da carga informa 4 linhas lidas e 3 cruzadas
+    E o log da carga informa 0 importados sem registro
+
+  # novo 2026-12-21 ADR-0008
+  @R20
+  Cenário: o registro guarda matriz pela ordem do CNPJ e deixa CNAE, natureza e data vazios
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               |
+      | 11.222.333/0001-81 |
+      | 11.222.333/0002-62 |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então o registro do CNPJ "11222333000181" indica matriz
+    E o registro do CNPJ "11222333000262" não indica matriz
+    E o registro do CNPJ "11222333000181" não tem CNAE, natureza jurídica nem data de situação
+
+  # novo 2026-12-21 ADR-0008
+  @R20
+  Esquema do Cenário: o domínio do e-mail da lista vira sinal classificado
+    Dado que "webmail-gratis.example" está na lista de provedores gratuitos
+    E o domínio "contabilidade.example" está marcado como compartilhado com o motivo REGISTRY_ROOT_COUNT
+    E uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               | E-mail  |
+      | 11.222.333/0001-81 | <email> |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então o registro do CNPJ "11222333000181" tem domínio de e-mail "<dominio>" do tipo <tipo>
+    E o registro do CNPJ "11222333000181" não tem contagem de raízes
+
+    Exemplos:
+      | email                               | dominio                | tipo          |
+      | Contato@Empresa.Example             | empresa.example        | CORPORATE     |
+      | maria@webmail-gratis.example        | webmail-gratis.example | FREE_PROVIDER |
+      | fiscal@contabilidade.example        | contabilidade.example  | SHARED        |
+
+  # novo 2026-12-21 ADR-0008
+  @R20
+  Esquema do Cenário: e-mail ausente ou inválido deixa o registro sem domínio
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               | E-mail  |
+      | 11.222.333/0001-81 | <email> |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então o registro do CNPJ "11222333000181" tem situação ACTIVE
+    E o registro do CNPJ "11222333000181" não tem domínio de e-mail nem tipo de domínio
+    E o log da carga informa <invalidos> e-mails sem domínio aproveitável
+
+    Exemplos:
+      | email              | invalidos |
+      |                    | 0         |
+      | sem-arroba.example | 1         |
+      | contato@semponto   | 1         |
+
+  # novo 2026-12-21 ADR-0008
+  @R18 @R21 @privacidade
+  Cenário: a carga só lê CNPJ e e-mail e não grava contato, domínio nem vínculo
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               | E-mail                         | Telefone        |
+      | 11.222.333/0001-81 | Fiscal.Marcador@Empresa.Example | (48) 99999-0001 |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então nenhum dado materializado pela carga contém o marcador "NAO-LER"
+    E nenhum dado materializado pela carga contém "99999-0001" em qualquer caixa
+    E nenhuma coluna do registro do CNPJ "11222333000181" contém "fiscal.marcador" em qualquer caixa
+    E o log não contém "fiscal.marcador" em qualquer caixa
+    E nenhum contato foi criado
+    E nenhum vínculo de domínio foi criado
+    E o domínio "empresa.example" não foi criado na tabela de domínios
+
+  # novo 2026-12-21 ADR-0008
+  @R17 @privacidade
+  Cenário: o JSON, a planilha e o resumo do RadarLead nunca são abertos
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               |
+      | 11.222.333/0001-81 |
+    E a pasta "SC" também contém os arquivos "barbearias-SC.json", "barbearias-SC.xlsx" e "RESUMO-SC.md"
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então somente o arquivo "barbearias-SC.csv" foi aberto
+    E existem exatamente 1 registros do cadastro
+
+  # novo 2026-12-21 ADR-0008
+  @R17
+  Cenário: CSV sem o cabeçalho do RadarLead é ignorado e contado
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               |
+      | 11.222.333/0001-81 |
+    E a pasta "SC" também contém um CSV genérico "outra.csv" com o CNPJ "11222333000262"
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então existem exatamente 1 registros do cadastro
+    E não existe registro do cadastro para o CNPJ "11222333000262"
+    E o log da carga informa 1 arquivos ignorados
+
+  # novo 2026-12-21 ADR-0008
+  @R17
+  Esquema do Cenário: pasta inutilizável falha antes de gravar
+    Dado uma pasta de lista "SC" <defeito>
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então a carga falha com o erro <erro>
+    E existem exatamente 0 registros do cadastro
+
+    Exemplos:
+      | defeito                                   | erro                   |
+      | inexistente                               | REGISTRY_DIR_NOT_FOUND |
+      | vazia                                     | REGISTRY_FILES_MISSING |
+      | só com um CSV genérico                    | REGISTRY_FILES_MISSING |
+      | só com o arquivo "barbearias-SC.json"     | REGISTRY_FILES_MISSING |
+
+  # novo 2026-12-21 ADR-0008
+  @R18 @R19
+  Cenário: linha sem CNPJ ou com CNPJ inválido é pulada e contada
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | id             | CNPJ               |
+      |                | 11.222.333/0001-81 |
+      | ext:osm:123456 |                    |
+      |                | 11.222.333/0001-80 |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então existem exatamente 1 registros do cadastro
+    E o log da carga informa 2 linhas ilegíveis
+    E o log da carga informa 2 importados sem registro
+
+  # novo 2026-12-21 ADR-0008
+  @R19
+  Cenário: CNPJ repetido em dois arquivos da pasta vale a primeira ocorrência
+    Dado uma pasta de lista "SC" com o arquivo "a-SC.csv":
+      | CNPJ               | E-mail                   |
+      | 11.222.333/0001-81 | contato@primeira.example |
+    E a pasta "SC" também tem o arquivo do RadarLead "b-SC.csv":
+      | CNPJ               | E-mail                  |
+      | 11.222.333/0001-81 | contato@segunda.example |
+    Quando a carga da lista "SC" com snapshot "2026-12" é executada
+    Então existem exatamente 1 registros do cadastro
+    E o registro do CNPJ "11222333000181" tem domínio de e-mail "primeira.example" do tipo CORPORATE
+
+  # novo 2026-12-21 ADR-0008
+  @R10 @R20
+  Cenário: recarregar a mesma lista não duplica e snapshot mais antigo não regride
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               | E-mail                  |
+      | 11.222.333/0001-81 | contato@empresa.example |
+    E a carga da lista "SC" com snapshot "2026-12" foi executada
+    Quando a carga da lista "SC" com snapshot "2026-11" é executada
+    Então existem exatamente 1 registros do cadastro
+    E todos os registros do cadastro têm situação ACTIVE e snapshot "2026-12"
+    E o log da carga informa 1 registros ignorados por snapshot mais antigo
+
+  # novo 2026-12-21 ADR-0008
+  @R14 @R16 @privacidade
+  Cenário: comando registry load lê a pasta da lista e imprime só contagens
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               | E-mail                  |
+      | 11.222.333/0001-81 | contato@empresa.example |
+    Quando o comando "registry load" é executado com a pasta "SC" e "--snapshot 2026-12"
+    Então o comando termina com código 0
+    E a saída contém 1 linhas lidas e 1 cruzadas
+    E a saída não contém CNPJ, domínio, e-mail nem telefone
+    E o log não contém "contato@empresa.example"
+
+  # novo 2026-12-21 ADR-0008
+  @R22 @R12 @custo
+  Cenário: empresa importada da lista e registrada segue para a descoberta gratuita
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               |
+      | 11.222.333/0001-81 |
+    E a carga da lista "SC" com snapshot "2026-12" foi executada
+    Quando a etapa REGISTRY roda para a empresa "11222333000181"
+    Então o resultado da etapa é DONE
+    E a próxima etapa proposta é DOMAIN_FREE
+    E a elegibilidade da empresa fica ELIGIBLE
+    E nenhuma chamada paga foi registrada
+
+  # novo 2026-12-21 ADR-0008
+  @R22 @R12
+  Cenário: empresa importada que não está em nenhuma lista da pasta encerra sem custo
+    Dado uma pasta de lista "SC" com o arquivo "barbearias-SC.csv":
+      | CNPJ               |
+      | 11.222.333/0001-81 |
+    E a carga da lista "SC" com snapshot "2026-12" foi executada
+    Quando a etapa REGISTRY roda para a empresa "11222333000262"
+    Então nenhuma próxima etapa é proposta
+    E a elegibilidade da empresa fica NOT_IN_REGISTRY
+    E nenhuma chamada paga foi registrada
+```
+
+Critérios do README §17 cobertos pela T2 reduzida: "Encerrar empresas não ativas sem nenhuma chamada paga" — pela etapa (R12, R13; `etapa_registry.feature`). A garantia de que a lista só traz ativas é do RadarLead (D8). A parte de "nunca confirmar … domínio compartilhado" que vinha da contagem do cadastro (R8, R9) **não é coberta** nesta fase; fica com a T3 (raízes vinculadas) e com o filtro de contador do RadarLead.
+
+## I.8 Testes unitários obrigatórios (TDD)
+
+`tests/unit/t2/test_list_files.py` (R17)
+
+- Aceitos: `barbearias-SC.csv`, `X.CSV`, com e sem BOM, com `,` e com `;`, cabeçalho em outra ordem e em maiúsculas. Ignorados e contados: CSV genérico, CSV sem `id`, sem `Estado`, sem `Via/Origem`. Nunca abertos (espião): `.json`, `.xlsx`, `.md`, `.zip`, subpasta, link simbólico para fora.
+- Cada erro de R17 como `RegistryLoadError` com o código; `str(erro)` é só o código.
+
+`tests/unit/t2/test_records.py` (R18, R20)
+
+| `clean_list_cell(entrada)` | Saída |
+|---|---|
+| `None`, `""`, `"   "` | `None` |
+| `" contato@empresa.example "` | `"contato@empresa.example"` |
+| `"'-x@empresa.example"`, `"'+x@empresa.example"` | sem o apóstrofo |
+| `"'aspas"` | `"'aspas"` |
+
+| `email_signal(célula)` (com `webmail-gratis.example` gratuito e `contabilidade.example` em `shared_domains`) | `(domain, kind, invalid)` |
+|---|---|
+| `None`, `""` | `(None, None, False)` |
+| `"sem-arroba.example"`, `"contato@semponto"`, `"a@b@empresa.example"` | `(None, None, True)` |
+| `"Contato@Empresa.Example"` | `("empresa.example", CORPORATE, False)` |
+| `"contato@www.empresa.example"` | `("empresa.example", CORPORATE, False)` |
+| `"maria@webmail-gratis.example"` | `("webmail-gratis.example", FREE_PROVIDER, False)` |
+| `"fiscal@contabilidade.example"` | `("contabilidade.example", SHARED, False)` |
+
+- `build_record(cnpj="11222333000181", email_cell=None, snapshot="2026-12", …)` → `status=ACTIVE`, `status_date=None`, `is_head=True`, `legal_nature_code=None`, `cnae_main=None`, `email_domain=None`, `email_domain_kind=None`, `snapshot="2026-12"`; com `cnpj="11222333000262"` → `is_head=False`.
+- O registro montado a partir de `"Fiscal.Marcador@Empresa.Example"` não contém `fiscal.marcador` em nenhum campo.
+
+`tests/unit/t2/test_list_reader.py` (R18)
+
+- O lote entregue tem só as chaves `cnpj` e `e-mail`; nenhuma célula das outras 32 colunas (marcador `NAO-LER`); arquivo sem a coluna `E-mail` entrega `None`; lotes ≤ 50.000; CNPJ com máscara chega como texto.
+- Bytes inválidos no meio do arquivo → `REGISTRY_READ_ERROR`, e `str(erro)` não contém conteúdo da linha (marcador).
+
+`tests/unit/t2/test_status.py`: só a parte de `decide_eligibility` da Parte II (seção 8). `map_status_code` não existe nesta fase.
+
+Testes com banco (em `tests/acceptance/t2/`, pytest comum): tabela de R10 com a carga da lista; lotes de gravação ≤ 1.000; os quatro campos de `RegistryLoadSummary`; R21 (contagem de linhas das onze tabelas igual antes e depois); `load_registry` com snapshot `2026`, `dez-2026`, `2026-13` → `REGISTRY_SNAPSHOT_INVALID` sem tocar o disco; todos os testes de handler da Parte II (seção 8).
+
+## I.9 Fixtures
+
+Em `tests/fixtures/t2/radarlead/` (fictícias, domínios `.example`, escritas à mão; **nenhum arquivo real do RadarLead**): `SC/barbearias-SC.csv` (cabeçalho real de 34 colunas, cerca de 10 leads: com e sem e-mail, gratuito e corporativo, um sem CNPJ, um com CNPJ alfanumérico; colunas não lidas com `NAO-LER`), `SC/barbearias-SC.json` e `SC/RESUMO-SC.md` (iscas com `NAO-LER`, para o teste de que não são abertos), `generico/outra.csv` (CSV genérico). O gerador usado pelos steps fica em `tests/fixtures/t2/radarlead/builders.py`.
+
+## I.10 Erros, limites e observabilidade
+
+- Carga (`RegistryLoadError.code`): `REGISTRY_SNAPSHOT_INVALID`, `REGISTRY_DIR_NOT_FOUND`, `REGISTRY_FILES_MISSING`, `REGISTRY_READ_ERROR`. `REGISTRY_FILES_NOT_EXTRACTED` e `REGISTRY_LAYOUT_MISMATCH` não são usados nesta fase.
+- Etapa: `REGISTRY_SNAPSHOT_MISSING` e `REGISTRY_LOAD_STALE` (R12).
+- Contadores do job: os de R12 (`registry.active`, `registry.inactive`, `registry.not_found`, `registry.contacts_email`, `registry.contacts_phone`). Os dois últimos contam os contatos `REGISTRY` que a **T1** gravou.
+- Evento `registry.load.completed`: `snapshot`, `list_files`, `files_ignored`, `rows_malformed`, `imported_without_record`, `upserted`, `skipped_older_snapshot`, `email_domain_invalid`, `domains_corporate`, `domains_free`, `domains_shared`, `duration_seconds`. Os demais eventos são os de R16.
+- **Nunca logado:** CNPJ, e-mail, domínio, qualquer célula, linha bruta, caminho de diretório, mensagem de exceção do leitor.
+- Limites: lotes de leitura de 50.000; gravação de 1.000; páginas de 50.000 CNPJs importados.
+
+## I.11 Segurança e privacidade
+
+| Risco | Tratamento | Teste |
+|---|---|---|
+| E-mail da lista em log, saída do comando ou `registry_records` | R20: só o domínio é guardado; I.10: nada de célula no log | cenários `@privacidade` |
+| Telefone, endereço, prova e demais colunas lidos "por conveniência" | R18: `select` de `CNPJ` e `E-mail` como primeira operação | cenário "a carga só lê CNPJ e e-mail…"; `test_list_reader.py` |
+| Nomes de sócios do JSON do RadarLead entrando no sistema | R17: só `.csv` com a assinatura é aberto | cenário "o JSON, a planilha e o resumo… nunca são abertos" |
+| Link simbólico na pasta apontando para fora | R17: só arquivo regular diretamente na pasta | `test_list_files.py` |
+| Empresa inativa tratada como ativa porque a lista está velha | R22: `--snapshot` registra o mês da base; D8 e pergunta 3 ao Pedro; a Opção A resolve de vez | revisão; piloto |
+| Gasto com empresa sem registro | R12, R13 | `etapa_registry.feature` |
+
+## I.12 Pedidos à Fase 0
+
+Nenhum pedido novo de código. Pedidos de texto e de cenários: PM1 e PM5 do ADR-0008. Continua valendo o pedido 1 da seção 12 da Parte II (step compartilhado para o contador da etapa).
+
+## I.13 Critério de pronto
+
+- `make lint type test` verde, sem rede.
+- Todos os cenários de `registro_da_lista.feature` e de `etapa_registry.feature` e todos os casos de I.8 passando; R10, R12, R13, R14, R16 e R17 a R22 citadas em pelo menos um teste.
+- Cobertura de linhas ≥ 85% em `app/services/registry/`.
+- Polars importado só em `list_reader.py`; nenhuma importação de `httpx`, `dns`, `app/providers/` ou `app/services/ingestion/` no pacote.
+- Nenhuma chamada a `upsert_contact`, `get_or_create_domain`, `mark_shared` ou `set_email_domain_stats`; nenhum SQL de escrita fora de `app/repositories/`.
+- Os nomes de coluna do RadarLead aparecem só em `list_files.py` (assinatura) e `list_reader.py` (`cnpj`, `e-mail`).
+- O stub `PassThroughHandler` deixa de ser importado por `app/services/registry/handler.py`.
+- Itens `A CONFIRMAR` de `docs/provider-contracts.md` continuam marcados até a resposta do Pedro.
+
+## I.14 Fora de escopo e decisões adiadas
+
+- **Opção A** (ler `cnpj_atual.vw_cnpj` e `radar_enriquecimento.leads` do PostgreSQL do RadarLead): traria situação real e atual, CNAE, natureza e contagem de empresas por domínio. Exige DSN e papel de banco (arquivos congelados): ADR próprio, depois do piloto.
+- Ler `Situação Cadastral`, `CNAE Principal` e `Base CNPJ` da lista, quando o Pedro confirmar que vai exportá-las e com que título.
+- Modo dados abertos (Parte II): só volta se o projeto precisar funcionar sem o RadarLead.
+- Registro para empresas importadas pelo CSV genérico (D4).
+
+## I.15 Questões ao dono (escopo reduzido)
+
+| # | Pergunta | Proposta |
+|---|---|---|
+| D3 (ADR-0008) | Implementar esta T2 reduzida, ou manter o stub da Fase 0 (marca tudo `ELIGIBLE`) até a Opção A? | Implementar: são poucas tarefas, tira o stub e guarda o sinal de domínio que a spec 01 R24 deixou de criar |
+| D4 (ADR-0008) | Empresa importada só pelo CSV genérico fica sem registro e encerra como `NOT_IN_REGISTRY`. | Aceitar no piloto |
+| D8 | A lista não traz situação cadastral; todo lead com CNPJ é gravado `ACTIVE`, com base no que o código do RadarLead faz. | Aceitar, condicionado à resposta do Pedro à pergunta 3 do ADR-0008 **antes do piloto** (não antes de implementar). Se houver exceção, a regra passa a exigir a coluna `Situação Cadastral` |
+| D9 | `cnae_main` e `legal_nature_code` ficam nulos. Alguma trilha precisa deles no piloto? | Não (a spec 02 original só guardava) |
+| D10 | Sem a contagem de raízes, nenhum domínio vira `SHARED` pelo cadastro. | Aceitar: o RadarLead já esvazia e-mail de contador (mais de 3 empresas) e a T3 tem o próprio critério |
+
+---
+
+# Parte II — Modo dados abertos da Receita (SUSPENSO pelo ADR-0008 — não implementar)
+
+> O texto abaixo é a spec original da T2 (carga dos dados abertos do CNPJ). Fica preservado para o caso de o projeto precisar funcionar sem o RadarLead. **Dele só valem, hoje, as regras que a Parte I cita** (R7 sem contagem, R10, R12, R13, R14, R15 em parte, R16) e o arquivo `etapa_registry.feature`.
 
 **Mudança do ADR-0005 (vale acima do texto anterior desta spec).** O e-mail completo e os telefones 1 e 2 do estabelecimento passam a ser lidos e gravados como contatos da empresa com `origin = REGISTRY` (R11). Continuam valendo: supressão, máscara em log, quadro societário não lido, razão social e nomes não lidos, fax e endereço não lidos, nenhum endereço gerado por adivinhação.
 

@@ -40,10 +40,11 @@ Em paralelo, o dono rotula 100 a 200 empresas em `tests/golden/domains.csv`.
 
 ### Fase 1 — trilhas
 ```text
-Onda A (em paralelo, um worktree cada): /ciclo-trilha T4 · T6 · T1 · T7
-Onda B: /ciclo-trilha T3 · T2 · T5 · T8
+Primeiro (ADR-0008): /ciclo-trilha T1   → depois /ciclo-trilha T2 (reduzida)
+Onda A (em paralelo, um worktree cada): /ciclo-trilha T4 · T6 · T7
+Onda B: /ciclo-trilha T3 · T5 · T8
 ```
-T4 e T6 entregam primeiro o marco 1 (fetcher seguro e DNS), que T3 usa.
+A T1 vem antes de tudo porque a entrada principal é a lista exportada pelo RadarLead; a T2 reduzida (registro a partir da lista) vem logo depois. A onda A pode começar junto com a T1 se houver tempo de revisão. T4 e T6 entregam primeiro o marco 1 (fetcher seguro e DNS), que T3 usa.
 
 ### Fase 2 — integração e piloto
 ```text

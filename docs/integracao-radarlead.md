@@ -2,6 +2,7 @@
 
 > Data: 2026-12-21 · Base: leitura do repositório `radarlead` (commit `10021ab`, 106 arquivos) e das specs deste projeto.
 > Status: proposta para os dois sócios decidirem. Nada foi alterado no RadarLead.
+> Atualização 2026-12-21 (ADR-0008): o dono aprovou começar pela **Opção B** (troca de arquivos), com a T1 como primeira trilha depois da Fase 0 e a T2 reduzida. As seções 5 e 6 abaixo já refletem isso; as seções 2 e 3 continuam descrevendo o desenho completo (Opção A), que fica para depois do piloto.
 
 ## 1. O que o RadarLead já faz
 
@@ -126,21 +127,44 @@ Os dois sistemas no **mesmo servidor e no mesmo PostgreSQL 18**, cada um com seu
 
 ## 5. O que muda nos nossos documentos
 
+### 5.1 Agora — Opção B, troca de arquivos (ADR-0008)
+
+Nenhum arquivo congelado da Fase 0 muda (`app/domain`, `app/repositories`, `migrations/`, spec 00).
+
+| Documento | Mudança | Situação |
+|---|---|---|
+| `docs/adr/0008-radarlead-como-entrada-da-t1.md` | Decisão, alternativas, pedidos de mudança em congelados (nenhum bloqueia), decisões do dono e perguntas para o Pedro | Escrito; aguarda aprovação |
+| `docs/provider-contracts.md` | Seção "RadarLead — exportação CSV": o layout real do arquivo (34 colunas, UTF-8 com BOM, vírgula), lido do código | Escrito; itens `A CONFIRMAR` com o Pedro |
+| Spec 01 (T1) | Entrada principal = CSV de `radarlead exportar`, reconhecido pelo cabeçalho; mapeamento de 11 colunas; e-mail e telefones com `origin = REGISTRY`; WhatsApp como telefone `IMPORT`; 18 cenários novos descritos. CSV genérico mantido | `rascunho`, a aprovar |
+| Spec 02 (T2) | Reduzida a "registro a partir da lista": lê `CNPJ` e `E-mail` dos CSVs do RadarLead e grava `registry_records` (ativa + domínio do e-mail); handler da etapa `REGISTRY` sem mudança. Carga dos dados abertos suspensa (texto preservado) | `rascunho`, a aprovar |
+| README §16, `docs/processo/00-comece-aqui.md`, `docs/processo/01-fluxo-de-desenvolvimento.md` | Ordem: T1 primeiro, T2 reduzida em seguida | Aplicado |
+| README §1, §3, §6.1, §6.2, §8, §12, §14 | Descrever a lista do RadarLead como entrada principal e a T2 reduzida | **Pendente do dono** (PM2 do ADR-0008); sem isso as specs 01 e 02 não podem ser aprovadas |
+| Spec 00 (prosa de §5.6 e §5.7) | Quem grava contato `REGISTRY` passa a ser a T1 | Pendente do dono (PM1); só texto |
+| Spec 09 | Piloto com um nicho real do RadarLead; sem "primeira carga real da Receita" | Pendente (PM4) |
+| `.feature` novos (`t1/importacao_radarlead`, `t2/registro_da_lista`) e suspensão de três `.feature` da T2 | Escritos só depois da aprovação das specs | Pendente (PM5) |
+
+O que a Opção B **não** entrega: CNAE, natureza jurídica e situação cadastral por empresa (a lista não traz), contagem de empresas por domínio, origem exata de cada contato, `Estado` do lead guardado, nível de WhatsApp e detecção automática de publicação nova. Detalhe no ADR-0008, "Consequências".
+
+### 5.2 Depois do piloto — Opção A, mesmo PostgreSQL
+
+Continua valendo o desenho da seção 3. Exige ADR próprio, porque toca arquivos congelados:
+
 | Documento | Mudança |
 |---|---|
-| README §1, §3, §4, §6, §16 | Posicionar o produto como etapa de validação do RadarLead; T2 vira leitura de `cnpj_atual`; T3 e T4 vão para a fase 2; decisões 4.1–4.4 |
-| ADR-0005 | Registrar a integração (opção A, piloto com B) e as decisões 4.1–4.4 |
-| Spec 00 | Schema `radar_validacao`, papel `validacao_app`, view `v_contatos_validados`, `ContactOrigin` com `RECEITA`/`SITE`/`EXTERNO`, campo `whatsapp_nivel` |
-| Spec 01 | Nova entrada: ingestão de `radar_enriquecimento.leads` por `versao` de publicação; CSV estendido |
-| Spec 02 | Substituída por um leitor de `cnpj_atual` (situação cadastral) |
-| Specs 03, 04 | Marcadas como fase 2 |
-| Spec 06 | `whatsapp_nivel`; e-mails de origem `receita` |
+| Spec 00, `app/core/settings.py`, `.env.example`, `compose.yaml`, `migrations/` | DSN de leitura do banco do RadarLead, papel `validacao_app`, schema `radar_validacao`, view `v_contatos_validados`, campo `whatsapp_nivel` |
+| Spec 01 | Segunda entrada: ingestão de `radar_enriquecimento.leads` por `versao` de publicação |
+| Spec 02 | Leitor de `cnpj_atual` (situação cadastral real, CNAE, natureza, contagem por domínio) no lugar do registro a partir da lista |
+| Specs 03, 04 | Decidir se ficam para a fase 2 (a seção 2 propõe adiar) |
+| Spec 06 | `whatsapp_nivel` |
 | Spec 08 | View de contrato, regra de exportação por origem |
-| Spec 09 | Piloto com um nicho real do RadarLead (ex.: barbearias de uma UF) |
 
-## 6. Próximo passo sugerido
+## 6. Próximos passos
 
-1. Os sócios decidem 4.2 e 4.4 (4.1 e 4.3 já decididas no ADR-0005).
-2. Um agente `planejador` (fable) escreve o ADR-0005 e reescreve as specs afetadas; `auditor-specs` confere.
-3. Piloto pela opção B com um nicho já publicado, para medir quantos contatos o RadarLead entrega por empresa, quantos vêm da Receita e quanto custa a passada paga.
-4. Opção A depois do piloto, com o Pedro acrescentando o filtro e a coluna na interface do RadarLead.
+1. **Dono:** responder às decisões D1 a D7 do ADR-0008 e D8 a D10 da spec 02 (todas têm proposta), e aplicar PM2 (README). Os sócios ainda devem decidir 4.2 (WhatsApp) e 4.4 (infraestrutura), que só pesam na Opção A.
+2. **Pedro:** responder às 13 perguntas do ADR-0008 e gerar um CSV de exemplo com cerca de 50 empresas de um nicho já publicado (fica fora do git). Nenhuma resposta bloqueia a implementação; a pergunta 3 (todo lead com CNPJ está ativo?) precisa estar respondida antes do piloto.
+3. **Fase 0** termina (`/ciclo-trilha F0`, em andamento).
+4. **T1** (`/ciclo-trilha T1`): o `planejador` escreve `tests/acceptance/t1/importacao_radarlead.feature` a partir da spec aprovada e o plano `docs/planos/t1.md`.
+5. **T2 reduzida** (`/ciclo-trilha T2`), logo depois da T1: `tests/acceptance/t2/registro_da_lista.feature` e `docs/planos/t2.md`.
+6. Demais trilhas na ordem do README §16.
+7. **Piloto pela Opção B** com um nicho já publicado: `radarlead exportar` → `import-companies` → `registry load` → job gratuito → estimativa → job pago → `POST /exports` → `externo-importar` no RadarLead. Medir: leads sem CNPJ, contatos por empresa, quantos vêm da Receita, custo da passada paga.
+8. **Opção A** depois do piloto, com ADR próprio e o Pedro acrescentando o filtro e a coluna na interface do RadarLead.

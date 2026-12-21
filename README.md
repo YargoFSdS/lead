@@ -709,6 +709,8 @@ flowchart LR
 
 **Fase 1** roda as oito trilhas ao mesmo tempo, cada uma em seu worktree. T4 e T6 entregam primeiro o fetcher seguro e o resolvedor DNS, porque a avaliação da T3 depende deles.
 
+**Ordem de início (ADR-0008, 2026-12-21).** A **T1 é a primeira trilha depois da Fase 0**: a entrada principal passa a ser a lista exportada pelo RadarLead (CSV, troca de arquivos), e é ela que alimenta todas as outras. Em seguida vem a **T2 reduzida** (registro a partir da lista, sem carregar os dados abertos da Receita). As demais trilhas seguem como descrito acima. As seções 6.1 e 6.2 ainda descrevem o desenho anterior; o ajuste delas está pedido no ADR-0008 (PM2) e depende de aprovação do dono.
+
 **Fase 2** liga provedores reais, roda 100 empresas, depois 1.000, e fecha com as decisões abaixo.
 
 Decisões que o piloto destrava:
