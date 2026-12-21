@@ -15,7 +15,14 @@ OPTIONS = [
 
 
 def test_default_next_covers_every_step() -> None:
-    assert set(DEFAULT_NEXT) == set(Step)
+    assert DEFAULT_NEXT == {
+        Step.REGISTRY: Step.DOMAIN_FREE,
+        Step.DOMAIN_FREE: Step.DOMAIN_PAID,
+        Step.DOMAIN_PAID: Step.CONTACTS,
+        Step.CONTACTS: Step.VALIDATE_FREE,
+        Step.VALIDATE_FREE: Step.VALIDATE_PAID,
+        Step.VALIDATE_PAID: None,
+    }
     assert FIRST_STEP is Step.REGISTRY
 
 

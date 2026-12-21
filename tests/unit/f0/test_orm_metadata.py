@@ -93,29 +93,86 @@ def test_unique_constraints() -> None:
     )
 
 
-def test_checks_named() -> None:
-    checks = {t: _names(t, CheckConstraint) for t in EXPECTED_COLUMNS}
-    assert len(checks["companies"]) == 4
-    assert len(checks["registry_records"]) == 5
-    assert len(checks["domains"]) == 3
-    assert len(checks["company_domains"]) == 2
-    assert len(checks["evidence"]) == 2
-    assert len(checks["imports"]) == 2
-    assert checks["contacts"] == {
-        "ck_contacts_one_owner",
-        "ck_contacts_origin_owner",
-        "ck_contacts_value_hash",
-        "ck_contacts_dept_confidence",
-    }
-    assert checks["contact_checks"] == {
-        "ck_contact_checks_status_by_type",
-        "ck_contact_checks_line_type",
-        "ck_contact_checks_value_hash",
-    }
-    assert checks["jobs"] == {"ck_jobs_money", "ck_jobs_max_companies"}
-    assert checks["job_items"] == {"ck_job_items_attempt", "ck_job_items_priority"}
-    assert checks["provider_usage"] == {"ck_provider_usage_units", "ck_provider_usage_costs"}
-    assert checks["suppression_list"] == {"ck_suppression_list_value_hash"}
+HASH64 = "~ '^[0-9a-f]{64}$'"
+CNPJ_RE = "cnpj ~ '^[0-9A-Z]{12}[0-9]{2}$'"
+# spec 00 §5.6: nome curto do CHECK -> texto
+SPEC_CHECKS: dict[str, dict[str, str]] = {
+    "imports": {
+        "counts": "row_count >= 0 AND accepted_count >= 0 AND rejected_count >= 0",
+        "sha256": f"sha256 {HASH64}",
+    },
+    "companies": {
+        "cnpj_format": CNPJ_RE,
+        "cnpj_root": "cnpj_root = left(cnpj, 8)",
+        "is_head": "is_head = (substr(cnpj, 9, 4) = '0001')",
+        "state": "state IS NULL OR state ~ '^[A-Z]{2}$'",
+    },
+    "registry_records": {
+        "cnpj_format": CNPJ_RE,
+        "snapshot": "snapshot ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'",
+        "email_domain": "email_domain IS NULL OR email_domain = lower(email_domain)",
+        "email_kind": "(email_domain IS NULL) = (email_domain_kind IS NULL)",
+        "root_count": "email_domain_root_count IS NULL OR email_domain_root_count >= 0",
+    },
+    "domains": {
+        "fqdn_lower": "fqdn = lower(fqdn)",
+        "registrable_lower": "registrable_domain = lower(registrable_domain)",
+        "shared": "is_shared = (shared_reason IS NOT NULL)",
+    },
+    "company_domains": {
+        "confidence": "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
+        "decided": "(status = 'CANDIDATE') = (decided_by IS NULL)",
+    },
+    "evidence": {
+        "excerpt_len": "char_length(excerpt) <= 300",
+        "content_hash": f"content_hash {HASH64}",
+    },
+    "company_domain_evidence": {},
+    "contacts": {
+        "one_owner": "num_nonnulls(company_id, domain_id) = 1",
+        "origin_owner": "(origin IN ('IMPORT', 'REGISTRY')) = (company_id IS NOT NULL)",
+        "value_hash": f"value_hash {HASH64}",
+        "dept_confidence": (
+            "department_confidence IS NULL OR (department_confidence >= 0 "
+            "AND department_confidence <= 1)"
+        ),
+    },
+    "contact_checks": {
+        "status_by_type": (
+            "(type = 'EMAIL' AND status IN ('NOT_CHECKED','SYNTAX_INVALID','DOMAIN_INVALID',"
+            "'DELIVERABLE','UNDELIVERABLE','CATCH_ALL','UNKNOWN','TEMPORARY_ERROR')) "
+            "OR (type = 'PHONE' AND status IN ('INVALID','FORMAT_VALID','UNKNOWN'))"
+        ),
+        "line_type": "type = 'PHONE' OR line_type IS NULL",
+        "value_hash": f"value_hash {HASH64}",
+    },
+    "jobs": {
+        "money": "budget_usd >= 0 AND reserved_usd >= 0 AND spent_usd >= 0",
+        "max_companies": "max_companies IS NULL OR max_companies > 0",
+    },
+    "job_items": {"attempt": "attempt_count >= 0", "priority": "priority BETWEEN 0 AND 5"},
+    "provider_usage": {
+        "units": "units >= 0",
+        "costs": "estimated_cost_usd >= 0 AND (actual_cost_usd IS NULL OR actual_cost_usd >= 0)",
+    },
+    "suppression_list": {"value_hash": f"value_hash {HASH64}"},
+}
+
+
+def _norm(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def test_checks_named_and_text() -> None:
+    assert set(SPEC_CHECKS) == set(EXPECTED_COLUMNS)
+    for table, spec in SPEC_CHECKS.items():
+        checks = {
+            str(c.name): _norm(str(c.sqltext))
+            for c in Base.metadata.tables[table].constraints
+            if isinstance(c, CheckConstraint)
+        }
+        expected = {f"ck_{table}_{short}": _norm(text) for short, text in spec.items()}
+        assert checks == expected, table
 
 
 def test_indexes() -> None:
@@ -166,6 +223,22 @@ def test_indexes() -> None:
         "ix_provider_usage_created_at",
     }
     assert set(idx("suppression_list")) == set()
+
+
+def test_partial_indexes_where_and_uniqueness() -> None:
+    found = {
+        str(i.name): (bool(i.unique), _norm(str(i.dialect_options["postgresql"]["where"])))
+        for t in Base.metadata.tables.values()
+        for i in t.indexes
+        if i.dialect_options["postgresql"]["where"] is not None
+    }
+    assert found == {
+        "ix_company_domains_review": (False, "status = 'REVIEW_REQUIRED'"),
+        "uq_evidence_domain_hash": (True, "company_id IS NULL"),
+        "uq_evidence_company_hash": (True, "company_id IS NOT NULL"),
+        "uq_contacts_company_value": (True, "company_id IS NOT NULL"),
+        "uq_contacts_domain_value": (True, "domain_id IS NOT NULL"),
+    }
 
 
 def test_foreign_keys_ondelete() -> None:

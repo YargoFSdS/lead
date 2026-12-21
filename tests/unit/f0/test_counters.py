@@ -11,6 +11,84 @@ from app.domain.counters import (
     validate_counters,
 )
 
+# §10: 32 chaves literais + famílias (6 + 12 + 8 + 3 = 29)
+LITERAL_KEYS = {
+    "worker.companies_seeded",
+    "worker.retries",
+    "worker.rate_limited",
+    "worker.timeouts",
+    "worker.budget_denied",
+    "worker.lease_lost",
+    "worker.job_errors",
+    "registry.active",
+    "registry.inactive",
+    "registry.not_found",
+    "registry.contacts_email",
+    "registry.contacts_phone",
+    "domain.review_required",
+    "domain.not_found",
+    "domain.free_exhausted",
+    "domain.shared",
+    "domain.blocklisted",
+    "domain.heuristic_dns_miss",
+    "search.requests",
+    "matcher.requests",
+    "matcher.invalid_responses",
+    "crawl.domains",
+    "crawl.pages",
+    "crawl.needs_js",
+    "crawl.robots_blocked",
+    "crawl.fetch_errors",
+    "contacts.found",
+    "contacts.personal",
+    "contacts.deobfuscated",
+    "contacts.suppressed",
+    "email.suppressed_skipped",
+    "email.catch_all_cached",
+}
+FAMILIES = {
+    "domain.confirmed.": [
+        "informed",
+        "import_email",
+        "registry_email",
+        "group",
+        "heuristic",
+        "search",
+    ],
+    "contacts.department.": [
+        "human_resources",
+        "technology",
+        "finance",
+        "tax",
+        "accounting",
+        "sales",
+        "procurement",
+        "legal",
+        "admin",
+        "customer_service",
+        "general",
+        "unknown",
+    ],
+    "email.status.": [
+        "not_checked",
+        "syntax_invalid",
+        "domain_invalid",
+        "deliverable",
+        "undeliverable",
+        "catch_all",
+        "unknown",
+        "temporary_error",
+    ],
+    "phone.status.": ["invalid", "format_valid", "unknown"],
+}
+
+
+def test_catalog_is_exactly_the_spec_table() -> None:
+    expected = LITERAL_KEYS | {p + m for p, ms in FAMILIES.items() for m in ms}
+    assert len(LITERAL_KEYS) == 32
+    assert len(COUNTER_KEYS) == 61
+    assert set(COUNTER_KEYS) == expected
+
 
 def test_every_key_matches_pattern() -> None:
     assert all(re.match(COUNTER_KEY_PATTERN, k) for k in COUNTER_KEYS)

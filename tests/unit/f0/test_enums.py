@@ -32,6 +32,134 @@ ALL_ENUMS = [
 ]
 
 
+SPEC_ENUMS: dict[str, list[str]] = {
+    "Step": [
+        "REGISTRY",
+        "DOMAIN_FREE",
+        "DOMAIN_PAID",
+        "CONTACTS",
+        "VALIDATE_FREE",
+        "VALIDATE_PAID",
+    ],
+    "JobStatus": [
+        "QUEUED",
+        "RUNNING",
+        "PAUSED_BUDGET",
+        "COMPLETED",
+        "COMPLETED_WITH_ERRORS",
+        "FAILED",
+        "CANCELLED",
+    ],
+    "JobItemStatus": [
+        "PENDING",
+        "RUNNING",
+        "DONE",
+        "SKIPPED",
+        "FAILED",
+        "WAITING_BUDGET",
+        "CANCELLED",
+    ],
+    "StepOutcome": ["DONE", "SKIPPED"],
+    "ImportKind": ["COMPANIES", "REVIEW_DECISIONS"],
+    "ImportStatus": ["PROCESSING", "COMPLETED", "FAILED"],
+    "Eligibility": ["PENDING", "ELIGIBLE", "INELIGIBLE", "NOT_IN_REGISTRY"],
+    "RegistryStatus": ["ACTIVE", "SUSPENDED", "UNFIT", "CLOSED", "VOID"],
+    "EmailDomainKind": ["CORPORATE", "FREE_PROVIDER", "SHARED"],
+    "CompanyDomainState": [
+        "PENDING",
+        "FREE_EXHAUSTED",
+        "CONFIRMED",
+        "REVIEW_REQUIRED",
+        "NOT_FOUND",
+    ],
+    "DomainLinkStatus": ["CANDIDATE", "CONFIRMED", "REJECTED", "REVIEW_REQUIRED"],
+    "DomainLinkKind": ["WEBSITE", "EMAIL"],
+    "DomainSource": ["INFORMED", "IMPORT_EMAIL", "REGISTRY_EMAIL", "GROUP", "HEURISTIC", "SEARCH"],
+    "DecidedBy": ["LLM", "RULE", "HUMAN"],
+    "DnsStatus": ["NOT_CHECKED", "RESOLVES", "NXDOMAIN", "NO_ADDRESS", "TEMPORARY_ERROR"],
+    "MxStatus": ["NOT_CHECKED", "HAS_MX", "IMPLICIT_MX", "NULL_MX", "NO_MX", "TEMPORARY_ERROR"],
+    "SharedReason": ["REGISTRY_ROOT_COUNT", "LINK_ROOT_COUNT", "MANUAL"],
+    "EvidenceSourceType": ["PAGE_TEXT", "MAILTO", "TEL", "STRUCTURED_DATA"],
+    "EvidenceKind": [
+        "CNPJ_EXACT",
+        "CNPJ_SAME_ROOT",
+        "CNPJ_OTHER_ROOT",
+        "NAME_MATCH",
+        "CITY_STATE",
+        "ADDRESS",
+        "AREA_CODE",
+        "CONTACT_PUBLISHED",
+    ],
+    "ContactType": ["EMAIL", "PHONE"],
+    "ContactOrigin": ["IMPORT", "SITE", "REGISTRY"],
+    "Department": [
+        "HUMAN_RESOURCES",
+        "TECHNOLOGY",
+        "FINANCE",
+        "TAX",
+        "ACCOUNTING",
+        "SALES",
+        "PROCUREMENT",
+        "LEGAL",
+        "ADMIN",
+        "CUSTOMER_SERVICE",
+        "GENERAL",
+        "UNKNOWN",
+    ],
+    "EmailCheckStatus": [
+        "NOT_CHECKED",
+        "SYNTAX_INVALID",
+        "DOMAIN_INVALID",
+        "DELIVERABLE",
+        "UNDELIVERABLE",
+        "CATCH_ALL",
+        "UNKNOWN",
+        "TEMPORARY_ERROR",
+    ],
+    "PhoneCheckStatus": ["INVALID", "FORMAT_VALID", "UNKNOWN"],
+    "PhoneLineType": ["FIXED", "MOBILE", "TOLL_FREE", "UNKNOWN"],
+    "SuppressionReason": ["OPPOSITION", "BLOCK"],
+    "MatchDecision": ["CONFIRMED", "REVIEW_REQUIRED", "REJECTED"],
+    "FetchStatus": [
+        "OK",
+        "HTTP_ERROR",
+        "BLOCKED_ROBOTS",
+        "BLOCKED_SSRF",
+        "TOO_LARGE",
+        "UNSUPPORTED_MIME",
+        "TOO_MANY_REDIRECTS",
+        "TIMEOUT",
+        "NETWORK_ERROR",
+    ],
+    "PageKind": ["HOME", "CONTACT", "ABOUT", "CAREERS", "SUPPORT", "PRIVACY", "OTHER"],
+    "IdentityBasis": [
+        "CNPJ_EXACT",
+        "HUMAN_REVIEW",
+        "IMPORTED",
+        "CNPJ_ROOT",
+        "TWO_SIGNALS",
+        "LLM_CORROBORATED",
+        "NONE",
+    ],
+}
+
+# §5.2: valores e nomes que não existem
+FORBIDDEN: dict[str, list[str]] = {
+    "RegistryStatus": ["UNKNOWN"],
+    "EmailDomainKind": ["NONE"],
+    "Eligibility": ["INACTIVE", "ACTIVE"],
+    "StepOutcome": ["FAILED_RETRYABLE", "FAILED_PERMANENT", "WAITING_BUDGET"],
+    "DnsStatus": ["RESOLVED"],
+    "EvidenceKind": ["LOCALITY", "DDD", "CONTACT"],
+    "EvidenceSourceType": ["SITE_PAGE", "JSON_LD", "TEXT", "IMPORT"],
+    "SharedReason": ["ROOT_THRESHOLD"],
+}
+FORBIDDEN_ENUMS = [
+    "HostStatus", "CompanyEligibility", "DomainLinkSource", "DomainKind", "DomainState",
+    "LineType", "ContactSourceKind",
+]  # fmt: skip
+
+
 def names(e: type[enum.StrEnum]) -> list[str]:
     return [m.name for m in e]
 
@@ -40,6 +168,20 @@ def test_all_enums_are_strenum_with_name_equal_value() -> None:
     assert len(ALL_ENUMS) == 30
     for e in ALL_ENUMS:
         assert all(m.name == m.value for m in e), e.__name__
+
+
+def test_every_enum_members_match_spec_table() -> None:
+    assert {e.__name__ for e in ALL_ENUMS} == set(SPEC_ENUMS)
+    for e in ALL_ENUMS:
+        assert names(e) == SPEC_ENUMS[e.__name__], e.__name__
+
+
+def test_forbidden_names_do_not_exist() -> None:
+    for enum_name, members in FORBIDDEN.items():
+        for member in members:
+            assert not hasattr(getattr(enums, enum_name), member), (enum_name, member)
+    for name in FORBIDDEN_ENUMS:
+        assert not hasattr(enums, name), name
 
 
 def test_step_order_matches_enum_declaration() -> None:

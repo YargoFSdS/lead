@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import os
@@ -10,6 +11,7 @@ import socket
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
@@ -43,9 +45,29 @@ TEST_DATABASE_URL = os.environ.get(  # o .env NÃO é lido nos testes
     "TEST_DATABASE_URL", "postgresql+asyncpg://app:localdev@localhost:54321/leads_test"
 )
 DB_DIRS = {"acceptance", "integration"}
+ALLOWED_DB_HOSTS = {"localhost", "127.0.0.1", "::1", "postgres_test"}
+ALEMBIC_INI = Path(__file__).parent.parent / "alembic.ini"
+
+
+def validate_test_database_url(url_text: str) -> None:
+    """Recusa URL que possa apontar para banco que não seja o de teste (sem citar a senha)."""
+    try:
+        url = make_url(url_text)
+    except Exception:  # a exceção do SQLAlchemy poderia ecoar a URL inteira
+        raise pytest.UsageError("TEST_DATABASE_URL não é uma URL de banco válida") from None
+    problems: list[str] = []
+    if url.host not in ALLOWED_DB_HOSTS:
+        problems.append(f"host {url.host!r} fora de {sorted(ALLOWED_DB_HOSTS)}")
+    if not (url.database or "").endswith("_test"):
+        problems.append(f"nome do banco {url.database!r} não termina em '_test'")
+    if {"host", "hostaddr"} & set(url.query):
+        problems.append("a query não pode ter 'host=' nem 'hostaddr='")
+    if problems:
+        raise pytest.UsageError("TEST_DATABASE_URL recusada: " + "; ".join(problems))
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    validate_test_database_url(TEST_DATABASE_URL)
     for i in range(1, 100):
         config.addinivalue_line("markers", f"R{i}: regra R{i} da spec")
 
@@ -53,8 +75,19 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     host = make_url(TEST_DATABASE_URL).host or "localhost"
     for item in items:
+        if (
+            item.get_closest_marker("enable_socket") is not None
+            or "socket_enabled" in getattr(item, "fixturenames", ())
+            or item.get_closest_marker("allow_hosts") is not None
+        ):
+            raise pytest.UsageError(
+                f"{item.nodeid}: não pode reabrir a rede (enable_socket, socket_enabled ou "
+                "allow_hosts); só o conftest libera o host do banco"
+            )
         uses_db = "db_engine" in getattr(item, "fixturenames", ())
-        if uses_db or DB_DIRS.intersection(item.path.relative_to(config.rootpath).parts):
+        in_repo = item.path.is_relative_to(config.rootpath)
+        parts = item.path.relative_to(config.rootpath).parts if in_repo else ()
+        if uses_db or DB_DIRS.intersection(parts):
             item.add_marker(pytest.mark.db)
             item.add_marker(pytest.mark.allow_hosts([host]))
 
@@ -79,7 +112,7 @@ def run(_runner: asyncio.Runner) -> Callable[[Awaitable[T]], T]:
 
 
 def _alembic(connection: Connection, action: str, revision: str) -> None:
-    cfg = Config("alembic.ini")
+    cfg = Config(str(ALEMBIC_INI))
     cfg.attributes["connection"] = connection
     getattr(command, action)(cfg, revision)
 
@@ -151,7 +184,16 @@ def migrations_engine(run: Callable[..., Any]) -> Iterator[AsyncEngine]:
             await conn.execute(text("DROP SCHEMA public CASCADE"))
             await conn.execute(text("CREATE SCHEMA public"))
 
-    run(_reset())
+    try:
+        run(_reset())
+    except Exception as exc:
+        if "does not exist" in str(exc):
+            pytest.fail(
+                f"o banco {url.database}_migrations não existe: crie-o "
+                f'(CREATE DATABASE "{url.database}_migrations") antes de rodar estes testes',
+                pytrace=False,
+            )
+        raise
     yield engine
     run(_reset())
     run(engine.dispose())
@@ -227,35 +269,38 @@ def _address_host(address: object) -> object:
     return None
 
 
-@pytest.fixture(autouse=True)
-def _guard_name_resolution_and_datagrams(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """pytest-socket 0.8.1 com `allow_hosts` só protege `connect`: fecha o resto (R25)."""
-    marker = request.node.get_closest_marker("allow_hosts")
-    if marker is None:
-        return  # `--disable-socket` já cobre tudo
-    arg = marker.args[0] if marker.args else marker.kwargs.get("allowed_hosts", [])
-    allowed = {arg} if isinstance(arg, str) else set(arg)
+@contextlib.contextmanager
+def allowed_network_hosts(hosts: set[str]) -> Iterator[None]:
+    """Guarda de rede dos testes com banco (R25): só loopback e `hosts`.
+
+    O pytest-socket 0.8.1 com `allow_hosts` só protege `connect`; aqui se fecham também a
+    resolução de nomes e os datagramas. O patch é próprio (atribuição direta, não `monkeypatch`),
+    então `monkeypatch.undo()` de um teste não o desfaz; ao sair, restaura o que havia.
+    """
 
     def check(host: object, what: str) -> None:
-        if not _host_allowed(host, allowed):
+        if not _host_allowed(host, hosts):
             raise SocketBlockedError(f"A test tried to use {what} with a host not allowed.")
 
-    real_getaddrinfo, real_gethostbyname = socket.getaddrinfo, socket.gethostbyname
+    def wrap_host(name: str) -> Callable[..., Any]:
+        real = getattr(socket, name)
+
+        def guarded(host: Any, *args: Any, **kwargs: Any) -> Any:
+            check(host, f"socket.{name}")
+            return real(host, *args, **kwargs)
+
+        return guarded
+
+    real_getnameinfo = socket.getnameinfo
     real_connect_ex, real_sendto, real_sendmsg = (
         socket.socket.connect_ex,
         socket.socket.sendto,
         socket.socket.sendmsg,
     )
 
-    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
-        check(host, "socket.getaddrinfo")
-        return real_getaddrinfo(host, *args, **kwargs)
-
-    def gethostbyname(host: Any) -> Any:
-        check(host, "socket.gethostbyname")
-        return real_gethostbyname(host)
+    def getnameinfo(sockaddr: Any, flags: Any) -> Any:
+        check(_address_host(sockaddr), "socket.getnameinfo")
+        return real_getnameinfo(sockaddr, flags)
 
     def connect_ex(self: socket.socket, address: Any) -> Any:
         check(_address_host(address), "socket.connect_ex")
@@ -266,15 +311,42 @@ def _guard_name_resolution_and_datagrams(
         return real_sendto(self, data, *args)
 
     def sendmsg(self: socket.socket, buffers: Any, *args: Any) -> Any:
-        address = args[2] if len(args) > 2 else None
-        check(_address_host(address), "socket.sendmsg")
+        check(_address_host(args[2] if len(args) > 2 else None), "socket.sendmsg")
         return real_sendmsg(self, buffers, *args)
 
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
-    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
-    monkeypatch.setattr(socket.socket, "sendto", sendto)
-    monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
+    functions = {
+        "getaddrinfo": wrap_host("getaddrinfo"),
+        "gethostbyname": wrap_host("gethostbyname"),
+        "gethostbyname_ex": wrap_host("gethostbyname_ex"),
+        "gethostbyaddr": wrap_host("gethostbyaddr"),
+        "getnameinfo": getnameinfo,
+    }
+    methods = {"connect_ex": connect_ex, "sendto": sendto, "sendmsg": sendmsg}
+    cls = socket.socket
+    saved_functions = {name: getattr(socket, name) for name in functions}
+    saved_methods = {name: getattr(cls, name) for name in methods}
+    for name, fn in functions.items():
+        setattr(socket, name, fn)
+    for name, method in methods.items():
+        setattr(cls, name, method)
+    try:
+        yield
+    finally:
+        for name, fn in saved_functions.items():
+            setattr(socket, name, fn)
+        for name, method in saved_methods.items():
+            setattr(cls, name, method)
+
+
+@pytest.fixture(autouse=True)
+def _guard_name_resolution_and_datagrams(request: pytest.FixtureRequest) -> Iterator[None]:
+    marker = request.node.get_closest_marker("allow_hosts")
+    if marker is None:
+        yield  # `--disable-socket` já cobre tudo
+        return
+    arg = marker.args[0] if marker.args else marker.kwargs.get("allowed_hosts", [])
+    with allowed_network_hosts({arg} if isinstance(arg, str) else set(arg)):
+        yield
 
 
 @pytest.fixture
