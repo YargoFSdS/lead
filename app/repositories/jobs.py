@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Mapping
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import Integer, Text, cast, func, select, update
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.domain.constants import TERMINAL_JOB_STATUSES
 from app.domain.counters import validate_counters
 from app.domain.enums import JobStatus
-from app.repositories.models import JobRow
+from app.repositories.models import JobRow, ProviderUsageRow
 from app.repositories.types import JobCreate
 
 
@@ -126,3 +127,71 @@ async def set_seed_progress(
     if done:
         values["seeded_at"] = now
     await session.execute(update(JobRow).where(JobRow.id == job_id).values(**values))
+
+
+def _check_money(**values: Decimal) -> None:
+    """Recusa valor negativo ou não finito (NaN passaria pelos `CHECK >= 0` do banco)."""
+    for name, value in values.items():
+        if not value.is_finite() or value < 0:
+            raise ValueError(f"{name} deve ser um valor finito e não negativo")
+
+
+async def reserve_budget(session: AsyncSession, job_id: UUID, amount: Decimal) -> bool:
+    """Reserva atômica numa só instrução; recusa se o job não está `RUNNING` ou estoura o limite."""
+    _check_money(amount=amount)
+    if amount == 0:
+        return True
+    result = await session.execute(
+        update(JobRow)
+        .where(
+            JobRow.id == job_id,
+            JobRow.status == JobStatus.RUNNING,
+            JobRow.spent_usd + JobRow.reserved_usd + amount <= JobRow.budget_usd,
+        )
+        .values(reserved_usd=JobRow.reserved_usd + amount)
+        .returning(JobRow.id)
+    )
+    return result.first() is not None
+
+
+async def settle_budget(
+    session: AsyncSession, job_id: UUID, *, reserved: Decimal, actual: Decimal
+) -> None:
+    """Move `reserved` de reservado para gasto `actual`; vale em qualquer status do job."""
+    _check_money(reserved=reserved, actual=actual)
+    await session.execute(
+        update(JobRow)
+        .where(JobRow.id == job_id)
+        .values(
+            reserved_usd=func.greatest(JobRow.reserved_usd - reserved, 0),
+            spent_usd=JobRow.spent_usd + actual,
+        )
+    )
+
+
+async def release_budget(session: AsyncSession, job_id: UUID, amount: Decimal) -> None:
+    await settle_budget(session, job_id, reserved=amount, actual=Decimal(0))
+
+
+async def settle_orphan_reservations(
+    session: AsyncSession, *, now: datetime
+) -> list[tuple[UUID, Decimal]]:
+    """Liquida pelo estimado as linhas de uso sem custo real (A14); só na partida do worker."""
+    rows = await session.execute(
+        update(ProviderUsageRow)
+        .where(ProviderUsageRow.job_id.is_not(None), ProviderUsageRow.actual_cost_usd.is_(None))
+        .values(
+            actual_cost_usd=ProviderUsageRow.estimated_cost_usd,
+            metadata_minimized=ProviderUsageRow.metadata_minimized.op("||")(
+                func.jsonb_build_object("outcome", "orphan")
+            ),
+        )
+        .returning(ProviderUsageRow.job_id, ProviderUsageRow.estimated_cost_usd)
+    )
+    totals: dict[UUID, Decimal] = {}
+    for job_id, cost in rows.all():
+        if job_id is not None:
+            totals[job_id] = totals.get(job_id, Decimal(0)) + cost
+    for job_id in sorted(totals):
+        await settle_budget(session, job_id, reserved=totals[job_id], actual=totals[job_id])
+    return sorted(totals.items())

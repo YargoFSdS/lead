@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Callable
@@ -49,6 +50,7 @@ from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
 from app.repositories import jobs as jobs_repo
+from app.repositories import provider_usage as usage_repo
 from app.repositories import registry as registry_repo
 from app.repositories import suppression as suppression_repo
 from app.repositories.models import (
@@ -61,6 +63,7 @@ from app.repositories.models import (
     EvidenceRow,
     ImportRow,
     JobRow,
+    ProviderUsageRow,
     SuppressionRow,
 )
 from app.repositories.types import (
@@ -71,6 +74,7 @@ from app.repositories.types import (
     JobCreate,
     LinkDecision,
     LinkProposal,
+    ProviderUsageCreate,
     RegistryRecordUpsert,
 )
 from tests.conftest import TEST_NOW
@@ -1600,3 +1604,222 @@ def test_set_seed_progress(db_session: AsyncSession, run: Callable[..., Any]) ->
     )
     row = _get_job(run, db_session, job_id)
     assert (row.seed_cursor, row.seeded_at) == ("99999999000100", later)
+
+
+def _running_job(run: Callable[..., Any], s: AsyncSession, budget: str = "1") -> uuid.UUID:
+    job_id = _job(run, s)
+    run(s.execute(update(JobRow).where(JobRow.id == job_id).values(budget_usd=Decimal(budget))))
+    run(jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW))
+    return job_id
+
+
+def _money(run: Callable[..., Any], s: AsyncSession, job_id: uuid.UUID) -> tuple[Decimal, Decimal]:
+    row = run(s.execute(select(JobRow.reserved_usd, JobRow.spent_usd).where(JobRow.id == job_id)))
+    reserved, spent = row.one()
+    return reserved, spent
+
+
+@pytest.mark.parametrize("amount", [Decimal("-1"), Decimal("NaN"), Decimal("Infinity")])
+def test_reserve_budget_recusa_valor_invalido(
+    db_session: AsyncSession, run: Callable[..., Any], amount: Decimal
+) -> None:
+    job_id = _running_job(run, db_session)
+    with pytest.raises(ValueError, match=r"deve ser|fora de"):
+        run(jobs_repo.reserve_budget(db_session, job_id, amount))
+    assert _money(run, db_session, job_id) == (Decimal(0), Decimal(0))
+
+
+def test_reserve_budget_zero_aceita_sem_tocar_no_banco(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _job(run, db_session)  # QUEUED: com valor > 0 seria recusado
+    assert run(jobs_repo.reserve_budget(db_session, job_id, Decimal(0))) is True
+    assert run(jobs_repo.reserve_budget(db_session, uuid.uuid4(), Decimal(0))) is True
+
+
+def test_reserve_budget_respeita_o_limite_exato(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _running_job(run, db_session, "0.010000")
+    assert run(jobs_repo.reserve_budget(db_session, job_id, Decimal("0.010000"))) is True
+    assert run(jobs_repo.reserve_budget(db_session, job_id, Decimal("0.000001"))) is False
+    assert _money(run, db_session, job_id)[0] == Decimal("0.010000")
+
+
+@pytest.mark.parametrize(
+    ("reserved", "actual"),
+    [
+        (Decimal("-1"), Decimal(0)),
+        (Decimal(0), Decimal("-1")),
+        (Decimal("NaN"), Decimal(0)),
+        (Decimal(0), Decimal("NaN")),
+    ],
+)
+def test_settle_budget_recusa_valor_invalido(
+    db_session: AsyncSession, run: Callable[..., Any], reserved: Decimal, actual: Decimal
+) -> None:
+    job_id = _running_job(run, db_session)
+    with pytest.raises(ValueError, match=r"deve ser|fora de"):
+        run(jobs_repo.settle_budget(db_session, job_id, reserved=reserved, actual=actual))
+
+
+def test_release_budget_recusa_valor_invalido(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _running_job(run, db_session)
+    for amount in (Decimal("-1"), Decimal("NaN")):
+        with pytest.raises(ValueError, match=r"deve ser|fora de"):
+            run(jobs_repo.release_budget(db_session, job_id, amount))
+
+
+def test_release_budget_devolve_sem_gastar(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _running_job(run, db_session)
+    assert run(jobs_repo.reserve_budget(db_session, job_id, Decimal("0.5"))) is True
+    run(jobs_repo.release_budget(db_session, job_id, Decimal("0.5")))
+    assert _money(run, db_session, job_id) == (Decimal(0), Decimal(0))
+
+
+def test_settle_budget_nao_deixa_reservado_negativo_e_vale_em_job_cancelado(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _running_job(run, db_session)
+    assert run(jobs_repo.reserve_budget(db_session, job_id, Decimal("0.2"))) is True
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.CANCELLED, now=TEST_NOW))
+    run(jobs_repo.settle_budget(db_session, job_id, reserved=Decimal("0.5"), actual=Decimal("0.3")))
+    assert _money(run, db_session, job_id) == (Decimal(0), Decimal("0.3"))
+
+
+def _usage(job_id: uuid.UUID | None, **over: Any) -> ProviderUsageCreate:
+    fields: dict[str, Any] = {
+        "job_id": job_id,
+        "provider": "fake",
+        "operation": "search",
+        "units": 1,
+        "estimated_cost_usd": Decimal("0.005"),
+    }
+    fields.update(over)
+    return ProviderUsageCreate(**fields)
+
+
+def _usage_row(run: Callable[..., Any], s: AsyncSession, usage_id: uuid.UUID) -> ProviderUsageRow:
+    run(s.flush())
+    row = run(
+        s.execute(
+            select(ProviderUsageRow)
+            .where(ProviderUsageRow.id == usage_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    return cast(ProviderUsageRow, row)
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"operation": "verify_email"},
+        {"units": -1},
+        {"estimated_cost_usd": Decimal("-0.1")},
+        {"estimated_cost_usd": Decimal("NaN")},
+    ],
+)
+def test_record_usage_recusa_entrada_invalida(
+    db_session: AsyncSession, run: Callable[..., Any], over: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match=r"deve ser|fora de"):
+        run(usage_repo.record_usage(db_session, _usage(None, **over), now=TEST_NOW))
+
+
+def test_record_e_settle_usage(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    usage_id = run(usage_repo.record_usage(db_session, _usage(None), now=TEST_NOW))
+    row = _usage_row(run, db_session, usage_id)
+    assert row.actual_cost_usd is None
+    assert row.metadata_minimized == {}
+    assert row.created_at == TEST_NOW
+    run(
+        usage_repo.settle_usage(
+            db_session,
+            usage_id,
+            units=3,
+            actual_cost_usd=Decimal("0.015"),
+            metadata_minimized={"model": "m", "input_tokens": 7},
+        )
+    )
+    row = _usage_row(run, db_session, usage_id)
+    assert (row.units, row.actual_cost_usd) == (3, Decimal("0.015"))
+    assert row.metadata_minimized == {"model": "m", "input_tokens": 7}
+    for kwargs in (
+        {"units": -1, "actual_cost_usd": Decimal(0)},
+        {"units": 1, "actual_cost_usd": Decimal("NaN")},
+        {"units": 1, "actual_cost_usd": Decimal("-1")},
+    ):
+        with pytest.raises(ValueError, match=r"deve ser|fora de"):
+            run(usage_repo.settle_usage(db_session, usage_id, metadata_minimized={}, **kwargs))
+
+
+def test_settle_orphan_reservations(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id = _running_job(run, db_session)
+    assert run(jobs_repo.reserve_budget(db_session, job_id, Decimal("0.2"))) is True
+    orphan = run(
+        usage_repo.record_usage(
+            db_session, _usage(job_id, estimated_cost_usd=Decimal("0.2")), now=TEST_NOW
+        )
+    )
+    cli = run(usage_repo.record_usage(db_session, _usage(None), now=TEST_NOW))
+    done = run(usage_repo.record_usage(db_session, _usage(job_id), now=TEST_NOW))
+    run(
+        usage_repo.settle_usage(
+            db_session, done, units=1, actual_cost_usd=Decimal("0.1"), metadata_minimized={}
+        )
+    )
+    result = run(jobs_repo.settle_orphan_reservations(db_session, now=TEST_NOW))
+    assert result == [(job_id, Decimal("0.2"))]
+    assert _money(run, db_session, job_id) == (Decimal(0), Decimal("0.2"))
+    assert _usage_row(run, db_session, orphan).metadata_minimized == {"outcome": "orphan"}
+    assert _usage_row(run, db_session, orphan).actual_cost_usd == Decimal("0.2")
+    assert _usage_row(run, db_session, cli).actual_cost_usd is None
+    assert _usage_row(run, db_session, done).metadata_minimized == {}
+    assert run(jobs_repo.settle_orphan_reservations(db_session, now=TEST_NOW)) == []
+
+
+def test_reserva_concorrente_nao_passa_do_limite(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    async def _setup() -> uuid.UUID:
+        async with committed_session_factory() as s:
+            import_id, _ = await imports_repo.create_import(
+                s, kind=ImportKind.COMPANIES, filename="a.csv", sha256=SHA, now=TEST_NOW
+            )
+            data = JobCreate(
+                import_id=import_id, options=JobOptions(), budget_usd=Decimal("0.010000")
+            )
+            job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+            await jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW)
+            await s.commit()
+            return cast(uuid.UUID, job_id)
+
+    job_id = run(_setup())
+    barrier = asyncio.Barrier(2)
+
+    async def _reserve() -> bool:
+        async with committed_session_factory() as s:
+            await barrier.wait()
+            ok = await jobs_repo.reserve_budget(s, job_id, Decimal("0.006000"))
+            await s.commit()
+            return ok
+
+    results = run(_gather(_reserve(), _reserve()))
+    assert sorted(results) == [False, True]
+
+    async def _read() -> Decimal:
+        async with committed_session_factory() as s:
+            return cast(
+                Decimal, await s.scalar(select(JobRow.reserved_usd).where(JobRow.id == job_id))
+            )
+
+    assert run(_read()) == Decimal("0.006000")
+
+
+async def _gather(*aws: Any) -> list[Any]:
+    return list(await asyncio.gather(*aws))

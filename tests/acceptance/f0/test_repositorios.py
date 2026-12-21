@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.clock import FrozenClock
 from app.core.hashing import value_hash
@@ -22,6 +24,7 @@ from app.domain.enums import (
     EvidenceKind,
     EvidenceSourceType,
     ImportKind,
+    JobStatus,
     SuppressionReason,
 )
 from app.domain.models import JobOptions
@@ -32,9 +35,23 @@ from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
 from app.repositories import jobs as jobs_repo
+from app.repositories import provider_usage as usage_repo
 from app.repositories import suppression as suppression_repo
-from app.repositories.models import CompanyRow, ContactRow, ImportRow, JobRow, SuppressionRow
-from app.repositories.types import CompanyUpsert, ContactCheckUpsert, EvidenceCreate, JobCreate
+from app.repositories.models import (
+    CompanyRow,
+    ContactRow,
+    ImportRow,
+    JobRow,
+    ProviderUsageRow,
+    SuppressionRow,
+)
+from app.repositories.types import (
+    CompanyUpsert,
+    ContactCheckUpsert,
+    EvidenceCreate,
+    JobCreate,
+    ProviderUsageCreate,
+)
 from tests.acceptance.conftest import (
     TEST_PEPPER,
     ScenarioState,
@@ -389,75 +406,179 @@ def _then_24(
     assert (row.looks_personal, row.deobfuscated) == (_sim(pf), _sim(des))
 
 
+def _read_job(
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> tuple[Decimal, Decimal]:
+    """`(reserved_usd, spent_usd)` do job do cenário, lido do banco."""
+    stmt = select(JobRow.reserved_usd, JobRow.spent_usd).where(JobRow.id == ctx.job_id)
+
+    async def _read() -> tuple[Decimal, Decimal]:
+        factory = ctx.extra.get("factory")
+        if factory is not None:
+            async with factory() as other:
+                reserved, spent = (await other.execute(stmt)).one()
+        else:
+            reserved, spent = (await db_session.execute(stmt)).one()
+        return reserved, spent
+
+    return run(_read())
+
+
 @given(parsers.parse('um job em execução confirmado no banco com orçamento de "{valor}" dólares'))
-def _given_25(valor: str) -> None:
-    raise NotImplementedError(
-        'F0-32: um job em execução confirmado no banco com orçamento de "{valor}" dólares'
-    )
+def _given_25(
+    valor: str,
+    ctx: ScenarioState,
+    committed_session_factory: Any,
+    db_connection: AsyncConnection,
+    request: pytest.FixtureRequest,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.extra["factory"] = committed_session_factory
+    # O Contexto já gravou a empresa na transação de `db_connection`; o TRUNCATE do teardown de
+    # `committed_session_factory` esperaria essa transação para sempre. Este finalizador roda antes.
+    request.addfinalizer(lambda: run(db_connection.rollback()))
+
+    async def _setup() -> None:
+        async with committed_session_factory() as s:
+            import_id, _ = await imports_repo.create_import(
+                s,
+                kind=ImportKind.COMPANIES,
+                filename="cenario.csv",
+                sha256=hashlib.sha256(b"r18").hexdigest(),
+                now=clock.now(),
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal(valor))
+            ctx.job_id, _ = await jobs_repo.create_job(s, data, now=clock.now())
+            await jobs_repo.set_job_status(s, ctx.job_id, JobStatus.RUNNING, now=clock.now())
+            await s.commit()
+
+    run(_setup())
 
 
 @when(parsers.parse('{n:d} reservas de "{valor}" dólares são tentadas ao mesmo tempo'))
-def _when_26(n: int, valor: str) -> None:
-    raise NotImplementedError(
-        'F0-32: {n:d} reservas de "{valor}" dólares são tentadas ao mesmo tempo'
-    )
+def _when_26(n: int, valor: str, ctx: ScenarioState, run: Callable[..., Any]) -> None:
+    factory = ctx.extra["factory"]
+
+    async def _one() -> bool:
+        async with factory() as s:
+            ok = await jobs_repo.reserve_budget(s, ctx.job_id, Decimal(valor))
+            await s.commit()
+            return ok
+
+    async def _all() -> list[bool]:
+        return list(await asyncio.gather(*[_one() for _ in range(n)]))
+
+    ctx.result = run(_all())
 
 
 @then(parsers.parse("exatamente {n:d} reservas são aceitas"))
-def _then_27(n: int) -> None:
-    raise NotImplementedError("F0-32: exatamente {n:d} reservas são aceitas")
+def _then_27(n: int, ctx: ScenarioState) -> None:
+    assert sum(ctx.result) == n
 
 
 @then(parsers.parse('o valor reservado do job é "{valor}"'))
-def _then_28(valor: str) -> None:
-    raise NotImplementedError('F0-32: o valor reservado do job é "{valor}"')
+def _then_28(
+    valor: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert _read_job(ctx, db_session, run)[0] == Decimal(valor)
 
 
 @given(parsers.parse('uma reserva aceita de "{valor}" dólares'))
-def _given_29(valor: str) -> None:
-    raise NotImplementedError('F0-32: uma reserva aceita de "{valor}" dólares')
+def _given_29(
+    valor: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert run(jobs_repo.reserve_budget(db_session, ctx.job_id, Decimal(valor))) is True
+    ctx.extra["reserved"] = Decimal(valor)
 
 
 @when(parsers.parse('a reserva é liquidada com custo real de "{valor}" dólares'))
-def _when_30(valor: str) -> None:
-    raise NotImplementedError('F0-32: a reserva é liquidada com custo real de "{valor}" dólares')
-
-
-@then(parsers.parse('o valor gasto do job é "{valor}"'))
-def _then_31(valor: str) -> None:
-    raise NotImplementedError('F0-32: o valor gasto do job é "{valor}"')
-
-
-@when(parsers.parse('uma reserva de "{valor}" dólares é tentada'))
-def _when_32(valor: str) -> None:
-    raise NotImplementedError('F0-32: uma reserva de "{valor}" dólares é tentada')
-
-
-@then(parsers.parse("a reserva é recusada"))
-def _then_33() -> None:
-    raise NotImplementedError("F0-32: a reserva é recusada")
-
-
-@given(parsers.parse('uma cobrança de "{valor}" dólares que ficou sem liquidar'))
-def _given_34(valor: str) -> None:
-    raise NotImplementedError('F0-32: uma cobrança de "{valor}" dólares que ficou sem liquidar')
-
-
-@when(parsers.parse("as reservas órfãs são liquidadas"))
-def _when_35() -> None:
-    raise NotImplementedError("F0-32: as reservas órfãs são liquidadas")
-
-
-@then(parsers.parse('o registro de uso da cobrança tem custo real de "{valor}" dólares'))
-def _then_36(valor: str) -> None:
-    raise NotImplementedError(
-        'F0-32: o registro de uso da cobrança tem custo real de "{valor}" dólares'
+def _when_30(
+    valor: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    run(
+        jobs_repo.settle_budget(
+            db_session, ctx.job_id, reserved=ctx.extra["reserved"], actual=Decimal(valor)
+        )
     )
 
 
+@then(parsers.parse('o valor gasto do job é "{valor}"'))
+def _then_31(
+    valor: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert _read_job(ctx, db_session, run)[1] == Decimal(valor)
+
+
+@when(parsers.parse('uma reserva de "{valor}" dólares é tentada'))
+def _when_32(
+    valor: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    ctx.result = run(jobs_repo.reserve_budget(db_session, ctx.job_id, Decimal(valor)))
+
+
+@then(parsers.parse("a reserva é recusada"))
+def _then_33(ctx: ScenarioState) -> None:
+    assert ctx.result is False
+
+
+@given(parsers.parse('uma cobrança de "{valor}" dólares que ficou sem liquidar'))
+def _given_34(
+    valor: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    assert run(jobs_repo.reserve_budget(db_session, ctx.job_id, Decimal(valor))) is True
+    ctx.extra["usage_id"] = run(
+        usage_repo.record_usage(
+            db_session,
+            ProviderUsageCreate(
+                job_id=ctx.job_id,
+                provider="fake",
+                operation="search",
+                units=1,
+                estimated_cost_usd=Decimal(valor),
+            ),
+            now=clock.now(),
+        )
+    )
+
+
+@when(parsers.parse("as reservas órfãs são liquidadas"))
+def _when_35(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    ctx.result = run(jobs_repo.settle_orphan_reservations(db_session, now=clock.now()))
+
+
+@then(parsers.parse('o registro de uso da cobrança tem custo real de "{valor}" dólares'))
+def _then_36(
+    valor: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    actual = run(
+        db_session.scalar(
+            select(ProviderUsageRow.actual_cost_usd).where(
+                ProviderUsageRow.id == ctx.extra["usage_id"]
+            )
+        )
+    )
+    assert actual == Decimal(valor)
+
+
 @then(parsers.parse("existe {n:d} registro de uso para o job"))
-def _then_37(n: int) -> None:
-    raise NotImplementedError("F0-32: existe {n:d} registro de uso para o job")
+def _then_37(n: int, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    count = run(
+        db_session.scalar(
+            select(func.count())
+            .select_from(ProviderUsageRow)
+            .where(ProviderUsageRow.job_id == ctx.job_id)
+        )
+    )
+    assert count == n
 
 
 @given(parsers.parse("um job em execução confirmado no banco com {n:d} itens {step} pendentes"))
