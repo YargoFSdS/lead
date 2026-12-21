@@ -1441,7 +1441,7 @@ def test_add_suppression_redige_evidencia_usada_por_outro_contato(
     assert (out.contacts_deleted, out.evidence_deleted, out.evidence_redacted) == (1, 0, 1)
     row = _evidence_row(run, db_session, ev)
     assert row is not None
-    assert row.excerpt == "fale com [suprimido] ou vendas@x.example"
+    assert row.excerpt == "[suprimido]"  # trecho inteiro, nunca parcial
     expected = hashlib.sha256(
         f"{row.kind.value}\x1f{row.source_url}\x1f{row.excerpt}".encode()
     ).hexdigest()
@@ -1471,7 +1471,7 @@ def test_add_suppression_redige_evidencia_usada_por_vinculo(
     assert (out.evidence_deleted, out.evidence_redacted) == (0, 1)
     row = _evidence_row(run, db_session, ev)
     assert row is not None
-    assert row.excerpt == "email [suprimido]"
+    assert row.excerpt == "[suprimido]"
 
 
 def test_add_suppression_redige_telefone_com_mascara(
@@ -1493,7 +1493,7 @@ def test_add_suppression_redige_telefone_com_mascara(
     assert (out.contacts_deleted, out.evidence_redacted) == (1, 1)
     row = _evidence_row(run, db_session, ev)
     assert row is not None
-    assert row.excerpt == "ligue [suprimido], [suprimido] ou 21 3000-0000"
+    assert row.excerpt == "[suprimido]"
     assert company
 
 
@@ -3161,7 +3161,7 @@ def test_adr7_d9_supressao_funde_evidencias_iguais_apos_redacao(
     out = _suppress(run, s, "compras@empresa.example")
     assert (out.evidence_deleted, out.evidence_redacted) == (1, 0)
     rows = run(s.execute(select(EvidenceRow).where(EvidenceRow.domain_id == did))).scalars().all()
-    assert [r.excerpt for r in rows] == ["Fale com [suprimido]"]
+    assert [r.excerpt for r in rows] == ["[suprimido]"]
     assert len(_evidence_of(run, s, link_id)) == 1
     assert _contact_row(run, s, third).evidence_id == rows[0].id
 
@@ -3748,7 +3748,7 @@ def test_supressao_redige_evidencia_da_mesma_empresa_sem_contato_ligado(
     db_session: AsyncSession, run: Callable[..., Any]
 ) -> None:
     did, first = _site_evidence(run, db_session, f"fale com {_SITE_EMAIL}")
-    other = run(
+    run(
         evidence_repo.add_evidence(
             db_session,
             _evidence_at(did, None, TEST_NOW, "ou escreva joao.silva [at] exemplo.com.br hoje"),
@@ -3758,12 +3758,10 @@ def test_supressao_redige_evidencia_da_mesma_empresa_sem_contato_ligado(
     _upsert(run, db_session, _site_contact(did, evidence_id=first))
     _upsert(run, db_session, _contact(normalized_value="x@y.example", **_site_ref(did, first)))
     out = _suppress(run, db_session, _SITE_EMAIL)
-    assert out.evidence_redacted == 2
-    for ev in (first, other):
-        row = _evidence_row(run, db_session, ev)
-        assert row is not None
-        assert "joao" not in row.excerpt
-        assert REDACTED_TEXT in row.excerpt
+    # as duas viram `[suprimido]` com o mesmo `content_hash`: a segunda funde na primeira (D9)
+    assert (out.evidence_redacted, out.evidence_deleted) == (1, 1)
+    rows = run(db_session.execute(select(EvidenceRow).where(EvidenceRow.domain_id == did)))
+    assert [r.excerpt for r in rows.scalars().all()] == [REDACTED_TEXT]
 
 
 REDACTED_TEXT = "[suprimido]"
@@ -4197,3 +4195,256 @@ def test_semeadura_concorrente_nao_conta_empresas_em_dobro(
     counters, n_items = run(read())
     assert n_items == 3
     assert counters["worker.companies_seeded"] == 3
+
+
+# ---------- revisão final 3: supressão substitui o trecho inteiro, travas sem impasse ----------
+
+_ANA = "ana.souza@exemplo.com.br"
+_BIA = "bia.lima@exemplo.com.br"
+_REDACTED_URL = "about:suprimido"
+
+
+def _evidence_with_url(did: Any, excerpt: str, url: str = "https://empresa.example/contato") -> Any:
+    return replace(
+        _evidence_at(did, None, TEST_NOW, excerpt),
+        source_url=url,
+        kind=EvidenceKind.CONTACT_PUBLISHED,
+    )
+
+
+def _domain_evidence(run: Callable[..., Any], s: AsyncSession, did: Any) -> list[EvidenceRow]:
+    rows = run(
+        s.execute(
+            select(EvidenceRow)
+            .where(EvidenceRow.domain_id == did)
+            .execution_options(populate_existing=True)
+        )
+    )
+    return list(rows.scalars().all())
+
+
+def _add_with_url(
+    run: Callable[..., Any], s: AsyncSession, did: Any, excerpt: str, url: str | None = None
+) -> uuid.UUID:
+    data = (
+        _evidence_with_url(did, excerpt) if url is None else _evidence_with_url(did, excerpt, url)
+    )
+    return cast(uuid.UUID, run(evidence_repo.add_evidence(s, data, now=TEST_NOW)))
+
+
+def _expected_hash(row: EvidenceRow) -> str:
+    return hashlib.sha256(
+        f"{row.kind.value}\x1f{row.source_url}\x1f{row.excerpt}".encode()
+    ).hexdigest()
+
+
+def test_a1_mailto_com_nul_codificado_nao_derruba_a_supressao(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    e1 = _add_with_url(run, s, did, f"fale: {_ANA}")
+    e2 = _add_with_url(run, s, did, f"mailto:ana.souza%40exemplo.com.br?body=%00 ou {_BIA}")
+    _upsert(run, s, _site_contact(did, _ANA, evidence_id=e1))
+    bia = _upsert(run, s, _site_contact(did, _BIA, evidence_id=e2))
+    out = _suppress(run, s, _ANA)
+    assert out.created
+    assert out.contacts_deleted == 1
+    assert _contact_row(run, s, bia).evidence_id == e2
+    for row in _domain_evidence(run, s, did):
+        assert "\x00" not in row.excerpt + row.source_url
+        assert "\x1f" not in row.excerpt + row.source_url
+        assert "ana.souza" not in row.excerpt.lower()
+    row2 = _evidence_row(run, s, e2)
+    assert row2 is not None
+    assert row2.excerpt == REDACTED_TEXT
+    assert row2.content_hash == _expected_hash(row2)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x.example/contato?email=ana.souza@exemplo.com.br",
+        "mailto:ana.souza@exemplo.com.br",
+        "mailto:ana.souza%40exemplo.com.br?subject=oi",
+        "https://x.example/c?e=ana.souza%2540exemplo.com.br",
+    ],
+)
+def test_a5_valor_na_source_url_troca_url_e_trecho(
+    db_session: AsyncSession, run: Callable[..., Any], url: str
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    linked = _add_with_url(run, s, did, f"fale: {_ANA} ou {_BIA}", url)
+    _add_with_url(run, s, did, "sem contato aqui", url + "&x=1")
+    _upsert(run, s, _site_contact(did, _ANA, evidence_id=linked))
+    _upsert(run, s, _site_contact(did, _BIA, evidence_id=linked))
+    out = _suppress(run, s, _ANA)
+    assert out.evidence_redacted + out.evidence_deleted == 2
+    rows = _domain_evidence(run, s, did)
+    assert {(r.source_url, r.excerpt) for r in rows} == {(_REDACTED_URL, REDACTED_TEXT)}
+    assert all(r.content_hash == _expected_hash(r) for r in rows)
+    assert len(rows) == 1  # as duas ficam idênticas e se fundem (D9)
+
+
+def test_a6_html_codificado_com_valor_vira_so_suprimido(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    ev = _add_with_url(
+        run, s, did, "&lt;script&gt;alert(1)&lt;/script&gt; ana.souza&#64;exemplo.com.br"
+    )
+    _upsert(run, s, _site_contact(did, _ANA, evidence_id=ev))
+    _upsert(run, s, _site_contact(did, _BIA, evidence_id=ev))
+    _suppress(run, s, _ANA)
+    row = _evidence_row(run, s, ev)
+    assert row is not None
+    assert row.excerpt == REDACTED_TEXT
+
+
+def test_b2_evidencia_de_outro_valor_parecido_fica_intacta(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    mine = _add_with_url(run, s, did, "fale com ana@x.com", "https://x.example/a")
+    similar = [
+        _add_with_url(run, s, did, "fale com mariana@x.com", "https://x.example/b"),
+        _add_with_url(run, s, did, "fale com ana@x.com.br", "https://x.example/c"),
+        _add_with_url(run, s, did, "CEP 01198-765 nº 4321", "https://x.example/d"),
+    ]
+    before = {
+        i: (r.excerpt, r.source_url, r.content_hash)
+        for i in similar
+        if (r := _evidence_row(run, s, i))
+    }
+    _upsert(run, s, _site_contact(did, "ana@x.com", evidence_id=mine))
+    _upsert(run, s, _site_contact(did, _BIA, evidence_id=mine))
+    _suppress(run, s, "ana@x.com")
+    for i in similar:
+        r = _evidence_row(run, s, i)
+        assert r is not None
+        assert (r.excerpt, r.source_url, r.content_hash) == before[i]
+    row = _evidence_row(run, s, mine)
+    assert row is not None
+    assert row.excerpt == REDACTED_TEXT
+
+
+def test_b2_telefone_nao_casa_cep(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    cep = _add_with_url(run, s, did, "CEP 01198-765 nº 4321", "https://x.example/d")
+    _suppress(run, s, "+5511987654321", ContactType.PHONE)
+    row = _evidence_row(run, s, cep)
+    assert row is not None
+    assert row.excerpt == "CEP 01198-765 nº 4321"
+
+
+def test_a4_valor_suprimido_nao_volta_a_entrar_em_evidence(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    _suppress(run, s, _ANA)
+    ev = _add_with_url(run, s, did, f"recrawl: {_ANA}", f"mailto:{_ANA}")
+    assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=ev)) is None
+    row = _evidence_row(run, s, ev)
+    assert row is not None
+    assert (row.excerpt, row.source_url) == (REDACTED_TEXT, _REDACTED_URL)
+    assert row.content_hash == _expected_hash(row)
+
+
+def test_a4_valor_suprimido_funde_na_evidencia_ja_suprimida(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    _suppress(run, s, _ANA)
+    first = _add_with_url(run, s, did, f"um: {_ANA}")
+    assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=first)) is None
+    second = _add_with_url(run, s, did, f"dois: {_ANA}")
+    assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=second)) is None
+    rows = _domain_evidence(run, s, did)
+    assert [r.excerpt for r in rows] == [REDACTED_TEXT]
+
+
+def test_a3_c1_escritor_com_evidencia_e_supressao_nao_se_travam(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+
+    async def _setup() -> tuple[uuid.UUID, uuid.UUID]:
+        async with f() as s:
+            did = (await domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+            ea = await evidence_repo.add_evidence(
+                s, _evidence_with_url(did, f"antigo: {_ANA}"), now=TEST_NOW
+            )
+            eb = await evidence_repo.add_evidence(
+                s, _evidence_with_url(did, f"fale: {_BIA}", "https://x.example/b"), now=TEST_NOW
+            )
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, _ANA, evidence_id=ea), pepper=PEPPER, now=TEST_NOW
+            )
+            await s.commit()
+            return did, eb
+
+    did, eb = run(_setup())
+
+    async def writer() -> str:
+        async with f() as s:
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, _BIA, evidence_id=eb), pepper=PEPPER, now=TEST_NOW
+            )
+            await asyncio.sleep(0.6)
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, _ANA, evidence_id=eb), pepper=PEPPER, now=TEST_NOW
+            )
+            await s.commit()
+            return "writer"
+
+    async def suppressor() -> str:
+        await asyncio.sleep(0.2)
+        await _suppress_commit(f, _ANA)
+        return "suppressor"
+
+    async def _go() -> list[Any]:
+        return await asyncio.gather(writer(), suppressor(), return_exceptions=True)
+
+    assert run(_go()) == ["writer", "suppressor"]
+    assert run(_count_contacts(f, _ANA)) == 0
+    assert run(_count_contacts(f, _BIA)) == 1
+
+
+def test_a3_c2_escritores_em_ordem_inversa_nao_se_travam(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+    x, y = "contador@exemplo.com.br", "fiscal@exemplo.com.br"
+
+    async def _domain(name: str) -> uuid.UUID:
+        async with f() as s:
+            did = (await domains_repo.get_or_create_domain(s, name)).id
+            await s.commit()
+            return cast(uuid.UUID, did)
+
+    d1, d2 = run(_domain("um.example.com.br")), run(_domain("dois.example.com.br"))
+
+    async def writer(did: uuid.UUID, first: str, second: str) -> str:
+        async with f() as s:
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, first), pepper=PEPPER, now=TEST_NOW
+            )
+            await asyncio.sleep(0.4)
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, second), pepper=PEPPER, now=TEST_NOW
+            )
+            await s.commit()
+            return "ok"
+
+    async def _go() -> list[Any]:
+        return await asyncio.gather(writer(d1, x, y), writer(d2, y, x), return_exceptions=True)
+
+    assert run(_go()) == ["ok", "ok"]
+    assert run(_count_contacts(f, x)) == 2
+    assert run(_count_contacts(f, y)) == 2

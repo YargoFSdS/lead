@@ -11,6 +11,7 @@ import unicodedata
 import urllib.parse
 from collections.abc import Sequence
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import delete, exists, or_, select, text, update
@@ -18,7 +19,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.hashing import value_hash
-from app.domain.constants import EVIDENCE_EXCERPT_MAX_CHARS
+from app.core.normalize import normalize_email, normalize_phone_br
 from app.domain.enums import ContactType, SuppressionReason
 from app.repositories.evidence import evidence_content_hash
 from app.repositories.models import (
@@ -31,71 +32,114 @@ from app.repositories.models import (
 from app.repositories.types import SuppressionOutcome
 
 REDACTED = "[suprimido]"
-_ZERO_WIDTH = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
-_AT = r"\s*(?:@|\[at\]|\(at\)|\{at\}|\[arroba\]|\(arroba\)|\barroba\b|\bat\b)\s*"
-_DOT = r"\s*(?:\.|\[\.\]|\[dot\]|\(dot\)|\[ponto\]|\(ponto\))\s*"
-_GAP = r"\D{0,4}"
+REDACTED_URL = "about:suprimido"  # `source_url` é `Text NOT NULL` sem CHECK: qualquer texto serve
+_FOLD_ROUNDS = 16
+_INVISIBLE = re.compile("[\u034f\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+_AT_WORD = re.compile(r"[\[(<{]\s{0,3}(?:at|arroba)\s{0,3}[\])>}]|\s+(?:at|arroba)(?=\s)", re.I)
+_DOT_WORD = re.compile(r"[\[(<{]\s{0,3}(?:dot|ponto)\s{0,3}[\])>}]|\s+(?:dot|ponto)(?=\s)", re.I)
+_SEP = r"[\W_]{0,6}"  # separador: nem dígito nem letra; limitado, sem aninhar quantificadores
+_GAP = r"\s{0,3}"
+_PHONE_PREFIX = (
+    r"(?:0{0,2}\+?" + _SEP + r"55" + _SEP + r")?(?:0" + _SEP + r"(?:xx|\d{2})?" + _SEP + r")?"
+)
 
 
-def _fold(text: str) -> str:
-    """Forma comparável: entidades HTML, `%xx`, NFKC e sem caracteres de largura zero."""
-    text = urllib.parse.unquote(html.unescape(text))
-    return _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", text))
+def _plain_char(c: str) -> str:
+    """Sem `Cf` (invisíveis), dígitos de qualquer escrita em ASCII e o ponto ideográfico em `.`."""
+    category = unicodedata.category(c)
+    if category == "Cf":
+        return ""
+    if category == "Nd":
+        return str(unicodedata.digit(c))
+    return "." if c == "\u3002" else c
+
+
+def _fold(text: str) -> str | None:
+    """Forma comparável, ou `None` se não estabiliza em `_FOLD_ROUNDS` rodadas (falha fechada).
+
+    Cada rodada: NFKC, entidades HTML, `%xx`, sem `Cf` nem seletores de variação, `at`/`dot` por
+    extenso. Repete até não mudar mais, para pegar camadas aninhadas (`%2540`, `&amp;#64;`).
+    """
+    for _ in range(_FOLD_ROUNDS):
+        new = urllib.parse.unquote(html.unescape(unicodedata.normalize("NFKC", text)))
+        new = "".join(map(_plain_char, new))
+        new = _DOT_WORD.sub(".", _AT_WORD.sub("@", _INVISIBLE.sub("", new)))
+        if new == text:
+            return text
+        text = new
+    return None
 
 
 def _email_pattern(normalized_value: str) -> re.Pattern[str]:
-    parts = {"@": _AT, ".": _DOT}
-    body = "".join(parts.get(c) or re.escape(c) for c in normalized_value)
-    return re.compile(body, re.IGNORECASE)
+    local, _, domain = normalized_value.rpartition("@")
+
+    def labels(part: str) -> str:
+        return (_GAP + r"\." + _GAP).join(re.escape(label) for label in part.split("."))
+
+    body = labels(local) + _GAP + "@" + _GAP + labels(domain)
+    return re.compile(
+        r"(?<![A-Za-z0-9._%+-])" + body + r"(?![A-Za-z0-9-])(?!\.[A-Za-z])", re.IGNORECASE
+    )
 
 
 def _phone_patterns(normalized_value: str) -> list[re.Pattern[str]]:
-    """Padrões do telefone com e sem prefixo/DDD; o mais longo primeiro."""
+    """Padrões do telefone com DDD (e prefixos opcionais) e só o número local."""
     full = re.sub(r"\D", "", normalized_value)
     national = full[2:] if full.startswith("55") and len(full) > 10 else full
-    prefix = r"(?<!\d)\+?\(?(?:55" + _GAP + r")?(?:\(?0(?:xx)?\)?" + _GAP + r")?\(?"
-    patterns = [re.compile(prefix + _GAP.join(national) + r"(?!\d)")]
+    patterns = [re.compile(r"(?<!\d)" + _PHONE_PREFIX + _SEP.join(national) + r"(?!\d)")]
     if len(national) > 8:
-        local = national[2:]
-        patterns.append(re.compile(r"(?<!\d)" + _GAP.join(local) + r"(?!\d)"))
+        patterns.append(re.compile(r"(?<!\d)" + _SEP.join(national[2:]) + r"(?!\d)"))
     return patterns
 
 
-def _patterns(contact_type: ContactType, normalized_value: str) -> list[re.Pattern[str]]:
+def value_patterns(contact_type: ContactType, normalized_value: str) -> list[re.Pattern[str]]:
+    """Padrões do valor; valor degenerado (que geraria padrão com backtracking) é recusado."""
+    _validate_value(contact_type, normalized_value)
     if contact_type == ContactType.EMAIL:
         return [_email_pattern(normalized_value)]
     return _phone_patterns(normalized_value)
 
 
-def _sub_all(patterns: list[re.Pattern[str]], text: str) -> str:
-    for pattern in patterns:
-        text = pattern.sub(REDACTED, text)
-    return text
-
-
-def _contains(patterns: list[re.Pattern[str]], text: str) -> bool:
-    return any(p.search(text) for p in patterns)
+def _hit(patterns: list[re.Pattern[str]], text: str) -> bool:
+    """O valor aparece no texto, literal ou disfarçado; fold instável conta como aparece."""
+    if any(p.search(text) for p in patterns):
+        return True
+    folded = _fold(text)
+    return folded is None or any(p.search(folded) for p in patterns)
 
 
 def redact_excerpt(contact_type: ContactType, normalized_value: str, excerpt: str) -> str:
-    """Troca toda ocorrência do valor por `[suprimido]`, inclusive disfarçada.
+    """`[suprimido]` se o trecho contém o valor (literal ou disfarçado), senão o trecho intacto.
 
-    Casa a forma literal; se sobrar o valor depois de decodificar (HTML, `%xx`, NFKC, largura
-    zero), refaz a troca no texto decodificado. E-mail aceita `[at]`, `(arroba)`, espaços ao redor
-    do `@`; telefone, separadores quaisquer, `0`/`0xx`/`+55` e a forma sem DDD.
+    Nunca devolve texto decodificado nem parcial: trecho com o valor é substituído por inteiro.
     """
-    patterns = _patterns(contact_type, normalized_value)
-    out = _sub_all(patterns, excerpt)
-    folded = _fold(out)
-    if _contains(patterns, folded):
-        return _sub_all(patterns, folded)
-    return out
+    if _hit(value_patterns(contact_type, normalized_value), excerpt):
+        return REDACTED
+    return excerpt
 
 
-async def lock_value(session: AsyncSession, contact_type: ContactType, digest: str) -> None:
-    """Trava de transação por `(type, value_hash)`: serializa supressão e gravação (R17)."""
+def _validate_value(contact_type: ContactType, normalized_value: str) -> None:
+    """Recusa valor que não seja a forma normalizada (mensagem fixa, sem o valor)."""
+    if contact_type == ContactType.EMAIL:
+        ok = normalize_email(normalized_value) == normalized_value
+    else:
+        digits = sum(c.isdigit() for c in normalized_value)
+        ok = normalize_phone_br(normalized_value) == normalized_value and digits >= 10
+    if not ok:
+        raise ValueError("valor de supressão inválido")
+
+
+async def lock_value(
+    session: AsyncSession, contact_type: ContactType, digest: str, *, shared: bool = False
+) -> None:
+    """Trava de transação por `(type, value_hash)` (R17).
+
+    A supressão toma a exclusiva; quem grava contato ou verificação toma a compartilhada: gravações
+    não se bloqueiam entre si (sem impasse por ordem de valores) e a supressão espera todas.
+    """
+    function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
     await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        text(f"SELECT {function}(hashtextextended(:key, 0))"),
         {"key": f"{contact_type.value}:{digest}"},
     )
 
@@ -123,6 +167,58 @@ async def _merge_into(session: AsyncSession, redacted_id: UUID, existing_id: UUI
     await session.execute(delete(EvidenceRow).where(EvidenceRow.id == redacted_id))
 
 
+async def _in_use(session: AsyncSession, evidence_id: UUID) -> bool:
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(ContactRow.evidence_id == evidence_id)
+                | exists().where(CompanyDomainEvidenceRow.evidence_id == evidence_id)
+            )
+        )
+    )
+
+
+async def scrub_evidence(
+    session: AsyncSession,
+    evidence: EvidenceRow,
+    patterns: list[re.Pattern[str]],
+    *,
+    force: bool,
+) -> Literal["none", "redacted", "deleted"]:
+    """Troca o trecho inteiro por `[suprimido]` se ele ou a `source_url` tem o valor.
+
+    `force` (evidência ligada ao contato apagado) troca o trecho mesmo sem achar o valor: falha
+    fechada. Se o valor está na `source_url`, ela vira `about:suprimido`. O `content_hash` é
+    recalculado; se colide com outra evidência do mesmo escopo, funde nela (ADR-0007, D9).
+    """
+    url_hit = _hit(patterns, evidence.source_url)
+    if not (force or url_hit or _hit(patterns, evidence.excerpt)):
+        return "none"
+    source_url = REDACTED_URL if url_hit else evidence.source_url
+    if evidence.excerpt == REDACTED and source_url == evidence.source_url:
+        return "none"
+    new_hash = evidence_content_hash(evidence.kind.value, source_url, REDACTED)
+    existing = await session.scalar(
+        select(EvidenceRow.id).where(
+            EvidenceRow.id != evidence.id,
+            EvidenceRow.domain_id == evidence.domain_id,
+            EvidenceRow.company_id.is_(None)
+            if evidence.company_id is None
+            else EvidenceRow.company_id == evidence.company_id,
+            EvidenceRow.content_hash == new_hash,
+        )
+    )
+    if existing is not None:
+        await _merge_into(session, evidence.id, existing)
+        return "deleted"
+    await session.execute(
+        update(EvidenceRow)
+        .where(EvidenceRow.id == evidence.id)
+        .values(excerpt=REDACTED, source_url=source_url, content_hash=new_hash)
+    )
+    return "redacted"
+
+
 async def _lock_candidates(
     session: AsyncSession,
     evidence_ids: set[UUID],
@@ -131,7 +227,8 @@ async def _lock_candidates(
 ) -> list[EvidenceRow]:
     """Evidências a examinar (ligadas ao contato e as da mesma empresa/domínio), travadas por `id`.
 
-    A trava em ordem de `id` evita perda de atualização e impasse entre supressões concorrentes.
+    A trava em ordem de `id` evita perda de atualização e impasse entre supressões concorrentes;
+    `FOR NO KEY UPDATE` não conflita com o `KEY SHARE` que a FK de um contato novo toma.
     """
     scope = [EvidenceRow.id.in_(evidence_ids)] if evidence_ids else []
     if company_ids:
@@ -150,7 +247,7 @@ async def _lock_candidates(
         select(EvidenceRow)
         .where(or_(*scope))
         .order_by(EvidenceRow.id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
     return list(rows.scalars().all())
@@ -166,6 +263,7 @@ async def add_suppression(
     now: datetime,
 ) -> SuppressionOutcome:
     """Suprime o valor e apaga ou redige tudo que o guarda (R17), na transação do chamador."""
+    _validate_value(contact_type, normalized_value)
     digest = value_hash(normalized_value, pepper)
     await lock_value(session, contact_type, digest)
     inserted = await session.execute(
@@ -193,55 +291,19 @@ async def add_suppression(
     )
     checks_deleted = len(checks.all())
 
-    patterns = _patterns(contact_type, normalized_value)
+    patterns = value_patterns(contact_type, normalized_value)
     candidates = await _lock_candidates(session, evidence_ids, company_ids, domain_ids)
     evidence_deleted = 0
     evidence_redacted = 0
     for evidence in candidates:
-        evidence_id = evidence.id
-        linked = evidence_id in evidence_ids
-        if linked:
-            in_use = await session.scalar(
-                select(
-                    exists().where(ContactRow.evidence_id == evidence_id)
-                    | exists().where(CompanyDomainEvidenceRow.evidence_id == evidence_id)
-                )
-            )
-            if not in_use:
-                await session.execute(delete(EvidenceRow).where(EvidenceRow.id == evidence_id))
-                evidence_deleted += 1
-                continue
-        elif not _contains(patterns, evidence.excerpt) and not _contains(
-            patterns, _fold(evidence.excerpt)
-        ):
-            continue
-        excerpt = redact_excerpt(contact_type, normalized_value, evidence.excerpt)
-        if excerpt == evidence.excerpt:
-            if not linked:
-                continue
-            excerpt = REDACTED  # falha fechada: o trecho ligado ao contato não pode ficar igual
-        excerpt = excerpt[:EVIDENCE_EXCERPT_MAX_CHARS]
-        new_hash = evidence_content_hash(evidence.kind.value, evidence.source_url, excerpt)
-        existing = await session.scalar(
-            select(EvidenceRow.id).where(
-                EvidenceRow.id != evidence_id,
-                EvidenceRow.domain_id == evidence.domain_id,
-                EvidenceRow.company_id.is_(None)
-                if evidence.company_id is None
-                else EvidenceRow.company_id == evidence.company_id,
-                EvidenceRow.content_hash == new_hash,
-            )
-        )
-        if existing is not None:
-            await _merge_into(session, evidence_id, existing)
+        linked = evidence.id in evidence_ids
+        if linked and not await _in_use(session, evidence.id):
+            await session.execute(delete(EvidenceRow).where(EvidenceRow.id == evidence.id))
             evidence_deleted += 1
             continue
-        await session.execute(
-            update(EvidenceRow)
-            .where(EvidenceRow.id == evidence_id)
-            .values(excerpt=excerpt, content_hash=new_hash)
-        )
-        evidence_redacted += 1
+        outcome = await scrub_evidence(session, evidence, patterns, force=linked)
+        evidence_deleted += outcome == "deleted"
+        evidence_redacted += outcome == "redacted"
 
     return SuppressionOutcome(
         created=created,

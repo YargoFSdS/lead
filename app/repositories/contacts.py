@@ -31,9 +31,10 @@ from app.repositories.models import (
     CompanyDomainRow,
     ContactCheckRow,
     ContactRow,
+    EvidenceRow,
     SuppressionRow,
 )
-from app.repositories.suppression import lock_value
+from app.repositories.suppression import lock_value, scrub_evidence, value_patterns
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
 
 _COMPANY_OWNED = (ContactOrigin.IMPORT, ContactOrigin.REGISTRY)
@@ -60,14 +61,32 @@ async def _is_suppressed(session: AsyncSession, contact_type: ContactType, diges
     )
 
 
+async def _scrub_suppressed_evidence(session: AsyncSession, data: ContactUpsert) -> None:
+    """Valor suprimido que chega com evidência: o trecho dela vira `[suprimido]` agora (R17)."""
+    evidence = (
+        await session.execute(
+            select(EvidenceRow)
+            .where(EvidenceRow.id == data.evidence_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if evidence is not None:
+        await scrub_evidence(
+            session, evidence, value_patterns(data.type, data.normalized_value), force=True
+        )
+
+
 async def upsert_contact(
     session: AsyncSession, data: ContactUpsert, *, pepper: bytes, now: datetime
 ) -> UUID | None:
     """Grava ou atualiza o contato; `None` se o valor está suprimido (R17)."""
     _validate_owner(data)
     digest = value_hash(data.normalized_value, pepper)
-    await lock_value(session, data.type, digest)
+    await lock_value(session, data.type, digest, shared=True)
     if await _is_suppressed(session, data.type, digest):
+        if data.evidence_id is not None:
+            await _scrub_suppressed_evidence(session, data)
         return None
     stmt = insert(ContactRow).values(
         id=uuid.uuid4(),
@@ -141,7 +160,7 @@ async def upsert_contact_check(
     """
     _validate_check(data)
     digest = value_hash(data.normalized_value, pepper)
-    await lock_value(session, data.type, digest)
+    await lock_value(session, data.type, digest, shared=True)
     if await _is_suppressed(session, data.type, digest):
         return False
     stmt = insert(ContactCheckRow).values(

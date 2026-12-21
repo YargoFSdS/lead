@@ -1,8 +1,11 @@
 """Canal para o adaptador informar o consumo real de um provedor pago."""
 
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
+
+from app.core.logging import mask_text
 
 _MAX_METADATA_STR = 64
 _ALLOWED_METADATA_KEYS = frozenset(
@@ -17,6 +20,7 @@ _ALLOWED_METADATA_KEYS = frozenset(
         "outcome",
     }
 )
+_SAFE_STR = re.compile(r"[A-Za-z0-9_.:/-]*")
 type MetadataValue = str | int | Decimal
 
 
@@ -29,6 +33,8 @@ def _validate_metadata(metadata: dict[str, MetadataValue]) -> None:
         if isinstance(value, str):
             if len(value) > _MAX_METADATA_STR:
                 raise ValueError(f"valor de metadata excede {_MAX_METADATA_STR} caracteres: {key}")
+            if _SAFE_STR.fullmatch(value) is None or mask_text(value) != value:
+                raise ValueError(f"valor de metadata inválido: {key}")
         elif isinstance(value, Decimal):
             if not value.is_finite():
                 raise ValueError(f"valor de metadata não finito: {key}")

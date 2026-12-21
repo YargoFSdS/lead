@@ -145,6 +145,7 @@ def test_rejected_call_leaves_no_partial_effect() -> None:
     "good",
     [
         {"model": "m", "prompt_version": "v1", "reason": "r", "outcome": "ok"},
+        {"model": "claude-haiku-4-5", "prompt_version": "v1.2", "reason": "no_key:403"},
         {"input_tokens": 10, "output_tokens": 0, "http_status": 200},
         {"credits": Decimal("1.5")},
         {"model": "x" * 64},
@@ -165,6 +166,10 @@ def test_metadata_accepts_allowed(good: dict[str, str | int | Decimal]) -> None:
         {"model": True},
         {"input_tokens": 1.5},
         {"model": b"x"},
+        {"reason": "joao.silva@exemplo.com.br"},
+        {"reason": "joao silva"},
+        {"outcome": "11987654321"},
+        {"model": "a@b"},
         {"model": None},
         {"credits": Decimal("NaN")},
         {"credits": Decimal("Infinity")},
