@@ -32,12 +32,13 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 
 | Trilha | Arquivo | Cenários |
 |---|---|---|
-| f0 | `tests/acceptance/f0/configuracao.feature` | 11 |
+| f0 | `tests/acceptance/f0/configuracao.feature` | 16 |
 | f0 | `tests/acceptance/f0/migracao.feature` | 8 |
 | f0 | `tests/acceptance/f0/normalizadores.feature` | 11 |
 | f0 | `tests/acceptance/f0/pipeline_stubs.feature` | 13 |
 | f0 | `tests/acceptance/f0/privacidade_logs.feature` | 7 |
 | f0 | `tests/acceptance/f0/repositorios.feature` | 42 |
+| f0 | `tests/acceptance/f0/steps_compartilhados.feature` | 5 |
 | t1 | `tests/acceptance/t1/decisoes_revisao.feature` | 12 |
 | t1 | `tests/acceptance/t1/importacao_empresas.feature` | 23 |
 | t1 | `tests/acceptance/t1/privacidade_importacao.feature` | 8 |
@@ -79,7 +80,7 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | features | `tests/integration/features/metricas_piloto.feature` | 5 |
 | features | `tests/integration/features/provedores_pagos.feature` | 6 |
 
-**Total:** 706 cenários.
+**Total:** 716 cenários (706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem).
 
 ```bash
 # regerar a contagem

@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import socket
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from pydantic import ValidationError
 from pytest_bdd import given, parsers, scenarios, then, when
-from pytest_socket import SocketBlockedError, SocketConnectBlockedError
+from pytest_socket import (
+    SocketBlockedError,
+    SocketConnectBlockedError,
+    disable_socket,
+    enable_socket,
+)
 
 from app.core.errors import AppError
 from app.core.settings import Settings
 from app.core.tariffs import load_tariffs
+from app.core.usage import Charge, MetadataValue, current_charge, report_usage
 from tests.acceptance.conftest import ScenarioState
+from tests.conftest import allowed_network_hosts
 
 scenarios("f0/configuracao.feature")
 
@@ -162,3 +170,91 @@ def _then_13() -> None:
 @then(parsers.parse("cada fake registrou exatamente {n:d} chamada"))
 def _then_14(n: int) -> None:
     raise NotImplementedError("F0-36: cada fake registrou exatamente {n:d} chamada")
+
+
+@given(parsers.parse('uma cobrança aberta do provedor "{provedor}" para a operação "{operacao}"'))
+def _given_4(ctx: ScenarioState, provedor: str, operacao: str) -> None:
+    ctx.extra["charge"] = Charge(provedor, operacao, 1, Decimal("0.005"))
+
+
+def _informar(
+    ctx: ScenarioState,
+    *,
+    units: int | None = None,
+    metadata: dict[str, MetadataValue] | None = None,
+) -> None:
+    token = current_charge.set(ctx.extra["charge"])
+    try:
+        report_usage(units=units, metadata=metadata)
+    except (ValueError, RuntimeError) as erro:
+        ctx.error = erro
+    finally:
+        current_charge.reset(token)
+
+
+@when(parsers.parse("o consumo de {unidades:d} unidades com http_status {status:d} é informado"))
+def _when_7(ctx: ScenarioState, unidades: int, status: int) -> None:
+    _informar(ctx, units=unidades, metadata={"http_status": status})
+
+
+@when(parsers.parse("a cobrança é liquidada"))
+def _when_8(ctx: ScenarioState) -> None:
+    ctx.extra["charge"].settled = True
+
+
+@when(parsers.parse('o metadado "{chave}" com valor "{valor}" é informado'))
+def _when_9(ctx: ScenarioState, chave: str, valor: str) -> None:
+    _informar(ctx, metadata={chave: valor})
+
+
+@when(
+    parsers.parse(
+        'um teste com banco liberado tenta enviar um datagrama UDP para "{host}" na porta {porta:d}'
+    )
+)
+def _when_10(ctx: ScenarioState, host: str, porta: int) -> None:
+    """Reabre sockets só aqui; o `sendto` real é trocado por um sentinela que nunca envia."""
+    alcancou_a_rede: list[bool] = []
+
+    def sentinela(self: socket.socket, *args: object) -> int:
+        alcancou_a_rede.append(True)
+        return 0
+
+    original = socket.socket.sendto
+    enable_socket()
+    try:
+        socket.socket.sendto = sentinela  # type: ignore[assignment,method-assign]
+        with allowed_network_hosts(set()), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.sendto(b"x", (host, porta))
+            except SocketBlockedError as erro:
+                ctx.error = erro
+    finally:
+        socket.socket.sendto = original  # type: ignore[method-assign]
+        disable_socket(allow_unix_socket=True)
+    assert not alcancou_a_rede, "o datagrama passou pela guarda"
+
+
+@then(parsers.parse("o consumo registrado é de {unidades:d} unidades"))
+def _then_15(ctx: ScenarioState, unidades: int) -> None:
+    assert ctx.extra["charge"].actual_units == unidades
+
+
+@then(parsers.parse('o metadado "{chave}" registrado é {valor:d}'))
+def _then_16(ctx: ScenarioState, chave: str, valor: int) -> None:
+    assert ctx.extra["charge"].metadata[chave] == valor
+
+
+@then(parsers.parse("o informe é recusado"))
+def _then_17(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, (ValueError, RuntimeError))
+
+
+@then(parsers.parse('a mensagem do erro não contém "{texto}"'))
+def _then_18(ctx: ScenarioState, texto: str) -> None:
+    assert texto not in str(ctx.error)
+
+
+@then(parsers.parse("o envio é bloqueado pelo ambiente de teste"))
+def _then_19(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, SocketBlockedError)
