@@ -1,12 +1,13 @@
-"""Repositório da fila de itens do job (spec 00 §5.7, `job_items.py`; R19).
+"""Repositório da fila de itens do job (spec 00 §5.7, `job_items.py`; R19, R29).
 
 A reserva usa `FOR UPDATE OF job_items SKIP LOCKED`; o token de posse é o próprio `locked_until`.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -23,6 +24,7 @@ from app.domain.constants import (
 )
 from app.domain.enums import JobItemStatus, JobStatus, Step
 from app.domain.models import JobOptions
+from app.repositories.jobs import increment_counters
 from app.repositories.models import JobItemRow, JobRow
 from app.repositories.types import ClaimedItem
 
@@ -258,3 +260,106 @@ async def count_pending(session: AsyncSession, job_id: UUID, step: Step) -> int:
         )
     )
     return count or 0
+
+
+_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")  # spec §5.1.3
+_BUDGET_ERROR_CODE = "BUDGET_EXCEEDED"
+
+
+async def _lock_job_status(session: AsyncSession, job_id: UUID) -> JobStatus | None:
+    """Lê o status do job com `FOR SHARE` (V07): serializa com `set_job_status`."""
+    return await session.scalar(
+        select(JobRow.status).where(JobRow.id == job_id).with_for_update(read=True)
+    )
+
+
+async def _finish_owned(session: AsyncSession, item: ClaimedItem, **values: Any) -> bool:
+    """Grava o desfecho só se o token de posse ainda vale (R29); `False` = posse perdida."""
+    result = await session.execute(
+        update(JobItemRow)
+        .where(
+            JobItemRow.id == item.id,
+            JobItemRow.status == JobItemStatus.RUNNING,
+            JobItemRow.locked_until == item.locked_until,
+        )
+        .values(locked_until=None, **values)
+        .returning(JobItemRow.id)
+    )
+    return result.first() is not None
+
+
+async def complete_item(
+    session: AsyncSession,
+    item: ClaimedItem,
+    *,
+    status: JobItemStatus,
+    now: datetime,
+    next_step: Step | None = None,
+    counters: Mapping[str, int] | None = None,
+) -> bool:
+    """Conclui (`DONE`/`SKIPPED`), soma contadores e cria a etapa seguinte, de uma vez (R29)."""
+    if status not in (JobItemStatus.DONE, JobItemStatus.SKIPPED):
+        raise ValueError(f"complete_item aceita só DONE ou SKIPPED, recebeu {status}")
+    job_status = await _lock_job_status(session, item.job_id)  # primeiro o job, depois o item
+    if not await _finish_owned(session, item, status=status, error_code=None, updated_at=now):
+        return False
+    if counters:
+        await increment_counters(session, item.job_id, counters)
+    if next_step is not None and job_status in (JobStatus.RUNNING, JobStatus.PAUSED_BUDGET):
+        parked = job_status == JobStatus.PAUSED_BUDGET and next_step in PAID_STEPS
+        await session.execute(
+            insert(JobItemRow)
+            .values(
+                id=uuid.uuid4(),
+                job_id=item.job_id,
+                company_id=item.company_id,
+                step=next_step,
+                status=JobItemStatus.WAITING_BUDGET if parked else JobItemStatus.PENDING,
+                priority=STEP_PRIORITY[next_step],
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(index_elements=["job_id", "company_id", "step"])
+        )
+    return True
+
+
+async def fail_item(
+    session: AsyncSession,
+    item: ClaimedItem,
+    *,
+    error_code: str,
+    now: datetime,
+    counters: Mapping[str, int] | None = None,
+) -> bool:
+    """Item vira `FAILED` com o código; soma contadores (R29)."""
+    if not _ERROR_CODE_RE.fullmatch(error_code):
+        raise ValueError("error_code fora do padrão ^[A-Z][A-Z0-9_]{0,63}$")
+    if not await _finish_owned(
+        session, item, status=JobItemStatus.FAILED, error_code=error_code, updated_at=now
+    ):
+        return False
+    if counters:
+        await increment_counters(session, item.job_id, counters)
+    return True
+
+
+async def mark_waiting_budget(
+    session: AsyncSession,
+    item: ClaimedItem,
+    *,
+    now: datetime,
+    counters: Mapping[str, int] | None = None,
+) -> bool:
+    """Item vira `WAITING_BUDGET` (terminal; a tentativa não é devolvida)."""
+    if not await _finish_owned(
+        session,
+        item,
+        status=JobItemStatus.WAITING_BUDGET,
+        error_code=_BUDGET_ERROR_CODE,
+        updated_at=now,
+    ):
+        return False
+    if counters:
+        await increment_counters(session, item.job_id, counters)
+    return True

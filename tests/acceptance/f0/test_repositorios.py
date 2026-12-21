@@ -24,6 +24,7 @@ from app.domain.enums import (
     EvidenceKind,
     EvidenceSourceType,
     ImportKind,
+    JobItemStatus,
     JobStatus,
     Step,
     SuppressionReason,
@@ -723,47 +724,86 @@ def _then_48(n: int, ctx: ScenarioState) -> None:
     assert len(ctx.result) == n
 
 
+def _complete(
+    ctx: ScenarioState,
+    token: Any,
+    outcome: str,
+    proximo: str,
+    n: str,
+    chave: str,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.result = run(
+        items_repo.complete_item(
+            db_session,
+            token,
+            status=JobItemStatus[outcome],
+            now=clock.now(),
+            next_step=Step[proximo],
+            counters={chave: int(n)},
+        )
+    )
+
+
 @when(
     parsers.re(
         r"o item reservado é concluído como (?P<outcome>[A-Z_]+) "
-        r"propondo (?P<proximo>[A-Z_]+) e somando (?P<n>\\d+) em "
+        r"propondo (?P<proximo>[A-Z_]+) e somando (?P<n>\d+) em "
         r'"(?P<chave>[^"]+)"'
     )
 )
-def _when_49(outcome: str, proximo: str, n: str, chave: str) -> None:
-    raise NotImplementedError(
-        "F0-34: o item reservado é concluído como {outcome} propondo "
-        '{proximo} e somando {n} em "{chave}"'
-    )
+def _when_49(
+    outcome: str,
+    proximo: str,
+    n: str,
+    chave: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _complete(ctx, ctx.extra["claimed"], outcome, proximo, n, chave, db_session, run, clock)
 
 
 @then(parsers.parse("a conclusão é aceita"))
-def _then_50() -> None:
-    raise NotImplementedError("F0-34: a conclusão é aceita")
+def _then_50(ctx: ScenarioState) -> None:
+    assert ctx.result is True
 
 
 @given(parsers.parse("outro worker reservou o item de novo"))
-def _given_51() -> None:
-    raise NotImplementedError("F0-34: outro worker reservou o item de novo")
+def _given_51(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    claimed = run(items_repo.claim_items(db_session, now=clock.now(), limit=1, job_id=ctx.job_id))
+    assert len(claimed) == 1
+    ctx.extra["reclaimed"] = claimed[0]
 
 
 @when(
     parsers.re(
         r"o primeiro worker conclui o item como (?P<outcome>[A-Z_]+) "
-        r"propondo (?P<proximo>[A-Z_]+) e somando (?P<n>\\d+) em "
+        r"propondo (?P<proximo>[A-Z_]+) e somando (?P<n>\d+) em "
         r'"(?P<chave>[^"]+)"'
     )
 )
-def _when_52(outcome: str, proximo: str, n: str, chave: str) -> None:
-    raise NotImplementedError(
-        "F0-34: o primeiro worker conclui o item como {outcome} "
-        'propondo {proximo} e somando {n} em "{chave}"'
-    )
+def _when_52(
+    outcome: str,
+    proximo: str,
+    n: str,
+    chave: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _complete(ctx, ctx.extra["claimed"], outcome, proximo, n, chave, db_session, run, clock)
 
 
 @then(parsers.parse("a conclusão é recusada"))
-def _then_53() -> None:
-    raise NotImplementedError("F0-34: a conclusão é recusada")
+def _then_53(ctx: ScenarioState) -> None:
+    assert ctx.result is False
 
 
 @when(parsers.parse('o item reservado é devolvido à fila com o erro "{codigo}"'))

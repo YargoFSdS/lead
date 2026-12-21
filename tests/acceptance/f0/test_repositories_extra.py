@@ -2099,6 +2099,179 @@ def test_fail_exhausted_leases(db_session: AsyncSession, run: Callable[..., Any]
     assert run(items_repo.fail_exhausted_leases(db_session, now=now)) == []
 
 
+def _claim_one(
+    run: Callable[..., Any],
+    s: AsyncSession,
+    step: Step = Step.REGISTRY,
+    status: JobStatus = JobStatus.RUNNING,
+) -> tuple[uuid.UUID, uuid.UUID, Any]:
+    job_id, companies = _queue(run, s, 1, status)
+    run(items_repo.enqueue_items(s, job_id, companies, step, now=TEST_NOW))
+    (item,) = run(items_repo.claim_items(s, now=TEST_NOW, limit=1))
+    return job_id, companies[0], item
+
+
+def _counters(run: Callable[..., Any], s: AsyncSession, job_id: uuid.UUID) -> dict[str, int]:
+    return dict(_get_job(run, s, job_id).counters)
+
+
+def test_complete_item_recusa_status_invalido(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    for bad in (JobItemStatus.FAILED, JobItemStatus.PENDING, JobItemStatus.CANCELLED):
+        with pytest.raises(ValueError, match="DONE ou SKIPPED"):
+            run(items_repo.complete_item(db_session, item, status=bad, now=TEST_NOW))
+    assert _item(run, db_session, job_id, company_id, Step.REGISTRY).status == (
+        JobItemStatus.RUNNING
+    )
+
+
+def test_complete_item_em_item_que_nao_esta_running_devolve_false(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, companies = _queue(run, db_session, 1)
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    (item,) = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=1))
+    assert run(
+        items_repo.complete_item(
+            db_session,
+            item,
+            status=JobItemStatus.DONE,
+            now=TEST_NOW,
+            counters={"registry.active": 1},
+        )
+    )
+    again = run(
+        items_repo.complete_item(
+            db_session,
+            item,
+            status=JobItemStatus.DONE,
+            now=TEST_NOW,
+            next_step=Step.DOMAIN_FREE,
+            counters={"registry.active": 1},
+        )
+    )
+    assert again is False
+    assert _counters(run, db_session, job_id) == {"registry.active": 1}
+    assert run(items_repo.count_pending(db_session, job_id, Step.DOMAIN_FREE)) == 0
+
+
+def test_complete_item_grava_done_e_limpa_posse(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    assert run(
+        items_repo.complete_item(
+            db_session, item, status=JobItemStatus.SKIPPED, now=TEST_NOW, next_step=Step.DOMAIN_FREE
+        )
+    )
+    row = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (row.status, row.locked_until, row.error_code) == (JobItemStatus.SKIPPED, None, None)
+    nxt = _item(run, db_session, job_id, company_id, Step.DOMAIN_FREE)
+    assert nxt.status == JobItemStatus.PENDING
+
+
+def test_fail_item_recusa_codigo_fora_do_padrao(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    for bad in ("minusculo", "", "1ABC", "A" * 65):
+        with pytest.raises(ValueError, match="error_code"):
+            run(items_repo.fail_item(db_session, item, error_code=bad, now=TEST_NOW))
+    assert _item(run, db_session, job_id, company_id, Step.REGISTRY).status == (
+        JobItemStatus.RUNNING
+    )
+
+
+def test_fail_item_grava_failed_codigo_e_contadores(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    assert run(
+        items_repo.fail_item(
+            db_session, item, error_code="DOMAIN_X", now=TEST_NOW, counters={"registry.active": 2}
+        )
+    )
+    row = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (row.status, row.error_code, row.locked_until) == (
+        JobItemStatus.FAILED,
+        "DOMAIN_X",
+        None,
+    )
+    assert _counters(run, db_session, job_id) == {"registry.active": 2}
+
+
+def test_mark_waiting_budget_grava_estado_terminal(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session, Step.DOMAIN_PAID)
+    assert run(
+        items_repo.mark_waiting_budget(
+            db_session, item, now=TEST_NOW, counters={"registry.active": 1}
+        )
+    )
+    row = _item(run, db_session, job_id, company_id, Step.DOMAIN_PAID)
+    assert (row.status, row.error_code, row.locked_until) == (
+        JobItemStatus.WAITING_BUDGET,
+        "BUDGET_EXCEEDED",
+        None,
+    )
+    assert row.attempt_count == 1
+    assert _counters(run, db_session, job_id) == {"registry.active": 1}
+
+
+def test_posse_perdida_nao_grava_nada(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    stale = replace(item, locked_until=item.locked_until - timedelta(seconds=1))
+    counters = {"registry.active": 1}
+    assert not run(
+        items_repo.complete_item(
+            db_session,
+            stale,
+            status=JobItemStatus.DONE,
+            now=TEST_NOW,
+            next_step=Step.DOMAIN_FREE,
+            counters=counters,
+        )
+    )
+    assert not run(
+        items_repo.fail_item(
+            db_session, stale, error_code="DOMAIN_X", now=TEST_NOW, counters=counters
+        )
+    )
+    assert not run(
+        items_repo.mark_waiting_budget(db_session, stale, now=TEST_NOW, counters=counters)
+    )
+    row = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (row.status, row.locked_until) == (JobItemStatus.RUNNING, item.locked_until)
+    assert _counters(run, db_session, job_id) == {}
+    assert run(items_repo.count_pending(db_session, job_id, Step.DOMAIN_FREE)) == 0
+
+
+def test_complete_item_em_job_pausado_estaciona_etapa_paga_e_cancelado_nao_cria(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session, Step.DOMAIN_FREE)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.PAUSED_BUDGET, now=TEST_NOW))
+    assert run(
+        items_repo.complete_item(
+            db_session, item, status=JobItemStatus.DONE, now=TEST_NOW, next_step=Step.DOMAIN_PAID
+        )
+    )
+    paid = _item(run, db_session, job_id, company_id, Step.DOMAIN_PAID)
+    assert paid.status == JobItemStatus.WAITING_BUDGET
+    job2, company2, item2 = _claim_one(run, db_session)
+    run(jobs_repo.set_job_status(db_session, job2, JobStatus.CANCELLED, now=TEST_NOW))
+    assert run(
+        items_repo.complete_item(
+            db_session, item2, status=JobItemStatus.DONE, now=TEST_NOW, next_step=Step.DOMAIN_FREE
+        )
+    )
+    assert run(items_repo.count_pending(db_session, job2, Step.DOMAIN_FREE)) == 0
+    assert _item(run, db_session, job2, company2, Step.REGISTRY).status == JobItemStatus.DONE
+
+
 def test_contagens_da_fila(db_session: AsyncSession, run: Callable[..., Any]) -> None:
     job_id, companies = _queue(run, db_session, 2)
     assert run(items_repo.count_items_by_status(db_session, job_id)) == {}
