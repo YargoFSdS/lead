@@ -408,7 +408,7 @@ Também são contratos da Fase 0: `ContactClassifier`, `SuppressionChecker`, `Bu
 | company_domains | id, company_id, domain_id, kind, status, source, decided_by, inherited, rule_version, confidence, reasons, checked_at, created_at, updated_at |
 | evidence | id, domain_id, company_id, source_type, kind, source_url, captured_at, excerpt, content_hash |
 | company_domain_evidence | company_domain_id, evidence_id |
-| contacts | id, company_id, domain_id, type, normalized_value, value_hash, department, department_confidence, rule_id, origin, evidence_id, first_seen_at, last_seen_at |
+| contacts | id, company_id, domain_id, type, normalized_value, value_hash, department, department_confidence, rule_id, origin, looks_personal, deobfuscated, evidence_id, first_seen_at, last_seen_at |
 | contact_checks | type, value_hash, status, line_type, provider, checked_at, expires_at, metadata_minimized |
 | imports | id, kind, filename, sha256, status, row_count, accepted_count, rejected_count, rejected_report, created_at |
 | jobs | id, import_id, status, options, max_companies, budget_usd, reserved_usd, spent_usd, counters, idempotency_key, seed_cursor, seeded_at, created_at, started_at, finished_at |

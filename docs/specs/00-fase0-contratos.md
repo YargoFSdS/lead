@@ -88,7 +88,8 @@ Origem: `docs/adr/0005-remocao-travas-privacidade.md` (decisão do dono; vale ac
 
 Fora do alcance deste arquivo (ficam com o orquestrador): specs 04, 05, 06, 08 e 09 e seus `.feature` (desofuscação e marcação na T4; score por origem na T5; colunas `origin`, `looks_personal` e `deobfuscated` na exportação da T8).
 
-- **2026-12-21 (rodada "ADR-0006", ajustes encontrados na execução da Fase 0):** origem `docs/adr/0006-ajustes-da-fase0-na-execucao.md` (decisão do dono). Errata E1–E4: sem `filterwarnings` do pytest-socket, `extend-exclude` com `*.md`, `.python-version`, guarda de rede complementar em `tests/conftest.py` (§3, §3.1, §4, §9.1, §11). D1–D2: `Charge.report` soma entre chamadas, recusa depois da liquidação e valida `metadata` (§5.1.8, §5.4.8, §8). D3–D4: regras de saída atômicas com `INPUT` e IPv6, redes `db_api` e `db_worker`, segredos por serviço (§3.3, §11). D5: `CONFIG_WEAK_SECRET` (§5.1.1, §6, §8, §10, §15). D6: `normalize_fqdn` remove todos os `www.` do início (§5.1.6, §8). D7: `Dockerfile` e `.dockerignore` (§3.4). Todo trecho alterado leva a marca `(ADR-0006)`. Nenhum `.feature` foi alterado nesta rodada; os cenários sugeridos estão no ADR.
+- **2026-12-21 (rodada "ADR-0006", ajustes encontrados na execução da Fase 0):** origem `docs/adr/0006-ajustes-da-fase0-na-execucao.md` (decisão do dono). Errata E1–E4: sem `filterwarnings` do pytest-socket, `extend-exclude` com `*.md`, `.python-version`, guarda de rede complementar em `tests/conftest.py` (§3, §3.1, §4, §9.1, §11). D1–D2: `Charge.report` soma entre chamadas, recusa depois da liquidação e valida `metadata` (§5.1.8, §5.4.8, §8). D3–D4: regras de saída atômicas com `INPUT` e IPv6, redes `db_api` e `db_worker`; os segredos por serviço foram desfeitos por P1 = B (`api` e `worker` com `env_file: .env`) (§3.3, §11). D5: `CONFIG_WEAK_SECRET` (§5.1.1, §6, §8, §10, §15). D6: `normalize_fqdn` remove todos os `www.` do início (§5.1.6, §8). D7: `Dockerfile` e `.dockerignore` (§3.4). Todo trecho alterado leva a marca `(ADR-0006)`. Nenhum `.feature` foi alterado nesta rodada; os cenários sugeridos estão no ADR.
+- **2026-12-21 (ADR-0006, alinhamento à revisão do núcleo):** spec alinhada ao código corrigido (fonte da verdade: o código commitado). §11: `api` e `worker` com o `.env` inteiro, isolamento só de rede (P1 = B). §5.1.1 e §10: `CONFIG_INVALID_VALUE`, `hide_input_in_errors`, `get_settings` relança só códigos, pepper igual a `DEV_PEPPER`, `.strip()`, `allow_inf_nan=False`. §5.1.2: `FrozenClock` normaliza para UTC, `sleep` negativo levanta antes de registrar. §5.1.4: padrões extras de log, máscara na linha final, fallback `"redacted": true`, erro de formatação não sobe, nomes de campo em minúsculas. §5.1.7: tarifa zero só para `fake`, `on` datetime dá `TypeError`. §5.1.8: nomes das constantes e `MetadataValue`. §8: casos novos. Pendente: §9.1 (guarda de banco e de rede da conftest e teste de paridade de esquema), à espera do commit da guarda. Nenhum `.feature` foi alterado.
 
 ## 1. Objetivo
 
@@ -699,7 +700,8 @@ DEV_PEPPER = "dev-only-pepper-not-for-production"
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False,
+        hide_input_in_errors=True,                   # (ADR-0006)
     )
 
     app_env: Literal["development", "test", "production"] = "development"
@@ -753,9 +755,15 @@ Regras (R9):
    - Se `llm_provider == "openai"` e `llm_model == ""` → `CONFIG_LLM_MODEL_REQUIRED`.
    - Se `app_env == "production"` e (`api_key` vazio **ou** `suppression_pepper` vazio **ou** `crawler_user_agent` vazio) → `CONFIG_MISSING_SECRET`.
    - **(ADR-0006)** Se `app_env == "production"` e `suppression_pepper`, codificado em UTF-8, tem menos de 32 bytes → `CONFIG_WEAK_SECRET`. Vem **depois** da regra anterior: pepper vazio continua sendo `CONFIG_MISSING_SECRET`. A mensagem não contém o valor do pepper. Fora de produção não há tamanho mínimo.
+   - **(ADR-0006)** Em produção, `suppression_pepper` igual a `DEV_PEPPER` → `CONFIG_WEAK_SECRET` (mesma regra e mesma mensagem do pepper curto).
+   - **(ADR-0006)** As checagens de segredo em produção (`api_key`, `suppression_pepper`, `crawler_user_agent` vazios) e a de tamanho do pepper usam o valor com `.strip()`: valor só de espaços conta como vazio, e os espaços das pontas não contam para os 32 bytes.
+   - **(ADR-0006)** `crawler_user_agent` com caractere de controle (`\x00`–`\x1f` ou `\x7f`) → `CONFIG_INVALID_VALUE`, em qualquer ambiente (validador de campo, que roda antes do validador do modelo).
+   - **(ADR-0006)** `job_default_budget_usd` e `crawl_timeout_seconds` recusam `NaN` e infinito (`allow_inf_nan=False`).
+   - **(ADR-0006)** `hide_input_in_errors=True`: o `ValidationError` não carrega o valor recebido, para não vazar segredo na mensagem.
 3. `pepper`: `suppression_pepper` em UTF-8; se vazio (só possível fora de produção), `DEV_PEPPER` em UTF-8.
 4. Segredos são `SecretStr`: `repr(settings)` e `str(settings)` nunca mostram o valor. Para usar: `settings.api_key.get_secret_value()`.
-5. `get_settings()` constrói `Settings()` (lê ambiente e `.env`). Testes nunca chamam `get_settings()`; constroem `Settings(_env_file=None, ...)` (fixture `settings`, §9.1).
+5. `get_settings()` constrói `Settings()` (lê ambiente e `.env`). Testes nunca chamam `get_settings()`; constroem `Settings(_env_file=None, ...)` (fixture `settings`, §9.1). **(ADR-0006)** Em `ValidationError`, `get_settings()` relança `ConfigError` cuja mensagem tem **só os códigos** (`CONFIG_*`, sem repetição, separados por vírgula) e cujo `error_code` é o primeiro; erro sem código `CONFIG_*` na mensagem (por exemplo valor fora do tipo) conta como `CONFIG_INVALID_VALUE`. A exceção original não é encadeada (`from None`).
+6. **(ADR-0006)** Código novo `CONFIG_INVALID_VALUE`: caractere de controle em `crawler_user_agent` e erro de validação sem código próprio em `get_settings`.
 
 #### 5.1.2 `app/core/clock.py`
 
@@ -788,7 +796,7 @@ class FrozenClock:
     async def sleep(self, seconds: float) -> None: ...  # registra em slept, avança o relógio, não espera
 ```
 
-R11: todo código de produção que precisa de data, prazo, validade (TTL), intervalo ou espera recebe um `Clock` (via `Deps.clock`). `time.sleep`, `asyncio.sleep`, `datetime.now`, `time.time` e `time.monotonic` são proibidos fora de `SystemClock`. `monotonic()` (B12) existe para o balde de fichas do `RateLimits` (T7) e para os prazos do fetcher (T4); `FrozenClock.monotonic()` avança junto com `advance` e `sleep`, o que torna esses dois testáveis sem espera real. O nome do relógio de teste é `FrozenClock` (não existe `FakeClock`).
+R11: todo código de produção que precisa de data, prazo, validade (TTL), intervalo ou espera recebe um `Clock` (via `Deps.clock`). `time.sleep`, `asyncio.sleep`, `datetime.now`, `time.time` e `time.monotonic` são proibidos fora de `SystemClock`. `monotonic()` (B12) existe para o balde de fichas do `RateLimits` (T7) e para os prazos do fetcher (T4); `FrozenClock.monotonic()` avança junto com `advance` e `sleep`, o que torna esses dois testáveis sem espera real. O nome do relógio de teste é `FrozenClock` (não existe `FakeClock`). **(ADR-0006)** `FrozenClock(start)` e `set(moment)` normalizam o instante para UTC (`astimezone(UTC)`), então `now()` sempre tem `tzinfo=UTC`, qualquer que seja o fuso recebido. `sleep(seconds)` com `seconds < 0` levanta `ValueError` **antes** de registrar em `slept` e de avançar o relógio.
 
 #### 5.1.3 `app/core/errors.py`
 
@@ -929,6 +937,32 @@ Comportamento (R8):
      \+\d{10,15}(?![0-9A-Za-z])
      ```
 
+- **(ADR-0006) Padrões extras, só para log.** Depois dos quatro grupos normativos acima, `mask_text` aplica, nesta ordem, mais quatro substituições (módulo `re`; `_SEP` = `[\s./\u2013-]`). Existem para pegar o que o log real traz e o normativo deixa passar; não valem como contrato de `normalize_*` nem de `strip_cpf`:
+
+  1. **E-mail com `@` codificado** (`%40`, sem diferenciar maiúsculas) → regra 2 de `mask`, depois de trocar `%40` por `@`:
+
+     ```text
+     [A-Za-z0-9._%+\-]+%40[A-Za-z0-9.\-]+\.[A-Za-z]{2,}
+     ```
+
+  2. **CPF com separadores variados** (ponto, barra, travessão `–`, hífen ou espaço opcionais entre os blocos) → `***.***.***-**`:
+
+     ```text
+     (?<![0-9A-Za-z./\u2013-])\d{3}_SEP?\d{3}_SEP?\d{3}_SEP?\d{2}(?![0-9A-Za-z./\u2013-])
+     ```
+
+  3. **Telefone sem DDD, com hífen** (`98765-4321`, `3456-7890`) → regra 4 de `mask`:
+
+     ```text
+     (?<![0-9A-Za-z./\u2013-])9?\d{4}[-\u2013]\d{4}(?![0-9A-Za-z./\u2013-])
+     ```
+
+  4. **Telefone com variações** (`55` opcional, `0` ou `0xx` antes do DDD, o `9` separado, até dois separadores `_SEP` entre os grupos) → regra 4 de `mask`; a expressão está em `app/core/logging.py` (`_PHONE_EXTRA`) e os casos em `test_logging.py`.
+
+  `_SEP` entra nas expressões por substituição de texto (`_SEP` vale `[\s./\u2013-]`); o código é a fonte da forma exata. CNPJ, UUID, data ISO e decimal continuam intactos (§8).
+- **(ADR-0006) `JsonFormatter` mascara a linha final.** Depois de montar o JSON, `format` aplica `mask_text` à **linha inteira**, não só aos campos de texto (pega valor que entrou por `default=str` ou por tipo não textual). Se a máscara quebrar o JSON (por exemplo, atingir um número solto), `format` valida com `json.loads` e, falhando, devolve um JSON só com os campos fixos presentes (`ts`, `level`, `logger`, `event`, `exc_type`, `error_code`) e `"redacted": true`, também mascarado. A saída é sempre JSON válido de uma linha.
+- **(ADR-0006) Erro de formatação não sobe a quem loga.** `record.getMessage()` com formato inválido (`logger.info("%d", "x")`, argumentos a mais ou a menos) não levanta no `RedactingFilter` nem no `JsonFormatter`: usa-se `str(record.msg)` sem aplicar os argumentos, mascarado por `mask_text`.
+- **(ADR-0006) Nome de campo em minúsculas.** A comparação do nome do campo extra com a lista de campos de contato (`email`, `e_mail`, `telefone`, `phone`, `cpf`, `value`, `normalized_value`, `contact`) é feita com `key.lower()`: `Email`, `CPF` e `Phone` também passam por `mask`. Só `str` e `int` seguem por `mask`; outros tipos passam por `mask_text` recursivo.
 - **CNPJ nunca é mascarado** (14 caracteres; é chave de negócio e precisa aparecer no log). UUID, data ISO e valores decimais também não devem ser alterados pelos padrões acima. Mascarar de mais é aceitável; mascarar de menos é defeito.
 - Proibido em qualquer trilha: `print` fora de `app/cli.py`, `logging.basicConfig`, logar HTML, corpo de resposta de provedor, linha de CSV ou objeto de modelo inteiro. Logue IDs e contadores.
 
@@ -1041,7 +1075,7 @@ class Tariffs:
 def load_tariffs(path: Path = DEFAULT_TARIFFS_PATH) -> Tariffs: ...
 ```
 
-R10: `load_tariffs` lê com `tomllib`, valida o formato da §3.6 e levanta `ConfigError("…", error_code="CONFIG_TARIFFS_INVALID")` em qualquer violação. `unit_cost` devolve o `usd_per_unit` da entrada de `(provider, operation)` cuja vigência contém `on`; sem entrada → `TariffNotFoundError`. `cost` = `unit_cost * units`, arredondado para 6 casas com `ROUND_HALF_UP` (`Decimal.quantize(Decimal("0.000001"))`); `units < 0` → `ValueError`.
+R10: `load_tariffs` lê com `tomllib`, valida o formato da §3.6 e levanta `ConfigError("…", error_code="CONFIG_TARIFFS_INVALID")` em qualquer violação. `unit_cost` devolve o `usd_per_unit` da entrada de `(provider, operation)` cuja vigência contém `on`; sem entrada → `TariffNotFoundError`. `cost` = `unit_cost * units`, arredondado para 6 casas com `ROUND_HALF_UP` (`Decimal.quantize(Decimal("0.000001"))`); `units < 0` → `ValueError`. **(ADR-0006)** Entrada de `provider` diferente de `"fake"` com `usd_per_unit` igual a zero → `CONFIG_TARIFFS_INVALID` (tarifa zero só vale para `fake`; evita provedor pago que nunca consome orçamento). `unit_cost` e `cost` com `on` do tipo `datetime` (que é subclasse de `date`) → `TypeError`: a vigência é por dia, e comparar `datetime` com `date` daria resultado enganoso. Zero negativo (`-0`) é normalizado para `Decimal(0)`.
 
 #### 5.1.8 `app/core/usage.py`
 
@@ -1095,7 +1129,7 @@ def report_usage(
 
 Exemplo: duas requisições no mesmo bloco, `report(units=0, metadata={"http_status": 503})` e depois `report(units=1, metadata={"http_status": 200})` → `actual_units == 1`, `metadata == {"http_status": 200}`.
 
-`metadata` é **minimizado** e **fechado (ADR-0006)**: só as chaves técnicas `model`, `prompt_version`, `input_tokens`, `output_tokens`, `http_status`, `credits`, `reason` e `outcome`. Cada valor é `str` de até 64 caracteres, `int` ou `Decimal` finito. Chave fora da lista ou valor fora disso (outro tipo, `str` com mais de 64 caracteres, `Decimal` não finito) → `ValueError`, cuja mensagem pode citar o nome da chave e **nunca** o valor. Nunca consulta de busca, e-mail, texto de página nem resposta do modelo. O uso completo está em `BudgetGate` (§5.4.8).
+`metadata` é **minimizado** e **fechado (ADR-0006)**: só as chaves técnicas `model`, `prompt_version`, `input_tokens`, `output_tokens`, `http_status`, `credits`, `reason` e `outcome`. Cada valor é `str` de até 64 caracteres, `int` ou `Decimal` finito. Chave fora da lista ou valor fora disso (outro tipo, `str` com mais de 64 caracteres, `Decimal` não finito) → `ValueError`, cuja mensagem pode citar o nome da chave e **nunca** o valor. Nunca consulta de busca, e-mail, texto de página nem resposta do modelo. O uso completo está em `BudgetGate` (§5.4.8). **(ADR-0006)** No código, a lista de chaves é a constante `_ALLOWED_METADATA_KEYS`, o limite é `_MAX_METADATA_STR = 64` e o tipo de valor é o alias `MetadataValue = str | int | Decimal` (`type MetadataValue`), usado em `Charge.metadata`, `report` e `report_usage`. `bool` é recusado como valor (`ValueError`, ADR-0006 P3), embora seja subclasse de `int`. Chave fora da lista: a mensagem é fixa e não cita a chave. `Charge.settled` é do `BudgetGate`; o adaptador nunca o altera.
 
 #### 5.1.9 `app/core/db.py`
 
@@ -3915,12 +3949,13 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 - `JsonFormatter`: saída é JSON de uma linha com `ts`, `level`, `logger`, `event`; campo extra aparece; com `exc_info` de `ValueError("contato@empresa.example")` a saída tem `exc_type="ValueError"` e **não** contém o e-mail; com `AppError` tem `error_code`.
 - `RedactingFilter`: campo extra `email="contato@empresa.example"` sai mascarado por `mask`; dicionário aninhado é mascarado; `logger.info("x %s", "contato@empresa.example")` (argumento posicional) sai mascarado.
 - `configure_logging` chamado duas vezes deixa um único handler.
+- (ADR-0006) `mask_text` mascara os padrões extras: e-mail com `%40`, CPF `123 456 789 09` e `123.456.789/09`, telefone `98765-4321`, `(21) 9 8765 4321` e `021 21 2222 3333`; não altera CNPJ, UUID, data ISO nem decimal. A linha final do `JsonFormatter` não contém e-mail nem telefone mesmo vindos de um objeto formatado por `default=str`; quando a máscara quebraria o JSON, a saída é JSON válido com `"redacted": true` e só os campos fixos. `logger.info("%d", "x")` e `logger.info("a %s", 1, 2)` não levantam em `RedactingFilter` nem em `JsonFormatter`. Campo extra `Email="contato@empresa.example"` e `CPF="12345678909"` (nomes com maiúsculas) saem mascarados por `mask`.
 
-**`test_settings.py`** (R9): valores padrão iguais aos do `.env.example`; cada violação do validador com o código certo; `llm_provider="openai"` sem `llm_model` → `CONFIG_LLM_MODEL_REQUIRED`; `pepper` devolve `DEV_PEPPER` fora de produção com pepper vazio; (ADR-0006) em `production`, com `api_key` e `crawler_user_agent` preenchidos: pepper de 31 bytes → `CONFIG_WEAK_SECRET`, de 32 bytes → aceito, de 16 caracteres `"ç"` (32 bytes em UTF-8) → aceito, vazio → `CONFIG_MISSING_SECRET` (não `CONFIG_WEAK_SECRET`), e o valor do pepper não aparece em `str(erro)`; em `development`, pepper de 5 bytes → aceito; `repr` não mostra segredo; `max_company_concurrency=0` → erro de validação; o teste lê `.env.example` e confere que **toda** variável do arquivo é um campo de `Settings` e vice-versa.
+**`test_settings.py`** (R9): valores padrão iguais aos do `.env.example`; cada violação do validador com o código certo; `llm_provider="openai"` sem `llm_model` → `CONFIG_LLM_MODEL_REQUIRED`; `pepper` devolve `DEV_PEPPER` fora de produção com pepper vazio; (ADR-0006) em `production`, com `api_key` e `crawler_user_agent` preenchidos: pepper de 31 bytes → `CONFIG_WEAK_SECRET`, de 32 bytes → aceito, de 16 caracteres `"ç"` (32 bytes em UTF-8) → aceito, vazio → `CONFIG_MISSING_SECRET` (não `CONFIG_WEAK_SECRET`), e o valor do pepper não aparece em `str(erro)`; em `development`, pepper de 5 bytes → aceito; (ADR-0006) em `production`, pepper igual a `DEV_PEPPER` → `CONFIG_WEAK_SECRET`; `api_key`/pepper só de espaços → `CONFIG_MISSING_SECRET`; `crawler_user_agent` com `\n` ou `\x00` → `CONFIG_INVALID_VALUE`; `job_default_budget_usd="NaN"` e `crawl_timeout_seconds=inf` → erro de validação; `str` do `ValidationError` não contém o valor recebido (`hide_input_in_errors`); `get_settings()` com ambiente inválido levanta `ConfigError` cuja mensagem tem só códigos `CONFIG_*` (sem o valor do segredo), e erro sem código vira `CONFIG_INVALID_VALUE`; `repr` não mostra segredo; `max_company_concurrency=0` → erro de validação; o teste lê `.env.example` e confere que **toda** variável do arquivo é um campo de `Settings` e vice-versa.
 
-**`test_tariffs.py`** (R10): vigência inclusiva nas duas pontas; antes da primeira vigência → `TariffNotFoundError`; `cost` arredonda em 6 casas; `units` negativo → `ValueError`; `usd_per_unit` numérico (não string), `version = 2`, vigências sobrepostas, `valid_to < valid_from`, `operation` desconhecida → `CONFIG_TARIFFS_INVALID`; `config/tariffs.toml` do repositório carrega e tem tarifa para `fake` nas três operações.
+**`test_tariffs.py`** (R10): vigência inclusiva nas duas pontas; antes da primeira vigência → `TariffNotFoundError`; `cost` arredonda em 6 casas; `units` negativo → `ValueError`; `usd_per_unit` numérico (não string), `version = 2`, vigências sobrepostas, `valid_to < valid_from`, `operation` desconhecida → `CONFIG_TARIFFS_INVALID`; (ADR-0006) provedor diferente de `fake` com `usd_per_unit = "0"` → `CONFIG_TARIFFS_INVALID`, e `fake` com zero é aceito; `unit_cost`/`cost` com `on=datetime(...)` → `TypeError`; `config/tariffs.toml` do repositório carrega e tem tarifa para `fake` nas três operações.
 
-**`test_clock.py`** (R11): `SystemClock.now()` tem `tzinfo=UTC`; `FrozenClock` sem fuso → `ValueError`; `advance(60)` e `advance(timedelta(minutes=1))` equivalem; `advance` negativo → `ValueError`; `await sleep(5)` avança 5 s, registra em `slept` e volta imediatamente; `FrozenClock.monotonic()` começa em `0.0`, soma `advance` e `sleep`, e **não** muda com `set`; `SystemClock.monotonic()` não decresce entre duas chamadas.
+**`test_clock.py`** (R11): `SystemClock.now()` tem `tzinfo=UTC`; `FrozenClock` sem fuso → `ValueError`; `advance(60)` e `advance(timedelta(minutes=1))` equivalem; `advance` negativo → `ValueError`; `await sleep(5)` avança 5 s, registra em `slept` e volta imediatamente; `FrozenClock.monotonic()` começa em `0.0`, soma `advance` e `sleep`, e **não** muda com `set`; `SystemClock.monotonic()` não decresce entre duas chamadas; (ADR-0006) `FrozenClock` com início em fuso `-03:00` devolve `now()` com `tzinfo=UTC` no mesmo instante, e `set` também normaliza; `await sleep(-1)` → `ValueError` e `slept` continua vazio.
 
 **`test_counters.py`** (R28): toda chave de `COUNTER_KEYS` casa com `COUNTER_KEY_PATTERN`; as famílias estão expandidas (`domain.confirmed.search`, `contacts.department.unknown`, `email.status.catch_all`, `phone.status.format_valid` existem); `validate_counters` aceita mapa vazio e chaves do catálogo; recusa chave fora do catálogo (`registry_active`, `t6.email.DELIVERABLE`, `items.REGISTRY.DONE`, e as duas retiradas pelo ADR-0005: `contacts.personal_discarded`, `contacts.obfuscated_skipped`); aceita `contacts.personal`, `contacts.deobfuscated`, `registry.contacts_email` e `registry.contacts_phone`; recusa valor negativo e valor `True`; `StepResult(counters={"x.y": 1})` levanta `ValidationError`.
 
@@ -4287,7 +4322,7 @@ Dados de teste são sempre fictícios: domínios `.example` (endereços IP de do
 
 ## 10. Erros, limites e observabilidade
 
-- **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_WEAK_SECRET` (ADR-0006), `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
+- **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_WEAK_SECRET` (ADR-0006), `CONFIG_INVALID_VALUE` (ADR-0006), `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
 - **Retentável:** só subclasses de `RetryableError`. A Fase 0 não levanta nenhuma por conta própria.
 - **Limites fixados aqui:** os de §5.3 (`JOB_ITEM_LEASE_SECONDS = 420`, `STEP_TIMEOUT_SECONDS = 330`, `JOB_ITEM_MAX_ATTEMPTS = 3`, `SEED_PAGE_SIZE = 500`, limites de retry, DNS, API e por provedor), 1.000 linhas por upsert em lote, trecho de evidência de 300 caracteres, 10.000 entradas em `rejected_report`, 50.000 linhas no CSV de decisões.
 - **Contadores do job** (`jobs.counters`, via `StepResult.counters` ou `increment_counters`). Chave: `^[a-z0-9_]+(\.[a-z0-9_]+)+$`, **sempre em minúsculas**, inclusive o trecho que vem de enum. O catálogo abaixo é **fechado** (B14, D13, R28): é a única lista de chaves do projeto, `app/domain/counters.py` a reproduz, e chave fora dela é recusada. Chave nova é pedido à Fase 0 (§12). As consultas de métricas da Fase 2 (spec 09, Anexo C) leem **estas** chaves.
@@ -4358,7 +4393,7 @@ Nomes antigos que as specs das trilhas usavam e a chave que vale: `registry_acti
 | CPF em razão social | `strip_cpf`; `CompanyIdentity.legal_name` já sem CPF | `privacidade_logs.feature` (`@R6`) |
 | Valor suprimido reentrar | `upsert_contact` consulta `suppression_list` na mesma transação, para qualquer origem (`IMPORT`, `SITE`, `REGISTRY`); lista guarda só hash com pepper | `repositorios.feature` (`@R17`) |
 | Contato do cadastro ou com cara de pessoa física usado sem critério (ADR-0005) | A origem e as marcações `looks_personal` e `deobfuscated` ficam gravadas em toda linha de `contacts` e saem na exportação; a supressão continua valendo; a base legal do uso é avaliação dos sócios (README §4, pendente) | `repositorios.feature` (`@R16`, `@R17`) |
-| Segredo vazando | `SecretStr`; `.env` fora do git e da imagem; produção exige segredos e pepper de 32 bytes ou mais; cada serviço do Compose recebe só os seus segredos (§3.3, ADR-0006) | `configuracao.feature` (`@R9`); revisão do `compose.yaml` |
+| Segredo vazando | `SecretStr`; `.env` fora do git e da imagem; produção exige segredos e pepper de 32 bytes ou mais; `api` e `worker` recebem o `.env` inteiro (`env_file`); o isolamento é de rede: `db_api` e `db_worker`, o worker não alcança a API (§3.3, ADR-0006, P1 = B) (ADR-0006) | `configuracao.feature` (`@R9`); revisão do `compose.yaml` |
 | SSRF por domínio malformado | `normalize_fqdn` recusa IP, `localhost`, credenciais na URL (descartadas), esquema diferente de HTTP(S). **Isto não substitui** as defesas do fetcher (T4), que valida o destino depois da resolução | `normalizadores.feature` (`@R3`) |
 | Worker alcançando rede interna (SSRF que passe pelo fetcher) | Camada 1: rede `egress` própria, banco em rede interna só do worker (`db_worker`; a API fica em `db_api`, ADR-0006), sem portas, sem capacidades (§3.3). Camada 2: filtro de destino no host (`docker/egress-rules.sh`: `DOCKER-USER`, `INPUT` e IPv6, ADR-0006), **aplicado pelo dono antes do piloto**. Sem a camada 2 o risco residual é: destino privado alcançável se o fetcher falhar. **Risco a aceitar pelo dono, por escrito, se o piloto rodar sem ela** | revisão do `compose.yaml`; lista de verificação do piloto (spec 09) |
 | Métrica lendo zero por nome de contador errado | Catálogo fechado e validação em `StepResult` e `increment_counters` | `pipeline_stubs.feature` (`@R28`), `test_counters.py` |
