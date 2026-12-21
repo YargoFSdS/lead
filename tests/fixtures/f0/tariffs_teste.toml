@@ -1,0 +1,16 @@
+version = 1
+
+[[tariff]]
+provider = "brave"
+operation = "search"
+unit = "request"
+usd_per_unit = "0.003"
+valid_from = "2026-01-01"
+valid_to = "2026-06-30"
+
+[[tariff]]
+provider = "brave"
+operation = "search"
+unit = "request"
+usd_per_unit = "0.005"
+valid_from = "2026-07-01"

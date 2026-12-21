@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import socket
+from datetime import date
 from pathlib import Path
 
 from pydantic import ValidationError
 from pytest_bdd import given, parsers, scenarios, then, when
 from pytest_socket import SocketBlockedError, SocketConnectBlockedError
 
+from app.core.errors import AppError
 from app.core.settings import Settings
+from app.core.tariffs import load_tariffs
 from tests.acceptance.conftest import ScenarioState
 
 scenarios("f0/configuracao.feature")
@@ -31,8 +34,8 @@ def _given_2(ctx: ScenarioState, nome: str, valor: str) -> None:
 
 
 @given(parsers.parse('o arquivo de tarifas "{caminho}"'))
-def _given_3(caminho: str) -> None:
-    raise NotImplementedError('F0-13: o arquivo de tarifas "{caminho}"')
+def _given_3(ctx: ScenarioState, caminho: str) -> None:
+    ctx.extra["tariffs"] = load_tariffs(Path("tests/fixtures") / caminho)
 
 
 @when(parsers.parse("as dependências são compostas"))
@@ -54,10 +57,13 @@ def _when_2(ctx: ScenarioState) -> None:
         'o custo de {quantidade:d} unidades de "{operacao}" do provedor "{provedor}" é calculado em "{data}"'  # noqa: E501
     )
 )
-def _when_3(quantidade: int, operacao: str, provedor: str, data: str) -> None:
-    raise NotImplementedError(
-        'F0-13: o custo de {quantidade:d} unidades de "{operacao}" do provedor "{provedor}" é calculado em "{data}"'  # noqa: E501
-    )
+def _when_3(ctx: ScenarioState, quantidade: int, operacao: str, provedor: str, data: str) -> None:
+    try:
+        ctx.result = ctx.extra["tariffs"].cost(
+            provedor, operacao, quantidade, date.fromisoformat(data)
+        )
+    except AppError as erro:
+        ctx.error = erro
 
 
 @when(parsers.parse('um teste tenta abrir uma conexão TCP com "{host}" na porta {porta:d}'))
@@ -117,13 +123,15 @@ def _then_6(ctx: ScenarioState, texto: str) -> None:
 
 
 @then(parsers.parse('o custo calculado é "{valor}"'))
-def _then_7(valor: str) -> None:
-    raise NotImplementedError('F0-13: o custo calculado é "{valor}"')
+def _then_7(ctx: ScenarioState, valor: str) -> None:
+    assert ctx.error is None
+    assert str(ctx.result) == valor
 
 
 @then(parsers.parse('o cálculo falha com o erro "{codigo}"'))
-def _then_8(codigo: str) -> None:
-    raise NotImplementedError('F0-13: o cálculo falha com o erro "{codigo}"')
+def _then_8(ctx: ScenarioState, codigo: str) -> None:
+    assert isinstance(ctx.error, AppError)
+    assert ctx.error.code == codigo
 
 
 @then(parsers.parse("a conexão é bloqueada pelo ambiente de teste"))
