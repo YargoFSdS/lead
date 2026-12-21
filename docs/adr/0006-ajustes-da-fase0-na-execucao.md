@@ -48,6 +48,11 @@ O texto da decisão não bastava para um implementador sem contexto; a spec fixo
 | P5 | **D5 × `configuracao.feature`.** O exemplo `\|  \| pepper-forte \|` do cenário "produção exige segredos preenchidos" continua correto (a chave da API vazia vence), mas chama de "forte" um pepper de 12 bytes. | Trocar o valor do exemplo por um de 32 bytes ou mais quando o cenário novo de D5 for aprovado. |
 | P6 | **D5 × trilhas.** Todo teste que monta `Settings(app_env="production", …)` precisa de pepper com 32 bytes ou mais (spec 08, cenário "documentação OpenAPI só existe fora de produção"; `test_health.py` da Fase 0). O cenário da T8 "produção não sobe com segredo ausente" já usa 36 bytes. | Avisar a T8; nenhum `.feature` precisa mudar. |
 
+### Pontos em aberto resolvidos pelo dono (2026-12-21)
+
+- **P1 → opção B.** A separação de segredos por serviço de D4 é desfeita: `api` e `worker` voltam a receber o `.env` inteiro (`env_file: .env`), e o validador de `Settings` não muda. Fica de D4 só a separação de redes (`db_api` e `db_worker`): o worker não alcança a API. `build_deps` não muda.
+- **P2, P3, P4:** adotadas as propostas da tabela acima (o `BudgetGate` converte `Decimal` em `str`; `bool` é recusado como valor de metadado; `outcome = "orphan"` fica como está).
+
 ## Alternativas consideradas
 | Alternativa | Por que não |
 |---|---|
