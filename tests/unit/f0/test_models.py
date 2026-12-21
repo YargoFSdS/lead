@@ -1,6 +1,7 @@
 """Modelos de valor (spec 00, §5.4.1)."""
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -15,6 +16,8 @@ from app.domain.enums import (
     FetchStatus,
     IdentityBasis,
     MatchDecision,
+    Step,
+    StepOutcome,
 )
 from app.domain.models import (
     ContactClassification,
@@ -22,7 +25,14 @@ from app.domain.models import (
     Evidence,
     ExtractedContact,
     FetchedPage,
+    JobEstimate,
+    JobOptions,
     MatchResult,
+    ReviewDecisionReport,
+    ReviewDecisionRow,
+    ReviewRowOutcome,
+    StepContext,
+    StepResult,
 )
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -157,3 +167,69 @@ def test_contact_score_input_accepts_registry_origin() -> None:
 def test_contact_score_input_department_confidence_above_one_is_rejected() -> None:
     with pytest.raises(ValidationError):
         ContactScoreInput(**{**_score_kwargs(), "department_confidence": 1.5})
+
+
+def test_step_context_attempt_zero_is_rejected() -> None:
+    from uuid import uuid4
+
+    with pytest.raises(ValidationError):
+        StepContext(
+            job_id=uuid4(),
+            job_item_id=uuid4(),
+            company_id=uuid4(),
+            step=Step.REGISTRY,
+            options=JobOptions(),
+            attempt=0,
+        )
+
+
+def test_job_options_defaults_are_false() -> None:
+    options = JobOptions()
+    assert (options.search_enabled, options.llm_enabled, options.email_verification_enabled) == (
+        False,
+        False,
+        False,
+    )
+
+
+def test_review_row_outcome_rejects_unknown_result() -> None:
+    with pytest.raises(ValidationError):
+        ReviewRowOutcome(line=2, result="outro")  # type: ignore[arg-type]
+
+
+def test_review_decision_row_line_below_two_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ReviewDecisionRow(line=1, company_domain_id="x", decision_raw="")
+
+
+def test_review_decision_report_holds_outcomes() -> None:
+    report = ReviewDecisionReport(
+        applied=1,
+        unchanged=0,
+        skipped=0,
+        rejected=0,
+        outcomes=(ReviewRowOutcome(line=2, result="applied"),),
+    )
+    assert report.outcomes[0].reason is None
+
+
+def test_step_result_unknown_counter_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        StepResult(outcome=StepOutcome.DONE, counters={"x.y": 1})
+
+
+def test_step_result_known_counter_is_accepted() -> None:
+    result = StepResult(outcome=StepOutcome.DONE, counters={"registry.active": 1})
+    assert result.next_step is None
+    assert result.counters == {"registry.active": 1}
+
+
+def test_job_estimate_is_immutable() -> None:
+    estimate = JobEstimate(
+        companies=1,
+        by_step={Step.REGISTRY: 1},
+        estimated_cost_usd={"total": Decimal("0")},
+        assumptions=(),
+    )
+    with pytest.raises(ValidationError):
+        estimate.companies = 2  # type: ignore[misc]

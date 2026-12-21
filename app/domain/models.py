@@ -1,11 +1,13 @@
 """Modelos de valor do domínio (spec 00, §5.4.1)."""
 
 from datetime import datetime
-from typing import Annotated
+from decimal import Decimal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from app.domain.counters import validate_counters
 from app.domain.enums import (
     ContactOrigin,
     ContactType,
@@ -23,6 +25,8 @@ from app.domain.enums import (
     PageKind,
     PhoneCheckStatus,
     PhoneLineType,
+    Step,
+    StepOutcome,
 )
 
 Confidence = Annotated[float, Field(ge=0.0, le=1.0)]
@@ -185,3 +189,95 @@ class ContactScoreInput(ValueModel):
     department_confidence: float = Field(ge=0.0, le=1.0)
     looks_personal: bool = False  # contacts.looks_personal (ADR-0005); opcional, o uso é da spec 05
     deobfuscated: bool = False  # contacts.deobfuscated (ADR-0005); opcional, o uso é da spec 05
+
+
+# ---------- revisão manual (T1 lê, T8 valida e aplica) ----------
+
+
+class ReviewDecisionRow(ValueModel):
+    """Uma linha de dados do CSV de decisões, com os textos crus. Montada pela T1."""
+
+    line: int = Field(ge=2)  # número da linha no arquivo (1 é o cabeçalho)
+    company_domain_id: str  # texto cru da coluna company_domain_id (strip)
+    decision_raw: str  # texto cru da coluna decisao (strip); pode ser vazio
+    note: str | None = None  # coluna motivo_decisao, sem o apóstrofo inicial; None se vazia
+
+
+class ReviewRowOutcome(ValueModel):
+    line: int
+    result: Literal["applied", "unchanged", "skipped", "rejected"]
+    reason: str | None = None  # error_code REVIEW_*; só quando result == "rejected"
+
+
+class ReviewDecisionReport(ValueModel):
+    applied: int
+    unchanged: int
+    skipped: int
+    rejected: int
+    outcomes: tuple[ReviewRowOutcome, ...]  # um por linha recebida, na ordem
+
+
+# ---------- pipeline ----------
+
+
+class JobOptions(ValueModel):
+    search_enabled: bool = False
+    llm_enabled: bool = False
+    email_verification_enabled: bool = False
+
+
+class StepContext(ValueModel):
+    job_id: UUID
+    job_item_id: UUID
+    company_id: UUID
+    step: Step
+    options: JobOptions
+    attempt: int = Field(ge=1)  # 1 na primeira execução
+
+
+class StepResult(ValueModel):
+    outcome: StepOutcome
+    next_step: Step | None = None
+    counters: dict[str, int] = Field(default_factory=dict)  # validado por validate_counters
+
+    @model_validator(mode="after")
+    def _check_counters(self) -> Self:
+        validate_counters(self.counters)
+        return self
+
+
+# ---------- resumos devolvidos por serviços ----------
+
+
+class ImportSummary(ValueModel):
+    import_id: UUID
+    row_count: int
+    accepted_count: int
+    rejected_count: int
+    already_imported: bool = False  # True = arquivo já importado e COMPLETED; nada foi regravado
+
+
+class RegistryLoadSummary(ValueModel):
+    snapshot: str  # "YYYY-MM"
+    files_read: int
+    rows_scanned: int
+    rows_matched: int
+
+
+class JobEstimate(ValueModel):
+    """Corpo da resposta de POST /jobs com estimate_only (README §10)."""
+
+    companies: int
+    by_step: dict[Step, int]
+    estimated_cost_usd: dict[str, Decimal]  # chaves: "search", "llm", "email_verification", "total"
+    assumptions: tuple[str, ...]
+
+
+class EvalReport(ValueModel):
+    total: int
+    auto_confirmed: int
+    auto_confirmed_correct: int
+    precision: float | None  # None quando auto_confirmed == 0 (sem divisão por zero)
+    coverage: float
+    review_fraction: float
+    cost_usd: Decimal
