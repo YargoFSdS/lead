@@ -135,9 +135,10 @@ def db_engine(run: Callable[..., Any]) -> Iterator[AsyncEngine]:
 @pytest.fixture
 def db_connection(db_engine: AsyncEngine, run: Callable[..., Any]) -> Iterator[AsyncConnection]:
     conn = run(db_engine.connect())
-    trans = run(conn.begin())
+    run(conn.begin())
     yield conn
-    run(trans.rollback())
+    if conn.in_transaction():  # `committed_session_factory` pode já ter desfeito
+        run(conn.rollback())
     run(conn.close())
 
 
@@ -160,14 +161,21 @@ def db_session(
 
 @pytest.fixture
 def committed_session_factory(
-    db_engine: AsyncEngine, run: Callable[..., Any]
+    db_engine: AsyncEngine, db_connection: AsyncConnection, run: Callable[..., Any]
 ) -> Iterator[async_sessionmaker[AsyncSession]]:
-    """Sessões em conexões reais (commit de verdade); só para testes de concorrência."""
+    """Sessões em conexões reais (commit de verdade); só para testes de concorrência.
+
+    Depende de `db_connection` para desfazer a transação dela antes do TRUNCATE (que, do contrário,
+    esperaria o bloqueio dela para sempre); `lock_timeout` faz falhar em vez de travar.
+    """
     yield async_sessionmaker(bind=db_engine, expire_on_commit=False)
+    if db_connection.in_transaction():
+        run(db_connection.rollback())
     names = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
 
     async def _truncate() -> None:
         async with db_engine.begin() as conn:
+            await conn.execute(text("SET LOCAL lock_timeout = '10s'"))
             await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
 
     run(_truncate())

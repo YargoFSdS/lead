@@ -9,10 +9,9 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
 from app.core.hashing import value_hash
@@ -431,15 +430,10 @@ def _given_25(
     valor: str,
     ctx: ScenarioState,
     committed_session_factory: Any,
-    db_connection: AsyncConnection,
-    request: pytest.FixtureRequest,
     run: Callable[..., Any],
     clock: FrozenClock,
 ) -> None:
     ctx.extra["factory"] = committed_session_factory
-    # O Contexto já gravou a empresa na transação de `db_connection`; o TRUNCATE do teardown de
-    # `committed_session_factory` esperaria essa transação para sempre. Este finalizador roda antes.
-    request.addfinalizer(lambda: run(db_connection.rollback()))
 
     async def _setup() -> None:
         async with committed_session_factory() as s:
