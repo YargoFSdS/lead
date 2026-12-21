@@ -8,8 +8,12 @@ from app.core.normalize import (
     CnpjError,
     cnpj_is_head,
     cnpj_root,
+    email_domain,
+    is_free_email_domain,
     normalize_cnpj,
+    normalize_email,
     normalize_fqdn,
+    normalize_phone_br,
     registrable_domain,
 )
 from tests.acceptance.conftest import ScenarioState
@@ -32,20 +36,18 @@ def _when_2(ctx: ScenarioState, entrada: str) -> None:
 
 
 @when(parsers.parse('o e-mail "{entrada}" é normalizado'))
-def _when_3(entrada: str) -> None:
-    raise NotImplementedError('F0-09: o e-mail "{entrada}" é normalizado')
+def _when_3(ctx: ScenarioState, entrada: str) -> None:
+    ctx.extra["email"] = normalize_email(entrada)
 
 
 @when(parsers.parse('o domínio "{dominio}" é consultado na lista de provedores gratuitos'))
-def _when_4(dominio: str) -> None:
-    raise NotImplementedError(
-        'F0-09: o domínio "{dominio}" é consultado na lista de provedores gratuitos'
-    )
+def _when_4(ctx: ScenarioState, dominio: str) -> None:
+    ctx.extra["gratuito"] = is_free_email_domain(dominio)
 
 
 @when(parsers.parse('o telefone "{entrada}" é normalizado'))
-def _when_5(entrada: str) -> None:
-    raise NotImplementedError('F0-09: o telefone "{entrada}" é normalizado')
+def _when_5(ctx: ScenarioState, entrada: str) -> None:
+    ctx.extra["telefone"] = normalize_phone_br(entrada)
 
 
 @then(parsers.parse('o CNPJ normalizado é "{normalizado}"'))
@@ -87,30 +89,31 @@ def _then_7(ctx: ScenarioState) -> None:
 
 
 @then(parsers.parse('o e-mail normalizado é "{normalizado}"'))
-def _then_8(normalizado: str) -> None:
-    raise NotImplementedError('F0-09: o e-mail normalizado é "{normalizado}"')
+def _then_8(ctx: ScenarioState, normalizado: str) -> None:
+    assert ctx.extra["email"] == normalizado
 
 
 @then(parsers.parse('o domínio do e-mail é "{dominio}"'))
-def _then_9(dominio: str) -> None:
-    raise NotImplementedError('F0-09: o domínio do e-mail é "{dominio}"')
+def _then_9(ctx: ScenarioState, dominio: str) -> None:
+    assert ctx.extra["email"] is not None
+    assert email_domain(ctx.extra["email"]) == dominio
 
 
 @then(parsers.parse("o e-mail não é aceito"))
-def _then_10() -> None:
-    raise NotImplementedError("F0-09: o e-mail não é aceito")
+def _then_10(ctx: ScenarioState) -> None:
+    assert ctx.extra["email"] is None
 
 
 @then(parsers.parse("o domínio é de provedor gratuito: {gratuito}"))
-def _then_11(gratuito: str) -> None:
-    raise NotImplementedError("F0-09: o domínio é de provedor gratuito: {gratuito}")
+def _then_11(ctx: ScenarioState, gratuito: str) -> None:
+    assert ctx.extra["gratuito"] is (gratuito == "sim")
 
 
 @then(parsers.parse('o telefone normalizado é "{e164}"'))
-def _then_12(e164: str) -> None:
-    raise NotImplementedError('F0-09: o telefone normalizado é "{e164}"')
+def _then_12(ctx: ScenarioState, e164: str) -> None:
+    assert ctx.extra["telefone"] == e164
 
 
 @then(parsers.parse("o telefone não é aceito"))
-def _then_13() -> None:
-    raise NotImplementedError("F0-09: o telefone não é aceito")
+def _then_13(ctx: ScenarioState) -> None:
+    assert ctx.extra["telefone"] is None

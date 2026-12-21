@@ -1,13 +1,17 @@
-"""Normalizadores puros do projeto (spec 00, §5.1.6). Esta parte: CNPJ (R1, R2) e domínio (R3)."""
+"""Normalizadores puros do projeto (spec 00, §5.1.6): CNPJ, domínio, e-mail e telefone."""
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+import email_validator
 import idna
+import phonenumbers
 import tldextract
 
 CnpjReason = Literal["CNPJ_FORMAT", "CNPJ_REPEATED", "CNPJ_CHECK_DIGIT"]
@@ -136,3 +140,44 @@ def registrable_domain(raw: str) -> str | None:
     if fqdn is None:
         return None
     return _EXTRACTOR(fqdn).top_domain_under_public_suffix or None
+
+
+# E-mail (R4), telefone (R5) e provedores gratuitos (spec 00, §5.1.6, §3.6).
+_FREE_EMAIL_FILE = Path(__file__).resolve().parents[2] / "config" / "free_email_domains.txt"
+
+
+def normalize_email(raw: str) -> str | None:
+    try:
+        result = email_validator.validate_email(raw.strip(), check_deliverability=False)
+    except email_validator.EmailNotValidError:
+        return None
+    return result.local_part.lower() + "@" + result.ascii_domain.lower()
+
+
+def email_domain(normalized_email: str) -> str:
+    return normalized_email.rsplit("@", 1)[1]
+
+
+@functools.cache
+def _free_email_domains() -> frozenset[str]:
+    lines = (ln.strip() for ln in _FREE_EMAIL_FILE.read_text(encoding="utf-8").splitlines())
+    return frozenset(ln for ln in lines if ln and not ln.startswith("#"))
+
+
+def is_free_email_domain(domain: str) -> bool:
+    domain = domain.lower()
+    free = _free_email_domains()
+    if domain in free:
+        return True
+    registrable = registrable_domain(domain)
+    return registrable is not None and registrable in free
+
+
+def normalize_phone_br(raw: str) -> str | None:
+    try:
+        number = phonenumbers.parse(raw, "BR")
+    except phonenumbers.NumberParseException:
+        return None
+    if not phonenumbers.is_possible_number(number):
+        return None
+    return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
