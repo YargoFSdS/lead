@@ -12,10 +12,12 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import get_logger
 from app.domain.constants import (
     JOB_ITEM_LEASE_SECONDS,
     JOB_ITEM_MAX_ATTEMPTS,
@@ -27,6 +29,8 @@ from app.domain.models import JobOptions
 from app.repositories.jobs import increment_counters
 from app.repositories.models import JobItemRow, JobRow
 from app.repositories.types import ClaimedItem
+
+logger = get_logger(__name__)
 
 
 async def enqueue_items(
@@ -62,23 +66,45 @@ async def enqueue_items(
     return len(result.all())
 
 
-def _claimed(row: Any, options: dict[str, Any], locked_until: datetime) -> ClaimedItem:
+def _claimed(row: Any, options: JobOptions, locked_until: datetime) -> ClaimedItem:
     return ClaimedItem(
         id=row.id,
         job_id=row.job_id,
         company_id=row.company_id,
         step=row.step,
         attempt=row.attempt_count,
-        options=JobOptions.model_validate(options),
+        options=options,
         locked_until=locked_until,
     )
 
 
-async def _job_options(session: AsyncSession, job_ids: set[UUID]) -> dict[UUID, dict[str, Any]]:
+async def _job_options(session: AsyncSession, job_ids: set[UUID]) -> dict[UUID, JobOptions | None]:
+    """`options` de cada job; `None` quando a linha não valida (um job ruim não trava os outros)."""
     if not job_ids:
         return {}
     result = await session.execute(select(JobRow.id, JobRow.options).where(JobRow.id.in_(job_ids)))
-    return dict(result.all())
+    parsed: dict[UUID, JobOptions | None] = {}
+    for job_id, raw in result.all():
+        try:
+            parsed[job_id] = JobOptions.model_validate(raw)
+        except ValidationError:
+            parsed[job_id] = None
+            logger.error("job_items.options_invalid", extra={"job_id": str(job_id)})
+    return parsed
+
+
+async def _fail_invalid_options(session: AsyncSession, rows: Sequence[Any], now: datetime) -> None:
+    """Item de job com `options` inválidas vira `FAILED/UNEXPECTED` (spec não define código)."""
+    await session.execute(
+        update(JobItemRow)
+        .where(JobItemRow.id.in_([row.id for row in rows]))
+        .values(
+            status=JobItemStatus.FAILED,
+            error_code="UNEXPECTED",
+            locked_until=None,
+            updated_at=now,
+        )
+    )
 
 
 async def claim_items(
@@ -91,9 +117,37 @@ async def claim_items(
     lease_seconds: int = JOB_ITEM_LEASE_SECONDS,
     max_attempts: int = JOB_ITEM_MAX_ATTEMPTS,
 ) -> list[ClaimedItem]:
-    """Reserva até `limit` itens (R19); quem chama confirma a transação logo em seguida."""
+    """Reserva até `limit` itens (R19); quem chama confirma a transação logo em seguida.
+
+    Item de job com `options` inválidas vira `FAILED/UNEXPECTED` aqui e não é devolvido; se a
+    página inteira era assim, busca a seguinte, para a fila não parecer vazia.
+    """
     if limit <= 0:
         return []
+    while True:
+        picked, claimed = await _claim_page(
+            session,
+            now=now,
+            limit=limit,
+            job_id=job_id,
+            allow_paid=allow_paid,
+            lease_seconds=lease_seconds,
+            max_attempts=max_attempts,
+        )
+        if claimed or picked == 0:
+            return claimed
+
+
+async def _claim_page(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    limit: int,
+    job_id: UUID | None,
+    allow_paid: bool,
+    lease_seconds: int,
+    max_attempts: int,
+) -> tuple[int, list[ClaimedItem]]:
     claimable = or_(
         and_(
             JobItemRow.status == JobItemStatus.PENDING,
@@ -128,7 +182,7 @@ async def claim_items(
         pick = pick.where(JobItemRow.job_id == job_id)
     ids = list((await session.execute(pick)).scalars())
     if not ids:
-        return []
+        return 0, []
     locked_until = now + timedelta(seconds=lease_seconds)
     updated = (
         await session.execute(
@@ -153,7 +207,15 @@ async def claim_items(
     ).all()
     options = await _job_options(session, {row.job_id for row in updated})
     ordered = sorted(updated, key=lambda row: (-row.priority, row.seq))
-    return [_claimed(row, options[row.job_id], locked_until) for row in ordered]
+    invalid = [row for row in ordered if options[row.job_id] is None]
+    if invalid:
+        await _fail_invalid_options(session, invalid, now)
+    claimed = [
+        _claimed(row, opts, locked_until)
+        for row in ordered
+        if (opts := options[row.job_id]) is not None
+    ]
+    return len(ids), claimed
 
 
 async def fail_exhausted_leases(
@@ -195,7 +257,11 @@ async def fail_exhausted_leases(
         )
     )
     options = await _job_options(session, {row.job_id for row in found})
-    return [_claimed(row, options[row.job_id], row.locked_until) for row in found]
+    return [
+        _claimed(row, opts, row.locked_until)
+        for row in found
+        if (opts := options[row.job_id]) is not None
+    ]
 
 
 async def extend_lease(
@@ -267,9 +333,13 @@ _BUDGET_ERROR_CODE = "BUDGET_EXCEEDED"
 
 
 async def _lock_job_status(session: AsyncSession, job_id: UUID) -> JobStatus | None:
-    """Lê o status do job com `FOR SHARE` (V07): serializa com `set_job_status`."""
+    """Lê o status do job com `FOR NO KEY UPDATE` (V07): serializa com `set_job_status`.
+
+    Não pode ser `FOR SHARE`: o `UPDATE` de contadores que vem depois, na mesma transação, entraria
+    em impasse com outra transação do mesmo job que já tomou a trava compartilhada.
+    """
     return await session.scalar(
-        select(JobRow.status).where(JobRow.id == job_id).with_for_update(read=True)
+        select(JobRow.status).where(JobRow.id == job_id).with_for_update(key_share=True)
     )
 
 

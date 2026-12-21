@@ -123,6 +123,23 @@ async def _return_if_stale(deps: Deps, item: ClaimedItem) -> bool:
     return stale
 
 
+async def _give_back(deps: Deps, item: ClaimedItem) -> None:
+    """Worker cancelado com o item em mãos: devolve a fila sem gastar tentativa."""
+    try:
+        async with deps.session_factory() as session:
+            await items_repo.schedule_retry(
+                session,
+                item,
+                next_retry_at=None,
+                error_code=None,
+                now=deps.clock.now(),
+                refund_attempt=True,
+            )
+            await session.commit()
+    except Exception:
+        logger.error("worker.give_back_failed", exc_info=True)  # a posse vence e o item volta
+
+
 async def _execute(
     handlers: Mapping[Step, StepHandler], item: ClaimedItem
 ) -> StepResult | Exception:
@@ -139,13 +156,35 @@ async def _execute(
     )
     try:
         return await handler.handle(context)
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise  # o cancelamento é do próprio worker; quem chama devolve o item e re-levanta
+        return RuntimeError("handler levantou CancelledError")  # defeito do handler: UNEXPECTED
     except Exception as error:
         return error
 
 
+_RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})  # deadlock_detected, serialization_failure
+_OUTCOME_ATTEMPTS = 3
+
+
+def _is_transient_db_error(error: Exception) -> bool:
+    orig = getattr(error, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    return sqlstate in _RETRYABLE_SQLSTATES
+
+
 async def _record_outcome(deps: Deps, item: ClaimedItem, outcome: StepResult | Exception) -> None:
     try:
-        await _write_outcome(deps, item, outcome)
+        for attempt in range(1, _OUTCOME_ATTEMPTS + 1):
+            try:
+                await _write_outcome(deps, item, outcome)
+                return
+            except Exception as error:
+                if attempt == _OUTCOME_ATTEMPTS or not _is_transient_db_error(error):
+                    raise
+                logger.warning("worker.record_retry", extra={"attempt": attempt})
     except Exception:
         # a transação do desfecho foi desfeita; o item não pode ficar RUNNING e ser reexecutado
         logger.error("worker.record_failed", exc_info=True)
@@ -242,7 +281,12 @@ async def run_until_idle(
             break
         if await _return_if_stale(deps, item):
             continue
-        await _record_outcome(deps, item, await _execute(handlers, item))
+        try:
+            outcome = await _execute(handlers, item)
+        except asyncio.CancelledError:
+            await _give_back(deps, item)
+            raise
+        await _record_outcome(deps, item, outcome)
         executed += 1
     await _finish_jobs(deps)
     return executed

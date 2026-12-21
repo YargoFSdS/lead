@@ -16,9 +16,10 @@ from typing import Any, cast
 import pytest
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import AppError, PermanentError, RetryableError
+from app.core.errors import AppError, BudgetExceededError, PermanentError, RetryableError
 from app.core.hashing import value_hash
 from app.domain.constants import (
     JOB_ITEM_LEASE_SECONDS,
@@ -51,9 +52,10 @@ from app.domain.enums import (
     RegistryStatus,
     SharedReason,
     Step,
+    StepOutcome,
     SuppressionReason,
 )
-from app.domain.models import JobOptions
+from app.domain.models import JobOptions, StepResult
 from app.providers.fakes import FakeStepHandler
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
@@ -4177,6 +4179,15 @@ def test_semeadura_concorrente_nao_conta_empresas_em_dobro(
         return page
 
     monkeypatch.setattr(companies_repo, "list_companies_for_seeding", listing)
+    pages: list[int] = []
+    original_enqueue = items_repo.enqueue_items
+
+    async def counting_enqueue(*args: Any, **kwargs: Any) -> int:
+        created = cast(int, await original_enqueue(*args, **kwargs))
+        pages.append(created)
+        return created
+
+    monkeypatch.setattr(items_repo, "enqueue_items", counting_enqueue)
 
     async def both() -> None:
         await asyncio.gather(
@@ -4192,9 +4203,18 @@ def test_semeadura_concorrente_nao_conta_empresas_em_dobro(
             n = await s.scalar(select(func.count()).select_from(JobItemRow))
             return dict(job.counters), n or 0
 
+    async def cursor() -> str | None:
+        async with f() as s:
+            return await s.scalar(select(JobRow.seed_cursor).where(JobRow.id == job_id))
+
     counters, n_items = run(read())
     assert n_items == 3
     assert counters["worker.companies_seeded"] == 3
+    # com a trava, a segunda semeadura relê o cursor e não semeia nada: uma só página com empresas
+    assert pages == [3]
+    gen = CnpjFactory(33)
+    ultimo = max(gen.numeric() for _ in range(3))
+    assert run(cursor()) == ultimo
 
 
 # ---------- revisão final 3: supressão substitui o trecho inteiro, travas sem impasse ----------
@@ -4448,3 +4468,317 @@ def test_a3_c2_escritores_em_ordem_inversa_nao_se_travam(
     assert run(_go()) == ["ok", "ok"]
     assert run(_count_contacts(f, x)) == 2
     assert run(_count_contacts(f, y)) == 2
+
+
+# ---------- revisão final 3, lote D: fila sem impasse e worker resiliente ----------
+
+
+def _concurrent_job(
+    f: Any, run: Callable[..., Any], items: int, *, status: JobStatus = JobStatus.RUNNING
+) -> tuple[uuid.UUID, list[uuid.UUID]]:
+    async def _setup() -> tuple[uuid.UUID, list[uuid.UUID]]:
+        async with f() as s:
+            import_id, _ = await imports_repo.create_import(
+                s, kind=ImportKind.COMPANIES, filename="a.csv", sha256=SHA, now=TEST_NOW
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("10"))
+            job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+            await jobs_repo.set_job_status(s, job_id, status, now=TEST_NOW)
+            factory = CnpjFactory(77)
+            ids = [
+                (
+                    await companies_repo.upsert_company(
+                        s, CompanyUpsert(cnpj=factory.numeric(), import_id=import_id), now=TEST_NOW
+                    )
+                )[0]
+                for _ in range(items)
+            ]
+            await items_repo.enqueue_items(s, job_id, ids, Step.REGISTRY, now=TEST_NOW)
+            await s.commit()
+            return cast(uuid.UUID, job_id), ids
+
+    return run(_setup())
+
+
+def test_d1_dois_complete_item_com_contadores_no_mesmo_job_nao_se_travam(
+    committed_session_factory: Any, run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = committed_session_factory
+    original = items_repo._lock_job_status
+
+    async def lock_then_wait(session: AsyncSession, job_id: uuid.UUID) -> Any:
+        status = await original(session, job_id)
+        await asyncio.sleep(0.15)  # força: cada um já tomou a trava antes do UPDATE do outro
+        return status
+
+    monkeypatch.setattr(items_repo, "_lock_job_status", lock_then_wait)
+    rounds = 8
+    for _ in range(rounds):
+        job_id, _ids = _concurrent_job(f, run, 2)
+
+        async def _claim(job_id: uuid.UUID = job_id) -> list[Any]:
+            async with f() as s:
+                claimed = await items_repo.claim_items(s, now=TEST_NOW, limit=2, job_id=job_id)
+                await s.commit()
+                return claimed
+
+        claimed = run(_claim())
+        assert len(claimed) == 2
+
+        async def _finish(item: Any) -> str:
+            async with f() as s:
+                await items_repo.complete_item(
+                    s,
+                    item,
+                    status=JobItemStatus.DONE,
+                    now=TEST_NOW,
+                    counters={"worker.companies_seeded": 1},
+                )
+                await s.commit()
+                return "ok"
+
+        async def _both(claimed: list[Any] = claimed) -> list[Any]:
+            return await asyncio.gather(*(_finish(i) for i in claimed), return_exceptions=True)
+
+        assert run(_both()) == ["ok", "ok"]
+
+        async def _read(job_id: uuid.UUID = job_id) -> int:
+            async with f() as s:
+                job = await jobs_repo.get_job(s, job_id)
+                assert job is not None
+                return job.counters["worker.companies_seeded"]
+
+        assert run(_read()) == 2
+
+
+def _so_registry() -> FakeStepHandler:
+    """Handler que conclui a etapa inicial sem criar a seguinte."""
+    return FakeStepHandler(
+        Step.REGISTRY, result=StepResult(outcome=StepOutcome.DONE, next_step=None)
+    )
+
+
+class _ContaItens(FakeStepHandler):
+    async def handle(self, ctx: Any) -> StepResult:
+        await asyncio.sleep(0.005)
+        return StepResult(outcome=StepOutcome.DONE, counters={"worker.companies_seeded": 1})
+
+
+def test_d1_dois_workers_no_mesmo_job_terminam_todos_os_itens_done(
+    deps: Deps, committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+    deps_c = replace(deps, session_factory=f)
+    job_id, _ids = _concurrent_job(f, run, 30, status=JobStatus.QUEUED)
+    handlers = {Step.REGISTRY: _ContaItens(Step.REGISTRY)}
+
+    async def _both() -> list[Any]:
+        return await asyncio.gather(
+            run_until_idle(deps_c, handlers),
+            run_until_idle(deps_c, handlers),
+            return_exceptions=True,
+        )
+
+    results = run(_both())
+    assert all(isinstance(r, int) for r in results)
+    assert sum(results) == 30
+
+    async def _read() -> tuple[list[tuple[Any, Any]], dict[str, int]]:
+        async with f() as s:
+            rows = (
+                await s.execute(
+                    select(JobItemRow.status, JobItemRow.error_code).where(
+                        JobItemRow.job_id == job_id
+                    )
+                )
+            ).all()
+            job = await jobs_repo.get_job(s, job_id)
+            assert job is not None
+            return [tuple(r) for r in rows], dict(job.counters)
+
+    rows, counters = run(_read())
+    assert rows == [(JobItemStatus.DONE, None)] * 30
+    assert counters["worker.companies_seeded"] == 30
+
+
+class _FakePgError(Exception):
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("sqlstate", ["40P01", "40001"])
+def test_d1_desfecho_repete_em_transacao_nova_apos_impasse(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlstate: str,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    handlers[Step.REGISTRY] = _so_registry()
+    original = runner_mod._write_outcome
+    calls: list[int] = []
+
+    async def flaky(*args: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise DBAPIError("UPDATE jobs", {}, _FakePgError(sqlstate))
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "_write_outcome", flaky)
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.DONE, None)
+    assert len(calls) == 2
+
+
+def test_d1_desfecho_desiste_depois_de_tres_impasses(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    handlers[Step.REGISTRY] = _so_registry()
+    calls: list[int] = []
+
+    async def always(*args: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        raise DBAPIError("UPDATE jobs", {}, _FakePgError("40P01"))
+
+    monkeypatch.setattr(runner_mod, "_write_outcome", always)
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, "UNEXPECTED")
+    assert len(calls) == 3
+
+
+def test_d1_erro_comum_no_desfecho_nao_repete(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    handlers[Step.REGISTRY] = _so_registry()
+    calls: list[int] = []
+
+    async def broken(*args: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        raise DBAPIError("UPDATE jobs", {}, _FakePgError("23505"))
+
+    monkeypatch.setattr(runner_mod, "_write_outcome", broken)
+    run(run_until_idle(deps, handlers))
+    assert len(calls) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert item.status is JobItemStatus.FAILED
+
+
+def test_b3_options_invalidas_num_job_nao_travam_a_fila_dos_outros(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    ruim, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    bom, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    run(db_session.execute(update(JobRow).where(JobRow.id == ruim).values(options={"bogus": 1})))
+    stub = _so_registry()
+    handlers[Step.REGISTRY] = stub
+    run(run_until_idle(deps, handlers))
+    itens_ruins = _items(run, db_session, ruim)
+    assert itens_ruins
+    assert {(i.status, i.error_code, i.locked_until) for i in itens_ruins} == {
+        (JobItemStatus.FAILED, "UNEXPECTED", None)
+    }
+    itens_bons = _items(run, db_session, bom)
+    assert itens_bons
+    assert {i.status for i in itens_bons} == {JobItemStatus.DONE}
+    assert len(stub.calls) == len(itens_bons)
+    assert _get_job(run, db_session, ruim).status is JobStatus.COMPLETED_WITH_ERRORS
+    assert _get_job(run, db_session, bom).status is JobStatus.COMPLETED
+
+
+def test_b5_cancelled_error_do_handler_vira_falha_do_item(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 2)
+    stub = FakeStepHandler(Step.REGISTRY)
+    stub.set_error(asyncio.CancelledError())
+    handlers[Step.REGISTRY] = stub
+    assert run(run_until_idle(deps, handlers)) == 2
+    rows = _items(run, db_session, job_id)
+    assert {(i.status, i.error_code) for i in rows} == {(JobItemStatus.FAILED, "UNEXPECTED")}
+    assert _get_job(run, db_session, job_id).status is JobStatus.COMPLETED_WITH_ERRORS
+
+
+def test_b5_cancelamento_do_worker_devolve_o_item_e_propaga(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    started = asyncio.Event()
+
+    class Parado(FakeStepHandler):
+        async def handle(self, ctx: Any) -> StepResult:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("inalcançável")
+
+    handlers[Step.REGISTRY] = Parado(Step.REGISTRY)
+
+    async def go() -> bool:
+        task = asyncio.ensure_future(run_until_idle(deps, handlers))
+        await started.wait()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return True
+        return False
+
+    assert run(go()) is True
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.attempt_count, item.locked_until) == (JobItemStatus.PENDING, 0, None)
+
+
+def test_budget_exceeded_com_job_cancelado_no_meio_nao_estaciona_itens_pagos(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, ids = _worker_job(run, db_session, cnpj_factory, 2)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.RUNNING, now=TEST_NOW))
+    run(jobs_repo.set_seed_progress(db_session, job_id, cursor=None, done=True, now=TEST_NOW))
+    run(items_repo.enqueue_items(db_session, job_id, ids, Step.DOMAIN_PAID, now=TEST_NOW))
+    run(db_session.flush())
+
+    class Cancela(FakeStepHandler):
+        async def handle(self, ctx: Any) -> StepResult:
+            # cancelamento confirmado sem varrer os itens, logo antes do desfecho
+            async with deps.session_factory() as s:
+                await jobs_repo.set_job_status(s, job_id, JobStatus.CANCELLED, now=TEST_NOW)
+                await s.commit()
+            raise BudgetExceededError()
+
+    handlers[Step.DOMAIN_PAID] = Cancela(Step.DOMAIN_PAID)
+    assert run(run_until_idle(deps, handlers)) == 1
+    statuses = sorted(i.status.value for i in _items(run, db_session, job_id))
+    assert statuses == ["CANCELLED", "CANCELLED"]
