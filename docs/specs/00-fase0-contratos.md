@@ -90,7 +90,8 @@ Fora do alcance deste arquivo (ficam com o orquestrador): specs 04, 05, 06, 08 e
 
 - **2026-12-21 (rodada "ADR-0006", ajustes encontrados na execução da Fase 0):** origem `docs/adr/0006-ajustes-da-fase0-na-execucao.md` (decisão do dono). Errata E1–E4: sem `filterwarnings` do pytest-socket, `extend-exclude` com `*.md`, `.python-version`, guarda de rede complementar em `tests/conftest.py` (§3, §3.1, §4, §9.1, §11). D1–D2: `Charge.report` soma entre chamadas, recusa depois da liquidação e valida `metadata` (§5.1.8, §5.4.8, §8). D3–D4: regras de saída atômicas com `INPUT` e IPv6, redes `db_api` e `db_worker`; os segredos por serviço foram desfeitos por P1 = B (`api` e `worker` com `env_file: .env`) (§3.3, §11). D5: `CONFIG_WEAK_SECRET` (§5.1.1, §6, §8, §10, §15). D6: `normalize_fqdn` remove todos os `www.` do início (§5.1.6, §8). D7: `Dockerfile` e `.dockerignore` (§3.4). Todo trecho alterado leva a marca `(ADR-0006)`. Nenhum `.feature` foi alterado nesta rodada; os cenários sugeridos estão no ADR.
 - **2026-12-21 (ADR-0006, alinhamento à revisão do núcleo):** spec alinhada ao código corrigido (fonte da verdade: o código commitado). §11: `api` e `worker` com o `.env` inteiro, isolamento só de rede (P1 = B). §5.1.1 e §10: `CONFIG_INVALID_VALUE`, `hide_input_in_errors`, `get_settings` relança só códigos, pepper igual a `DEV_PEPPER`, `.strip()`, `allow_inf_nan=False`. §5.1.2: `FrozenClock` normaliza para UTC, `sleep` negativo levanta antes de registrar. §5.1.4: padrões extras de log, máscara na linha final, fallback `"redacted": true`, erro de formatação não sobe, nomes de campo em minúsculas. §5.1.7: tarifa zero só para `fake`, `on` datetime dá `TypeError`. §5.1.8: nomes das constantes e `MetadataValue`. §8: casos novos. Pendente: §9.1 (guarda de banco e de rede da conftest e teste de paridade de esquema), à espera do commit da guarda. Nenhum `.feature` foi alterado.
-- **2026-12-21 (rodada "ADR-0007", vínculos: concorrência e autoridade):** origem `docs/adr/0007-vinculos-concorrencia-e-autoridade.md` (decisão do dono, a partir da revisão adversarial dos repositórios). D1–D3: ordem de travas em `decide_link`, `recompute_company_domain_state` e `mark_shared`; em domínio compartilhado só `HUMAN` confirma; o LLM não cria vínculo e só decide na zona cinzenta sem `DOMAIN_SHARED` ou sobre decisão própria (§5.7). D4: `attach_evidence` confere domínio e empresa (§5.7). D5: evidência nova por sequência — colunas `company_domain_evidence.seq` e `company_domains.evidence_seq_at_decision`, `add_evidence(..., now=)` recusa `captured_at` futuro; **substitui a definição por `captured_at > checked_at` da rodada "verificação" (V12)** (§5.6, §5.7). D6: `hide_parameters=True` e recusa de `\x00` (§5.7, §10; vale sobre o texto de §5.1.9). D7: formato fechado de `reasons` (§5.6, §5.7, §10). D8: separador `\x1f` no `content_hash` (§5.6). D9: fusão de evidência na redação por supressão (§5.7). D10: `finished_at` guarda a primeira data (§5.6, §5.7). Testes `[db]` novos em §8. Cinco cenários novos em `repositorios.feature`, com o comentário `# novo 2026-12-21 ADR-0007`, aguardando aprovação. Todo trecho alterado leva a marca `(ADR-0007)`. Não alinhados nesta rodada (ADR-0007, P9): §5.1.9, o enunciado de R26 em §6, a cópia de §7.5, §9.2, §11 e os acréscimos ao README §9; onde divergirem, vale o texto marcado `(ADR-0007)`.
+- **2026-12-21 (rodada "ADR-0007", vínculos: concorrência e autoridade):** origem `docs/adr/0007-vinculos-concorrencia-e-autoridade.md` (decisão do dono, a partir da revisão adversarial dos repositórios). D1–D3: ordem de travas em `decide_link`, `recompute_company_domain_state` e `mark_shared`; em domínio compartilhado só `HUMAN` confirma; o LLM não cria vínculo e só decide na zona cinzenta sem `DOMAIN_SHARED` ou sobre decisão própria (§5.7). D4: `attach_evidence` confere domínio e empresa (§5.7). D5: evidência nova por sequência — colunas `company_domain_evidence.seq` e `company_domains.evidence_seq_at_decision`, `add_evidence(..., now=)` recusa `captured_at` futuro; **substitui a definição por `captured_at > checked_at` da rodada "verificação" (V12)** (§5.6, §5.7). D6: `hide_parameters=True` e recusa de `\x00` (§5.7, §10; vale sobre o texto de §5.1.9). D7: formato fechado de `reasons` (§5.6, §5.7, §10). D8: separador `\x1f` no `content_hash` (§5.6). D9: fusão de evidência na redação por supressão (§5.7). D10: `finished_at` guarda a primeira data (§5.6, §5.7). Testes `[db]` novos em §8. Cinco cenários novos em `repositorios.feature`, com o comentário `# novo 2026-12-21 ADR-0007`, aguardando aprovação. Todo trecho alterado leva a marca `(ADR-0007)`. (Os itens que esta linha deixava não alinhados, P9, foram resolvidos na rodada seguinte, abaixo.)
+- **2026-12-21 (rodada "ADR-0007", resolução de P1 a P9):** (ADR-0007) D7 reescrito por autor: `RULE` e `LLM` com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`, `HUMAN` com texto livre de até 500 caracteres sem caractere de controle, no máximo 10 itens em todos (§5.6, §5.7 passo 1, §10, §8). P6: o LLM pode rejeitar, não confirmar, vínculo seu rebaixado por `mark_shared` (§5.7 passo 4). P7: `add_evidence` recusa também `\x1f` (§5.7, §8). P8: a fusão da supressão herda o `seq` da ligação apagada com `OVERRIDING SYSTEM VALUE` (§5.6, §5.7, §8). P5: o step "foi {status} por {decided_by}" monta o estado por `propose_link` → `RULE` `REVIEW_REQUIRED` → `LLM` (§9.2). P9: §5.1.9 (`hide_parameters=True`), enunciado de R26 (§6), cópia de `repositorios.feature` com os cinco cenários novos (§7.5), notas dos sete steps locais (§7.5, §9.2), §11 e acréscimos ao README §9 (duas colunas novas) alinhados.
 
 ## 1. Objetivo
 
@@ -1141,7 +1142,7 @@ def create_engine(database_url: str) -> AsyncEngine: ...
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]: ...
 ```
 
-`create_engine` = `create_async_engine(database_url, pool_pre_ping=True)`. `create_session_factory` = `async_sessionmaker(engine, expire_on_commit=False)`. Padrão único de transação em todo o projeto (transações curtas, README §11):
+`create_engine` = `create_async_engine(database_url, pool_pre_ping=True, hide_parameters=True)`. (ADR-0007, D6) `hide_parameters=True` tira os parâmetros do comando da mensagem das exceções do SQLAlchemy e do log dele: o trecho de página, a URL e o valor normalizado não vazam por esse caminho. Não cobre o texto que o próprio banco devolve; por isso as validações de `add_evidence` e `decide_link` acontecem antes de qualquer SQL (§5.7). `create_session_factory` = `async_sessionmaker(engine, expire_on_commit=False)`. Padrão único de transação em todo o projeto (transações curtas, README §11):
 
 ```python
 async with deps.session_factory() as session, session.begin():
@@ -2034,7 +2035,7 @@ Restrições: `UNIQUE (fqdn)`; `CHECK fqdn_lower` (`fqdn = lower(fqdn)`); `CHECK
 | `inherited` | `BOOLEAN` | não | `false` | herança por raiz de CNPJ |
 | `rule_version` | `TEXT` | sim | | versão da regra ou do prompt que decidiu |
 | `confidence` | `NUMERIC(4,3)` | sim | | |
-| `reasons` | `JSONB` | não | `'[]'` | lista de códigos curtos; sem dado pessoal. (ADR-0007) Cada item casa com `^[A-Z0-9_]{1,40}$`; `decide_link` aceita no máximo 10 por decisão (§5.7) |
+| `reasons` | `JSONB` | não | `'[]'` | lista de códigos curtos; sem dado pessoal. (ADR-0007) Máximo de 10 itens por decisão. Autor `RULE` ou `LLM`: cada item casa com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`. Autor `HUMAN`: cada item de 1 a 500 caracteres, sem caractere de controle (nota da revisão manual, spec 08). Validação em `decide_link` (§5.7); texto livre só vem de `HUMAN` |
 | `checked_at` | `TIMESTAMPTZ` | sim | | data da última decisão |
 | `evidence_seq_at_decision` | `BIGINT` | sim | | (ADR-0007) maior `company_domain_evidence.seq` ligado ao vínculo no momento da última decisão; `0` se não havia nenhum; nulo enquanto `CANDIDATE`. Gravado só por `decide_link` |
 | `created_at` | `TIMESTAMPTZ` | não | | |
@@ -2066,7 +2067,7 @@ Restrições: `CHECK excerpt_len` (`char_length(excerpt) <= 300`); `CHECK conten
 |---|---|---|---|
 | `company_domain_id` | `UUID` | não | FK `company_domains.id` `ON DELETE CASCADE` |
 | `evidence_id` | `UUID` | não | FK `evidence.id` `ON DELETE CASCADE` |
-| `seq` | `BIGINT` | não | (ADR-0007) `GENERATED ALWAYS AS IDENTITY`; ordem em que a ligação foi criada. Nunca é informado nem alterado por código: o banco gera |
+| `seq` | `BIGINT` | não | (ADR-0007) `GENERATED ALWAYS AS IDENTITY`; ordem em que a ligação foi criada. O banco gera; só a fusão de evidências da supressão o informa (`OVERRIDING SYSTEM VALUE`, §5.7 `suppression.py`, P8) |
 
 PK composta `(company_domain_id, evidence_id)`. Índice: `(evidence_id)`.
 
@@ -2399,7 +2400,9 @@ async def recompute_company_domain_state(session, company_id: UUID, *, now: date
 - `propose_link` (R16): insere com `status = CANDIDATE`, `decided_by = NULL`. Se o vínculo `(company_id, domain_id, kind)` já existe: **não** muda `status`, `decided_by` nem nada da decisão; troca `source` só se a nova for mais forte (`DOMAIN_SOURCE_STRENGTH`). Devolve o `id`.
 - `decide_link` (R26; passos reescritos pelo ADR-0007): devolve `True` se gravou a decisão e `False` se não alterou nada. `data.status == CANDIDATE` → `ValueError`. Quem decide chama `recompute_company_domain_state` na mesma transação; `decide_link` só o chama sozinho no passo 8. Os passos rodam nesta ordem, e o primeiro que devolve encerra a função:
 
-  1. **Validação das `reasons` (ADR-0007), antes de qualquer SQL.** `len(data.reasons) > 10`, ou algum item que não casa por inteiro com `^[A-Z0-9_]{1,40}$` → `ValueError("invalid reasons")`. A mensagem é fixa: não contém o item recusado, o tamanho nem a posição. Lista vazia é aceita.
+  1. **Validação das `reasons` (ADR-0007), antes de qualquer SQL.** O formato depende do autor, porque `HUMAN` grava, pela revisão manual da spec 08, uma nota livre que o código curto não comporta. Qualquer violação → `ValueError("invalid reasons")`, mensagem fixa: não contém o item recusado, o tamanho nem a posição. Lista vazia é aceita. Em todos os autores, no máximo 10 itens e todos `str`.
+     - `data.decided_by` em `RULE` ou `LLM`: cada item casa **por inteiro** (`re.fullmatch`) com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$` (código em maiúsculas, com sufixo opcional em minúsculas depois de `:`, como `BLOCKLISTED:news`). Isto exclui texto livre, espaço, e-mail e `manual_review` em minúsculas.
+     - `data.decided_by == HUMAN`: cada item tem de 1 a 500 caracteres e nenhum caractere de controle (categoria Unicode `Cc`: `\x00`–`\x1f` e `\x7f`–`\x9f`, inclusive quebra de linha e tabulação). É o único lugar em que texto livre entra em `reasons`; por isso a exportação da revisão (spec 08) trata o campo como entrada não confiável (fórmula de planilha, §5.7 da spec 08).
   2. **Travas (ADR-0007), sempre nesta ordem, exista ou não o vínculo:**
      1. a empresa: `SELECT id FROM companies WHERE id = :company_id FOR UPDATE`;
      2. o domínio, lendo `is_shared`: `SELECT is_shared FROM domains WHERE id = :domain_id FOR SHARE`;
@@ -2410,6 +2413,8 @@ async def recompute_company_domain_state(session, company_id: UUID, *, now: date
   4. **Restrição do LLM (ADR-0007).** Vale quando `data.decided_by == LLM` e substitui, para esse autor, a regra de autoridade do passo 6. O LLM **nunca cria vínculo**: `atual` inexistente → `False`. Com `atual` existente, segue para a gravação (passo 7) só se uma destas condições vale; senão → `False`:
      - (a) **zona cinzenta de verdade:** `atual.status == REVIEW_REQUIRED`, `atual.decided_by == RULE` e `"DOMAIN_SHARED"` não está em `atual.reasons` (o matcher só atua aí, README §7; o portão determinístico da T3 já rodou antes da gravação);
      - (b) `atual.decided_by == LLM` (o LLM regrava decisão própria, com qualquer status).
+
+     (ADR-0007, P6) A condição (b) vale **mesmo** que as `reasons` tenham `DOMAIN_SHARED`: o vínculo confirmado por `LLM` e rebaixado por `mark_shared` (`REVIEW_REQUIRED`, `decided_by = LLM`, com `DOMAIN_SHARED`) aceita nova decisão do `LLM`, mas nunca `CONFIRMED` (passo 3). Resta ao LLM `REJECTED` ou `REVIEW_REQUIRED`, o lado seguro; aceito pelo dono.
 
      Portanto o LLM recebe `False` sobre vínculo `CANDIDATE` (nenhuma regra avaliou), sobre vínculo decidido por `HUMAN`, sobre vínculo `CONFIRMED` ou `REJECTED` por `RULE` e sobre vínculo em revisão por domínio compartilhado.
   5. **Guarda do confirmado por IA (V12; definição de evidência nova trocada pelo ADR-0007).** `atual.status == CONFIRMED`, `atual.decided_by == LLM`, `data.decided_by == RULE` e `data.status != CONFIRMED`: grava **só se existe evidência nova**; sem ela → `False`. `RULE` confirmando (`data.status == CONFIRMED`) não cai neste passo e segue para o passo 6.
@@ -2448,7 +2453,7 @@ Calcula `content_hash` (fórmula de §5.6, separador `\x1f`); `len(excerpt) > EV
 
 | Condição | Mensagem |
 |---|---|
-| `"\x00"` em `data.excerpt` ou em `data.source_url` | `"invalid evidence text"` |
+| `"\x00"` ou `"\x1f"` em `data.excerpt` ou em `data.source_url` (ADR-0007, P7: `\x1f` é o separador de `content_hash`, §5.6; sem a recusa, dois conteúdos diferentes poderiam ter o mesmo hash) | `"invalid evidence text"` |
 | `data.captured_at > now` (data de captura no futuro) | `"captured_at in the future"` |
 
 `now` é o relógio de quem chama (`deps.clock.now()`), como nas demais funções deste pacote; `captured_at == now` é aceito. `captured_at` continua sendo só registro (exportação, auditoria): não decide mais o que é evidência nova (`decide_link`). A mudança de assinatura alcança quem chama `add_evidence`: specs 03 e 04 (ADR-0007, P3).
@@ -2488,7 +2493,7 @@ async def suppressed_hashes(session, contact_type: ContactType, hashes: Sequence
 3. Apaga a linha de `contact_checks` com aquele `(type, value_hash)`.
 4. Para cada evidência guardada: se nenhuma linha de `contacts` nem de `company_domain_evidence` ainda a referencia, apaga a evidência; senão, troca no `excerpt` toda ocorrência do valor por `[suprimido]` (e-mail: sem diferenciar maiúsculas; telefone: qualquer trecho cujos dígitos, comparados só como dígitos, formem o número nacional ou o E.164) e recalcula `content_hash`.
 5. (ADR-0007) **Colisão na redação.** Antes de gravar o trecho redigido do passo 4, procura outra evidência com o mesmo `domain_id`, o mesmo `company_id` (nulo dos dois lados conta como igual) e o `content_hash` recalculado. Se existe (dois trechos que só diferiam pelo valor suprimido), a redigida **não** é regravada, porque violaria o índice único; em vez disso:
-   1. as ligações dela em `company_domain_evidence` passam para a evidência existente: `INSERT … SELECT company_domain_id, :existente FROM company_domain_evidence WHERE evidence_id = :redigida ON CONFLICT DO NOTHING` (o banco gera `seq` novo para cada ligação criada);
+   1. as ligações dela em `company_domain_evidence` passam para a evidência existente, **herdando o `seq` da ligação apagada** (ADR-0007, P8): `INSERT INTO company_domain_evidence (company_domain_id, evidence_id, seq) OVERRIDING SYSTEM VALUE SELECT company_domain_id, :existente, seq FROM company_domain_evidence WHERE evidence_id = :redigida ON CONFLICT DO NOTHING`. A fusão não conta como evidência nova para a guarda de `decide_link` (o `seq` herdado é o mesmo de antes); `OVERRIDING SYSTEM VALUE` é necessário porque a coluna é `GENERATED ALWAYS`, e esta é a única escrita do projeto que informa `seq` (exceção a §5.6). Se o vínculo já tinha ligação com a evidência existente, `ON CONFLICT DO NOTHING` mantém a dela;
    2. os contatos que apontavam para ela passam a apontar para a existente (`UPDATE contacts SET evidence_id = :existente WHERE evidence_id = :redigida`);
    3. a redigida é apagada (o `ON DELETE CASCADE` remove as ligações antigas).
 
@@ -2924,7 +2929,7 @@ Cada regra é verificável e citada por cenário (§7) ou teste unitário (§8).
 | R23 | Com os stubs da Fase 0, o pipeline roda de ponta a ponta: passada gratuita com 3 etapas por empresa, passada paga com 6, sem chamada paga | §5.9 |
 | R24 | Fakes registram chamadas e, sem configuração, não fabricam fatos | §5.8 |
 | R25 | Nenhum teste alcança a rede nem resolve nomes; a única exceção é o host do Postgres de teste | §3.1, §9.1 |
-| R26 | Decisão de vínculo só é sobrescrita por autoridade igual ou maior (`LLM` < `RULE` < `HUMAN`), com duas ressalvas: (a) **exceção da zona cinzenta**: `LLM` pode decidir sobre vínculo `REVIEW_REQUIRED` decidido por `RULE`; (b) **guarda do confirmado por IA**: `RULE` só tira de `CONFIRMED` um vínculo confirmado por `LLM` se há evidência nova ligada ao vínculo (`captured_at` posterior à decisão) | §5.7 |
+| R26 | Decisão de vínculo só é sobrescrita por autoridade igual ou maior (`LLM` < `RULE` < `HUMAN`), com três ressalvas: (a) **exceção da zona cinzenta**: `LLM` pode decidir sobre vínculo `REVIEW_REQUIRED` decidido por `RULE` sem `DOMAIN_SHARED` (ADR-0007), ou sobre decisão própria; (b) **guarda do confirmado por IA**: `RULE` só tira de `CONFIRMED` um vínculo confirmado por `LLM` se há evidência nova ligada ao vínculo (ADR-0007: ligação com `seq` maior que `company_domains.evidence_seq_at_decision`, medida pela sequência e não pelo relógio); (c) (ADR-0007) em domínio compartilhado só `HUMAN` confirma, e o LLM nunca cria vínculo | §5.7 |
 | R27 | `build_deps` compõe por `Settings`: sem chaves, tudo fake; `build_handlers` mapeia cada `Step` ao handler do caminho fixo | §5.10 |
 | R28 | Contadores do job formam um catálogo fechado: chave fora dele é recusada em `StepResult` e em `increment_counters` | §5.3.1, §10 |
 | R29 | O desfecho de um item só é gravado por quem ainda tem a posse (token); concluir, somar contadores e criar a etapa seguinte é uma transação; em job pausado a etapa paga seguinte nasce `WAITING_BUDGET`; em job cancelado não nasce | §5.7 |
@@ -3539,6 +3544,50 @@ Funcionalidade: Escritas compartilhadas dos repositórios
     E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REJECTED
     E o estado de domínio da empresa "Exemplo Ltda" é FREE_EXHAUSTED
 
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Esquema do Cenário: em domínio compartilhado só a decisão humana confirma o vínculo
+    Dado o vínculo da empresa "Exemplo Ltda" com "empresa.example" foi REVIEW_REQUIRED por RULE
+    E o domínio "empresa.example" é compartilhado
+    Quando uma decisão CONFIRMED por <autor> é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão <resultado>
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica <status>
+
+    Exemplos:
+      | autor | resultado      | status          |
+      | RULE  | não é aplicada | REVIEW_REQUIRED |
+      | LLM   | não é aplicada | REVIEW_REQUIRED |
+      | HUMAN | é aplicada     | CONFIRMED       |
+
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Cenário: IA não decide sobre vínculo rebaixado por domínio compartilhado
+    Dado o domínio "empresa.example" confirmado para a empresa "Exemplo Ltda"
+    E o domínio "empresa.example" é compartilhado
+    Quando uma decisão REJECTED por LLM é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão não é aplicada
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REVIEW_REQUIRED
+    E os motivos do vínculo da empresa "Exemplo Ltda" com "empresa.example" incluem "DOMAIN_SHARED"
+
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Cenário: evidência de outro domínio não é aceita no vínculo
+    Dado o candidato "empresa.example" de origem SEARCH para a empresa "Exemplo Ltda"
+    E o domínio "alheio.example" cadastrado
+    Quando uma evidência do domínio "alheio.example" é anexada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a anexação é recusada
+    E o número de evidências ligadas ao vínculo da empresa "Exemplo Ltda" com "empresa.example" é 0
+
+  # novo 2026-12-21 ADR-0007
+  @R26 @R34
+  Cenário: evidência anexada depois da decisão da IA conta como nova mesmo sem o relógio avançar
+    Dado o vínculo da empresa "Exemplo Ltda" com "empresa.example" foi CONFIRMED por LLM
+    E a evidência CNPJ_OTHER_ROOT foi anexada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Quando uma decisão REVIEW_REQUIRED por RULE é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão é aplicada
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REVIEW_REQUIRED
+    E o estado de domínio da empresa "Exemplo Ltda" é REVIEW_REQUIRED
+
   @R16
   Cenário: resultado pago de verificação não é rebaixado por resultado local dentro da validade
     Dado a verificação DELIVERABLE do provedor "fake" para o e-mail "contato@empresa.example" válida por 90 dias
@@ -3559,6 +3608,18 @@ Funcionalidade: Escritas compartilhadas dos repositórios
     Então a empresa "Exemplo Ltda" tem 0 contatos
     E a lista de supressão tem 1 registro
     E nenhuma coluna da lista de supressão contém "contato@empresa.example"
+
+  # novo 2026-12-21 ADR-0007
+  @R17 @privacidade
+  Cenário: suprimir o segundo valor funde as evidências que ficaram com o mesmo trecho
+    Dado o domínio "empresa.example" confirmado para a empresa "Exemplo Ltda"
+    E a evidência de trecho "Fale com vendas@empresa.example" do contato "vendas@empresa.example" está ligada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    E a evidência de trecho "Fale com compras@empresa.example" do contato "compras@empresa.example" está ligada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Quando o valor "vendas@empresa.example" é suprimido por OPPOSITION
+    E o valor "compras@empresa.example" é suprimido por OPPOSITION
+    Então o número de evidências do domínio "empresa.example" é 1
+    E o número de evidências ligadas ao vínculo da empresa "Exemplo Ltda" com "empresa.example" é 1
+    E nenhuma evidência do domínio "empresa.example" contém "compras@empresa.example"
 
   # novo 2026-12-21 ADR-0005
   @R16
@@ -3847,14 +3908,27 @@ Notas dos cenários da rodada "verificação" (`# novo 2026-12-21`). Steps novos
 
 | Texto do step | Efeito |
 |---|---|
-| Dado `a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence(EvidenceCreate(domain_id=…, company_id=…, source_type=PAGE_TEXT, kind=EvidenceKind[kind], source_url=f"https://{fqdn}/", excerpt="trecho de teste", captured_at=clock.now()))` + `attach_evidence(<id do vínculo WEBSITE>, [id])` |
+| Dado `a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence(EvidenceCreate(domain_id=…, company_id=…, source_type=PAGE_TEXT, kind=EvidenceKind[kind], source_url=f"https://{fqdn}/", excerpt="trecho de teste", captured_at=clock.now()), now=clock.now())` (ADR-0007: `now` obrigatório) + `attach_evidence(<id do vínculo WEBSITE>, [id])` |
 | Quando `o item reservado é devolvido à fila com o erro "{codigo}"` | `schedule_retry(<ClaimedItem guardado>, next_retry_at=clock.now() + 60 s, error_code=codigo, now=clock.now())`; guarda o retorno |
 | Então `a devolução é aceita` | o retorno foi `True` |
 | Quando `os itens pagos do job são estacionados` | `park_paid_items(session, ctx.job_id, now=clock.now())` |
 | Quando `os itens abertos do job são cancelados` | `cancel_open_items(session, ctx.job_id, now=clock.now())` |
 | Quando `a varredura de itens presos roda` | `park_paid_items(session, None, now=clock.now())` e `cancel_open_items(session, None, now=clock.now())` |
 
-- V12: "foi CONFIRMED por LLM" grava `checked_at = clock.now()`; por isso o cenário "evidência anterior" anexa a evidência **antes** da decisão, no mesmo instante do relógio congelado (`captured_at == checked_at`, que não é "posterior"), e os cenários de evidência nova avançam o relógio antes de anexar. O step "uma decisão … é gravada" chama só `decide_link`; o estado da empresa conferido em seguida é o que o próprio `decide_link` recalculou (R34). `FREE_EXHAUSTED` no último cenário vem de `last_search_at` nulo.
+- V12 (ADR-0007: a guarda é por `seq`, não por relógio): "foi CONFIRMED por LLM" grava `checked_at = clock.now()` e `evidence_seq_at_decision` = maior `seq` ligado até então; por isso o cenário "evidência anterior" anexa a evidência **antes** da decisão (a ligação tem `seq` menor ou igual e não conta), e nos cenários de evidência nova a ligação é criada **depois** da decisão (`seq` maior). O avanço do relógio (`passam 60 segundos`) deixou de ser requisito, e o último cenário de ADR-0007 o omite de propósito. O step "uma decisão … é gravada" chama só `decide_link`; o estado da empresa conferido em seguida é o que o próprio `decide_link` recalculou (R34). `FREE_EXHAUSTED` no último cenário vem de `last_search_at` nulo.
+- (ADR-0007) Sete steps novos dos cinco cenários marcados `# novo 2026-12-21 ADR-0007`, todos locais em `tests/acceptance/f0/test_repositorios.py` (não entram em §9.2: só `f0` os usa):
+
+| Texto do step | Efeito |
+|---|---|
+| Então `os motivos do vínculo da empresa "{nome}" com "{fqdn}" incluem "{motivo}"` | `motivo in get_link(...).reasons` |
+| Quando `uma evidência do domínio "{outro}" é anexada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence` no domínio `outro` (`company_id` nulo, `now=clock.now()`) + `attach_evidence(<vínculo WEBSITE>, [id])`; guarda em `ctx.extra["attach_refused"]` se houve `ValueError` |
+| Então `a anexação é recusada` | `ctx.extra["attach_refused"] is True` |
+| Então `o número de evidências ligadas ao vínculo da empresa "{nome}" com "{fqdn}" é {n:d}` | `COUNT(*)` em `company_domain_evidence` do vínculo |
+| Dado `a evidência de trecho "{trecho}" do contato "{valor}" está ligada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence` com `company_id` nulo, `source_url = https://{fqdn}/contato`, `excerpt = trecho`, mesmo `kind` nas duas chamadas, `now=clock.now()`; `upsert_contact` de origem `SITE` com essa evidência; `attach_evidence` ao vínculo |
+| Então `o número de evidências do domínio "{fqdn}" é {n:d}` | `COUNT(*)` em `evidence` do domínio |
+| Então `nenhuma evidência do domínio "{fqdn}" contém "{valor}"` | nenhum `excerpt` do domínio contém o valor |
+
+- (ADR-0007, P5) O step compartilhado `o vínculo da empresa … foi {status} por {decided_by}` (§9.2) monta o estado pelo caminho que `decide_link` permite, sem mudar nenhum `.feature`; ver §9.2.
 - V07: o esquema "item devolvido à fila segue o estado do job" cobre a decisão de `schedule_retry` com o job já no estado final. A corrida com o cancelamento concorrente (a trava `FOR SHARE`) não cabe em cenário; é o teste `[db]` de §8.
 - V06: os esquemas de 299/301 segundos fixam o limite `locked_until < now`. O step compartilhado "foi reservado com posse de {n:d} segundos" está em §9.2.
 
@@ -4033,10 +4107,10 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 - **D2, motivos.** `mark_shared` em vínculo com `reasons == ["R1"]` → `["R1", "DOMAIN_SHARED"]`, e `decided_by` e `checked_at` não mudam. Depois, `decide_link(REJECTED)` por `RULE` com `reasons=("R2",)` → `reasons == ["R2", "DOMAIN_SHARED"]`; com `reasons=("DOMAIN_SHARED", "R2")` → gravadas como vieram, sem repetir. Em domínio não compartilhado, `decide_link` substitui as `reasons` por inteiro.
 - **D4.** `attach_evidence` com evidência de outro domínio → `ValueError`; com evidência do mesmo domínio e `company_id` de outra empresa → `ValueError`; com `company_id` nulo e mesmo domínio → aceita; lista com uma evidência válida e uma inválida → `ValueError` e **nenhuma** ligação criada; `id` de vínculo inexistente → `ValueError`; em todos, `str(erro)` não contém nenhum dos `id` nem o trecho.
 - **D5.** `evidence_seq_at_decision` é nulo no vínculo `CANDIDATE`, `0` depois de decisão sem evidência ligada e igual ao maior `seq` depois de decisão com evidência ligada. Vínculo `CONFIRMED` por `LLM`: evidência ligada **antes** da decisão do LLM, com `captured_at` posterior ao `now` passado a `decide_link` → rebaixamento por `RULE` devolve `False` (a data não conta); evidência ligada **depois**, com `captured_at` anterior ao `checked_at` → devolve `True` (a ordem conta). Religar a mesma evidência não abre a guarda. Depois de `RULE` rebaixar e o `LLM` reconfirmar, a mesma evidência não conta mais (`False`). `add_evidence` com `captured_at = now + 1 s` → `ValueError`; com `captured_at == now` → aceita.
-- **D6.** `add_evidence` com `"\x00"` no trecho → `ValueError`, e o mesmo com `"\x00"` na URL; `str(erro)` não contém o trecho nem a URL. `add_evidence` com `domain_id` inexistente levanta o erro de integridade do banco e `str(erro)` **não** contém o trecho (efeito de `hide_parameters=True`).
-- **D7.** `decide_link` com `reasons` de 11 itens → `ValueError`; com 10 → aceito; item `"a"` (minúscula), `"A B"`, `"A:B"`, `""`, `"A" * 41` e um texto com e-mail → `ValueError`, sem o item em `str(erro)` e sem gravar nada; `"A" * 40` e `"R1"` → aceitos.
+- **D6.** `add_evidence` com `"\x00"` no trecho → `ValueError`, e o mesmo com `"\x00"` na URL; (P7) o mesmo com `"\x1f"` no trecho e na URL; `str(erro)` não contém o trecho nem a URL. `add_evidence` com `domain_id` inexistente levanta o erro de integridade do banco e `str(erro)` **não** contém o trecho (efeito de `hide_parameters=True`).
+- **D7 (formato por autor, ADR-0007 P1).** Por `RULE` e por `LLM`: `reasons` de 11 itens → `ValueError`; com 10 → aceito; item `"a"`, `"manual_review"`, `"A B"`, `"A:B"` (sufixo em maiúscula), `"1A"`, `"_A"`, `""`, `"A" * 41`, `"A:"` e um texto com e-mail → `ValueError`, sem o item em `str(erro)` e sem gravar nada; `"A" * 40`, `"R1"`, `"BLOCKLISTED:news"` e `"A:" + "b" * 40` → aceitos. Por `HUMAN`: 11 itens → `ValueError`; item de 500 caracteres → aceito; de 501, vazio ou com `\n`, `\t`, `\x00` ou `\x1f` → `ValueError`; `"manual_review"` e `"manual_note: texto livre com espaço"` → aceitos; a mensagem do erro nunca traz o item.
 - **D8.** Duas evidências do mesmo domínio e da mesma empresa, com (`source_url="https://a.example/x|y"`, `excerpt="z"`) e (`source_url="https://a.example/x"`, `excerpt="y|z"`) → dois `id` diferentes (com o separador `|` eram a mesma). O `content_hash` gravado é igual a `sha256_hex("\x1f".join([kind, source_url, excerpt]))` calculado no teste.
-- **D9.** Duas evidências do mesmo domínio, mesma URL e mesmo `kind`, com trechos que só diferem pelo e-mail, cada uma usada por um contato `SITE` e ligada ao mesmo vínculo; suprimir o primeiro e-mail e depois o segundo: resta uma evidência, com `[suprimido]`; o vínculo tem uma ligação; nenhuma exceção de índice único; o segundo `SuppressionOutcome` tem `evidence_deleted == 1` e `evidence_redacted == 0`. Variante: um terceiro contato que usava a evidência fundida passa a apontar para a que ficou (`evidence_id` não nulo).
+- **D9.** Duas evidências do mesmo domínio, mesma URL e mesmo `kind`, com trechos que só diferem pelo e-mail, cada uma usada por um contato `SITE` e ligada ao mesmo vínculo; suprimir o primeiro e-mail e depois o segundo: resta uma evidência, com `[suprimido]`; o vínculo tem uma ligação; nenhuma exceção de índice único; o segundo `SuppressionOutcome` tem `evidence_deleted == 1` e `evidence_redacted == 0`. Variante: um terceiro contato que usava a evidência fundida passa a apontar para a que ficou (`evidence_id` não nulo). (P8) A ligação que passou para a evidência existente tem o `seq` da ligação apagada: com vínculo `CONFIRMED` por `LLM` decidido depois das duas ligações, a fusão por supressão não abre a guarda (`decide_link` `REVIEW_REQUIRED` por `RULE` → `False`).
 - **D10.** Job `PAUSED_BUDGET` com `finished_at` gravado por `mark_job_finished` em `T`; `set_job_status(CANCELLED, now=T + 60 s)` → `True`, status `CANCELLED` e `finished_at == T`. Job `RUNNING` sem `finished_at` → `set_job_status(COMPLETED, now=T)` grava `finished_at == T`.
 
 **`tests/acceptance/f0/test_health.py`** `[db]`: `create_app(deps)` com `httpx.ASGITransport`: `GET /api/v1/health` → 200; `/docs` existe em `development` e devolve 404 em `production`.
@@ -4288,11 +4362,11 @@ Argumentos em `MAIÚSCULAS` sem aspas são nomes de membros de enum (`{step}`, `
 | `o domínio "{fqdn}" cadastrado` | `get_or_create_domain` |
 | `o candidato "{fqdn}" de origem {source} para a empresa "{nome}"` | `get_or_create_domain` + `propose_link` (`kind = WEBSITE`) |
 | `o domínio "{fqdn}" confirmado para a empresa "{nome}"` | `propose_link` (`INFORMED`, `WEBSITE`) + `decide_link` (`CONFIRMED`, `RULE`) + `recompute_company_domain_state` |
-| `o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}` | `decide_link` com `source = HEURISTIC`, `kind = WEBSITE` + `recompute_company_domain_state` |
+| `o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}` | (ADR-0007, P5) Monta o estado pelo caminho que `decide_link` permite, com `source = HEURISTIC`, `kind = WEBSITE`, `reasons = ()` e `now = clock.now()`: `get_or_create_domain` + `propose_link` (idempotente se o vínculo já existe); se `decided_by` é `RULE` ou `HUMAN`, `decide_link(status, decided_by)`; se é `LLM` (o LLM não cria vínculo nem decide sobre `CANDIDATE`), primeiro `decide_link(REVIEW_REQUIRED, RULE)` e depois `decide_link(status, LLM)`. Termina com `recompute_company_domain_state`. Se qualquer `decide_link` devolve `False`, o step falha (preparação inválida). Nenhum `.feature` muda. Antes de ADR-0007 chamava `decide_link` direto, sem `propose_link` |
 | `o domínio "{fqdn}" é compartilhado` | `mark_shared(..., MANUAL)` |
 | `o contato "{valor}" importado para a empresa "{nome}"` | `upsert_contact` (`origin = IMPORT`); tipo `EMAIL` se o valor tem `@`, senão `PHONE`; valor normalizado antes |
 | `o contato "{valor}" do cadastro para a empresa "{nome}"` | `upsert_contact` (`origin = REGISTRY`, `company_id`); tipo `EMAIL` se o valor tem `@`, senão `PHONE`; valor normalizado antes. Novo na rodada "ADR-0005" |
-| `o contato "{valor}" publicado no domínio "{fqdn}"` | `add_evidence` (`CONTACT_PUBLISHED`, `PAGE_TEXT`, URL `https://<fqdn>/contato`) + `upsert_contact` (`origin = SITE`) |
+| `o contato "{valor}" publicado no domínio "{fqdn}"` | `add_evidence(..., now=clock.now())` (`CONTACT_PUBLISHED`, `PAGE_TEXT`, URL `https://<fqdn>/contato`; ADR-0007: `now` obrigatório) + `upsert_contact` (`origin = SITE`) |
 | `o valor "{valor}" está na lista de supressão` | `add_suppression` (`OPPOSITION`) **e** `fakes.suppression.suppress(...)` |
 | `um job com as opções pagas desligadas` | `create_job` sobre `ctx.import_id`, `JobOptions()`, orçamento `10.000000`; guarda `ctx.job_id` |
 | `um job com busca, IA e verificação de e-mail ligadas` | Idem, com as três opções em `True` |
@@ -4350,7 +4424,7 @@ Argumentos em `MAIÚSCULAS` sem aspas são nomes de membros de enum (`{step}`, `
 | `o log contém "{texto}"` / `o log não contém "{texto}"` | Em alguma / em nenhuma linha de `log_lines` |
 | `a página "{url}" foi buscada {n:d} vezes` | `fakes.fetcher.calls` |
 
-Os demais steps dos `.feature` da Fase 0 (normalizadores, máscara, migração, repositórios, configuração) ficam em `tests/acceptance/f0/test_<assunto>.py`.
+Os demais steps dos `.feature` da Fase 0 (normalizadores, máscara, migração, repositórios, configuração) ficam em `tests/acceptance/f0/test_<assunto>.py`. (ADR-0007) Os sete steps novos dos cenários de vínculo e supressão ficam em `f0/test_repositorios.py`, não nesta tabela, porque só a Fase 0 os usa; a tabela está em §7.5. Se outra trilha precisar de um deles, ele sobe para esta tabela (como aconteceu com "foi reservado com posse de {n:d} segundos").
 
 ### 9.3 `tests/fixtures/cnpj.py`
 
@@ -4383,7 +4457,7 @@ Dados de teste são sempre fictícios: domínios `.example` (endereços IP de do
 - **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_WEAK_SECRET` (ADR-0006), `CONFIG_INVALID_VALUE` (ADR-0006), `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
 - **Retentável:** só subclasses de `RetryableError`. A Fase 0 não levanta nenhuma por conta própria.
 - **Limites fixados aqui:** os de §5.3 (`JOB_ITEM_LEASE_SECONDS = 420`, `STEP_TIMEOUT_SECONDS = 330`, `JOB_ITEM_MAX_ATTEMPTS = 3`, `SEED_PAGE_SIZE = 500`, limites de retry, DNS, API e por provedor), 1.000 linhas por upsert em lote, trecho de evidência de 300 caracteres, 10.000 entradas em `rejected_report`, 50.000 linhas no CSV de decisões.
-- **Limites e recusas do ADR-0007 (vínculos e evidências):** `reasons` de uma decisão: no máximo 10 itens, cada um `^[A-Z0-9_]{1,40}$`; trecho e URL de evidência sem `\x00`; `captured_at` nunca depois de `now`; evidência só é ligada a vínculo do mesmo domínio (e da mesma empresa, quando a evidência tem empresa). Todas levantam `ValueError` (erro de programação de quem chama, não `AppError`: **nenhum código de erro novo**), com mensagem fixa e sem o valor recusado. Não são retentáveis.
+- **Limites e recusas do ADR-0007 (vínculos e evidências):** `reasons` de uma decisão: no máximo 10 itens; por `RULE` ou `LLM`, cada um `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`; por `HUMAN`, de 1 a 500 caracteres sem caractere de controle; trecho e URL de evidência sem `\x00` nem `\x1f`; `captured_at` nunca depois de `now`; evidência só é ligada a vínculo do mesmo domínio (e da mesma empresa, quando a evidência tem empresa). Todas levantam `ValueError` (erro de programação de quem chama, não `AppError`: **nenhum código de erro novo**), com mensagem fixa e sem o valor recusado. Não são retentáveis.
 - **Recusa que não é erro (ADR-0007):** `decide_link` devolve `False`, sem levantar, quando a decisão não cabe ao autor: autoridade menor, `CONFIRMED` não humano em domínio compartilhado, LLM fora da zona cinzenta ou sobre vínculo inexistente, regra sem evidência nova. Quem chama registra o fato em log (evento da própria trilha) e segue; não há contador novo no catálogo abaixo.
 - **Exceções do banco (ADR-0007):** o engine usa `hide_parameters=True`; a mensagem de erro de integridade e a linha de log do SQLAlchemy não trazem os parâmetros do comando (trecho de página, URL, valor normalizado).
 - **Contadores do job** (`jobs.counters`, via `StepResult.counters` ou `increment_counters`). Chave: `^[a-z0-9_]+(\.[a-z0-9_]+)+$`, **sempre em minúsculas**, inclusive o trecho que vem de enum. O catálogo abaixo é **fechado** (B14, D13, R28): é a única lista de chaves do projeto, `app/domain/counters.py` a reproduz, e chave fora dela é recusada. Chave nova é pedido à Fase 0 (§12). As consultas de métricas da Fase 2 (spec 09, Anexo C) leem **estas** chaves.
@@ -4460,6 +4534,9 @@ Nomes antigos que as specs das trilhas usavam e a chave que vale: `registry_acti
 | Métrica lendo zero por nome de contador errado | Catálogo fechado e validação em `StepResult` e `increment_counters` | `pipeline_stubs.feature` (`@R28`), `test_counters.py` |
 | Resultado gravado por worker que perdeu a posse; etapa paga rodando em job pausado | Token de posse; `claim_items` e `reserve_budget` condicionados ao status do job | `repositorios.feature` (`@R18`, `@R19`, `@R29`) |
 | Injeção de SQL | Só SQLAlchemy com parâmetros; nenhum SQL montado por concatenação | revisão |
+| Texto do site injetando instruções no matcher e decidindo vínculo (ADR-0007) | O LLM nunca cria vínculo, só decide na zona cinzenta sem `DOMAIN_SHARED` ou sobre decisão própria; domínio compartilhado só confirma por `HUMAN`; evidência só liga a vínculo do mesmo domínio e da mesma empresa; "evidência nova" por `seq`, sem relógio | `repositorios.feature` (`@R26`, `@R34`), `test_repositories_extra.py` |
+| Escrita concorrente quebrando R34 ou confirmando em domínio compartilhado (ADR-0007) | Ordem fixa de travas `companies` → `domains` → `company_domains` em `decide_link`, `recompute_company_domain_state` e `mark_shared`; `READ COMMITTED` | `test_repositories_extra.py` (corridas `[db]`) |
+| Dado pessoal ou fórmula de planilha em `reasons`, e trecho de página em exceção do banco (ADR-0007) | `reasons` de formato fechado para `RULE` e `LLM`; texto livre só de `HUMAN`, limitado e sem caractere de controle, tratado como entrada não confiável na exportação (spec 08); `hide_parameters=True`; `add_evidence` recusa `\x00` e `\x1f`; validações antes de qualquer SQL | `test_repositories_extra.py` (D6, D7) |
 | Dado inconsistente entre trilhas | `CHECK`, `UNIQUE`, FK e enums nativos; migração única; comparação ORM × banco | `migracao.feature` |
 | Resposta do LLM fora do contrato | `MatchResult` com `extra="forbid"` | `test_models.py` (o restante é T3) |
 
@@ -4547,7 +4624,7 @@ Abertas por esta revisão:
 | Q19 | A regra de rede do worker (§3.3) tem duas camadas; a segunda (`docker/egress-rules.sh`, filtro de destino no host) depende de o dono aplicá-la na máquina do piloto. A sintaxe do Compose e das regras não foi conferida na documentação do Docker. | **Camada 1 obrigatória no `compose.yaml`; camada 2 aplicada antes do piloto, ou risco aceito por escrito (§11).** |
 | Q20 | A tabela de derivação de `identity_basis` (§5.4.11) foi escrita aqui a partir das specs 05 e 08, que divergiam. | **Vale a tabela de §5.4.11 até as trilhas T5 e T8 confirmarem.** |
 | Q21 | Os valores de `PROVIDER_LIMITS` (§5.3) são estimativas, não limites contratados dos provedores. | **Valem como padrão conservador; T3 e T6 ajustam por pedido de mudança com o plano contratado em mãos.** |
-| Q22 | V12 pede "evidência nova" sem defini-la. `decide_link` não recebe ids de evidência. | **Evidência nova = evidência ligada ao vínculo (`company_domain_evidence`) com `captured_at` posterior ao `checked_at` da decisão atual (§5.7).** Não muda a assinatura de `decide_link` nem `LinkDecision`; a spec 03 confirma que a reavaliação por regra grava e liga a evidência antes de decidir. |
+| Q22 | V12 pede "evidência nova" sem defini-la. `decide_link` não recebe ids de evidência. | **Evidência nova = ligação do vínculo (`company_domain_evidence`) com `seq` maior que `company_domains.evidence_seq_at_decision` (§5.7; ADR-0007 substituiu a definição por `captured_at` posterior ao `checked_at`).** Não muda a assinatura de `decide_link` nem `LinkDecision`; a spec 03 confirma que a reavaliação por regra grava e liga a evidência antes de decidir. |
 | Q23 | Para a empresa `CONFIRMED` nunca ficar sem vínculo `CONFIRMED` (R34), o recálculo precisa de um estado de destino quando não sobra vínculo confirmado nem em revisão; a spec 00 dizia "mantém", a spec 08 R21 já presumia outra coisa. | **`recompute_company_domain_state(force=True)` grava `FREE_EXHAUSTED` (`last_search_at` nulo) ou `NOT_FOUND`, como a tabela da spec 08; sem `force` continua mantendo (é o que a spec 03 R7 usa).** |
 | Q24 | V06 exige alguém que estacione ou cancele o item cuja posse vence **depois** da pausa ou do cancelamento. | **`park_paid_items` e `cancel_open_items` aceitam `job_id=None` (varredura de todos os jobs `PAUSED_BUDGET` / `CANCELLED`) e o worker as chama uma vez por ciclo.** Mudança compatível: quem passa `job_id` não muda. A spec 07 acrescenta as duas chamadas ao ciclo. |
 
@@ -4589,6 +4666,8 @@ Texto para o orquestrador aplicar no README §9 ("Modelo de dados"). Esta spec *
 | `job_items` | `created_at` | `TIMESTAMPTZ NOT NULL` | Auditoria e ordenação de relatórios |
 | `company_domains` | `created_at` | `TIMESTAMPTZ NOT NULL` | Ordem da fila de revisão |
 | `company_domains` | `updated_at` | `TIMESTAMPTZ NOT NULL` | Data da decisão de revisão |
+| `company_domains` | `evidence_seq_at_decision` | `BIGINT NULL` | (ADR-0007) Maior `company_domain_evidence.seq` ligado ao vínculo quando a última decisão foi gravada (`0` se nenhum; nulo em `CANDIDATE`); define "evidência nova" sem depender de relógio |
+| `company_domain_evidence` | `seq` | `BIGINT GENERATED ALWAYS AS IDENTITY` | (ADR-0007) Ordem de criação da ligação; só a fusão de evidências da supressão a informa (`OVERRIDING SYSTEM VALUE`) |
 | `contacts` | `looks_personal` | `BOOLEAN NOT NULL DEFAULT false` | ADR-0005: e-mail com cara de pessoa física é gravado e marcado (marcação feita pela T4; `false` em `IMPORT` e `REGISTRY` = não avaliado) |
 | `contacts` | `deobfuscated` | `BOOLEAN NOT NULL DEFAULT false` | ADR-0005: o valor foi obtido desfazendo ofuscação na página |
 
@@ -4625,4 +4704,5 @@ A definição exata de cada um (nome, colunas, predicado) é a de §5.6; se este
 - Em `domains`: "O FQDN canônico não tem `www.`; só o host é guardado."
 - Em `jobs.counters`: "As chaves são as do catálogo fechado da spec 00 §10."
 - Em `contacts` (ADR-0005): "`origin` é `IMPORT`, `SITE` ou `REGISTRY`. Contato `IMPORT` ou `REGISTRY` pertence à empresa; contato `SITE` pertence ao domínio. `looks_personal` e `deobfuscated` são marcações, não filtros: o contato marcado é validado e exportado; a supressão vale para qualquer origem."
+- Em `company_domains` (ADR-0007): "`reasons` guarda códigos curtos (até 10) quando decide `RULE` ou `LLM`; só `HUMAN` grava texto livre (até 500 caracteres por item). Em domínio compartilhado só `HUMAN` confirma o vínculo; o LLM nunca cria vínculo."
 - Em `registry_records` (ADR-0005): "Guarda só o domínio do e-mail cadastrado (sinal de domínio). O e-mail completo e os telefones 1 e 2 são gravados em `contacts` com `origin = REGISTRY`."

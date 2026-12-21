@@ -405,9 +405,9 @@ Também são contratos da Fase 0: `ContactClassifier`, `SuppressionChecker`, `Bu
 | companies | id, cnpj, cnpj_root, is_head, legal_name, trade_name, city, state, eligibility, domain_state, domain_state_at, last_search_at, import_id, created_at, updated_at |
 | registry_records | cnpj, status, status_date, is_head, legal_nature_code, cnae_main, email_domain, email_domain_kind, email_domain_root_count, snapshot, loaded_at |
 | domains | id, fqdn, registrable_domain, dns_status, mx_status, catch_all, needs_js, is_shared, shared_reason, checked_at, crawled_at |
-| company_domains | id, company_id, domain_id, kind, status, source, decided_by, inherited, rule_version, confidence, reasons, checked_at, created_at, updated_at |
+| company_domains | id, company_id, domain_id, kind, status, source, decided_by, inherited, rule_version, confidence, reasons, checked_at, evidence_seq_at_decision (ADR-0007), created_at, updated_at |
 | evidence | id, domain_id, company_id, source_type, kind, source_url, captured_at, excerpt, content_hash |
-| company_domain_evidence | company_domain_id, evidence_id |
+| company_domain_evidence | company_domain_id, evidence_id, seq (ADR-0007) |
 | contacts | id, company_id, domain_id, type, normalized_value, value_hash, department, department_confidence, rule_id, origin, looks_personal, deobfuscated, evidence_id, first_seen_at, last_seen_at |
 | contact_checks | type, value_hash, status, line_type, provider, checked_at, expires_at, metadata_minimized |
 | imports | id, kind, filename, sha256, status, row_count, accepted_count, rejected_count, rejected_report, created_at |

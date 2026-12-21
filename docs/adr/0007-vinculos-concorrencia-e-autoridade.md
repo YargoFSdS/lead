@@ -1,6 +1,7 @@
 # ADR-0007 — Vínculos empresa–domínio: concorrência e autoridade
 
 > Status: aceita · Data: 2026-12-21 · Decisão do dono, a partir da revisão adversarial dos repositórios da Fase 0 (falhas reproduzidas no Postgres)
+> Atualização 2026-12-21: pontos em aberto P1 a P9 resolvidos pelo dono e aplicados nas specs 00, 03, 04 e 08 e no README §9; P10 resolvido pela opção (b) (ver "Pontos em aberto").
 
 ## Contexto
 A revisão de segurança dos repositórios de vínculo (`app/repositories/company_domains.py`, `domains.py`, `evidence.py`, `suppression.py`, `jobs.py`) escreveu sondas que **passam quando a falha é demonstrada**. Todas passaram contra o código da Fase 0, no Postgres de teste. O que elas mostraram:
@@ -30,10 +31,10 @@ Endurecer os repositórios de vínculo: ordem fixa de travas, o LLM restrito à 
 | D3 | §5.7 (`company_domains.py`, `domains.py`) | `recompute_company_domain_state` trava a empresa (`FOR UPDATE`). `mark_shared` trava as empresas afetadas em ordem de `id`. |
 | D4 | §5.7 (`company_domains.py`) | `attach_evidence` recusa com `ValueError`, sem ecoar valores, evidência cujo `domain_id` difere do vínculo ou cujo `company_id` não é nulo e difere do vínculo. |
 | D5 | §5.6 (`company_domains`, `company_domain_evidence`), §5.7 (`company_domains.py`, `evidence.py`) | Evidência nova deixa de depender de relógio. `company_domain_evidence` ganha `seq BIGINT GENERATED ALWAYS AS IDENTITY`; `company_domains` ganha `evidence_seq_at_decision BIGINT NULL`, gravado em toda decisão com o maior `seq` anexado ao vínculo naquele momento (0 se não houver). A guarda "`RULE` só rebaixa `CONFIRMED` do `LLM` com evidência nova" passa a ser: existe `company_domain_evidence.seq > evidence_seq_at_decision`. `add_evidence` recusa `captured_at > now`. **Substitui a regra `captured_at > checked_at` do ADR-0004 (V12)**; o restante de V12 (a guarda existe, vale só para `RULE`, e R34) continua. |
-| D6 | §5.1.9 (`db.py`), §5.7 (`evidence.py`), §10 | `create_async_engine(..., hide_parameters=True)`. `add_evidence` recusa `\x00` no `excerpt` e na `source_url` com `ValueError`, sem ecoar. |
-| D7 | §5.6 (`company_domains.reasons`), §5.7 (`company_domains.py`), §10 | Em `decide_link`, cada item de `reasons` casa com `^[A-Z0-9_]{1,40}$` e a lista tem no máximo 10 itens; senão `ValueError` sem ecoar. |
+| D6 | §5.1.9 (`db.py`), §5.7 (`evidence.py`), §10 | `create_async_engine(..., hide_parameters=True)`. `add_evidence` recusa `\x00` e `\x1f` (P7) no `excerpt` e na `source_url` com `ValueError`, sem ecoar. |
+| D7 | §5.6 (`company_domains.reasons`), §5.7 (`company_domains.py`), §10 | Em `decide_link`, a lista de `reasons` tem no máximo 10 itens e o formato depende do autor (redação final, P1): para `RULE` e `LLM`, cada item casa com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`; para `HUMAN`, cada item tem de 1 a 500 caracteres e nenhum caractere de controle (a revisão manual da spec 08 grava texto livre). Violação: `ValueError` sem ecoar. |
 | D8 | §5.6 (`evidence`) | O `content_hash` da evidência usa o separador `\x1f` em vez de `\|`. |
-| D9 | §5.7 (`suppression.py`) | Se a redação do trecho (`[suprimido]`) gera `content_hash` igual ao de outra evidência do mesmo domínio e da mesma empresa, as ligações de `company_domain_evidence` passam para a evidência existente (`ON CONFLICT DO NOTHING`) e a redigida é apagada. |
+| D9 | §5.7 (`suppression.py`) | Se a redação do trecho (`[suprimido]`) gera `content_hash` igual ao de outra evidência do mesmo domínio e da mesma empresa, as ligações de `company_domain_evidence` passam para a evidência existente (`ON CONFLICT DO NOTHING`), herdando o `seq` da ligação apagada (P8: `INSERT ... OVERRIDING SYSTEM VALUE`), e a redigida é apagada. |
 | D10 | §5.6 (`jobs`), §5.7 (`jobs.py`) | `set_job_status` grava `finished_at = COALESCE(finished_at, now)`: vale a primeira data de término. |
 
 ### Limitação aceita (D5)
@@ -52,19 +53,22 @@ O texto da decisão não bastava para um implementador sem contexto; a spec fixo
 8. **D9 — contatos e contagem.** Contatos que apontavam para a evidência redigida (`contacts.evidence_id`) passam a apontar para a existente, para não ficarem sem evidência (o `ON DELETE SET NULL` os tiraria da exportação). A evidência fundida conta em `SuppressionOutcome.evidence_deleted`, não em `evidence_redacted`. "Mesma empresa" inclui `company_id` nulo dos dois lados.
 9. **D6 — o que `hide_parameters` cobre.** Os parâmetros que o SQLAlchemy põe no log e na mensagem da exceção. Não cobre o texto que o próprio banco devolve; por isso as validações de D4, D6 e D7 acontecem antes de qualquer comando SQL.
 
-### Pontos em aberto (a decisão contradiz outro ponto; o planejador não escolheu)
+### Pontos em aberto: resolvidos pelo dono (orquestrador, 2026-12-21)
 
-| # | Contradição | Proposta |
+Todas as escolhas do planejador acima (assinatura de `add_evidence` com `now`; colunas na migração `0001`; ordem de travas de `mark_shared`; contatos reapontados em D9) foram **confirmadas**. As resoluções abaixo estão aplicadas nas specs 00, 03, 04 e 08 e no README §9, com a marca `(ADR-0007)`.
+
+| # | Estado | Resolução |
 |---|---|---|
-| P1 | **D7 × spec 08 (revisão manual).** A T8 grava a decisão humana com `reasons = <motivos atuais + novos>`, acrescentando `manual_review` (minúsculas) e `manual_note: <texto>` de até 200 caracteres. Os dois são recusados por D7, e a lista pode passar de 10. | A spec 08 passa a gravar só `MANUAL_REVIEW`; a nota livre não vai para `reasons` (fica fora do banco ou pede coluna própria ao dono). |
-| P2 | **D7 × spec 03 (R55, R25).** O motivo `BLOCKLISTED:<categoria>` tem `:`. | A spec 03 troca por `BLOCKLISTED_<CATEGORIA>` em maiúsculas. Conferir os demais códigos da spec 03 contra o padrão. |
-| P3 | **D5, D8 × specs 03 e 04.** As duas citam `add_evidence(session, data) -> UUID` e a fórmula `sha256_hex(f"{kind}\|{source_url}\|{excerpt}")`. | Alinhar as duas à assinatura com `now` e ao separador `\x1f`. |
-| P4 | **D5 × spec 03 (R55, último parágrafo).** Descreve a guarda como "`captured_at` posterior ao `checked_at`". | Reescrever com `seq`; a ordem "grava, anexa, só então decide" continua. |
-| P5 | **D2 × steps compartilhados (`tests/acceptance/conftest.py`).** O step `o vínculo da empresa … foi {status} por {decided_by}` chama `decide_link` direto num vínculo que não existe; com `LLM` passa a devolver `False`. Sete cenários de `repositorios.feature` dependem dele. | O step monta o estado pelo caminho permitido: `propose_link`, decisão `REVIEW_REQUIRED` por `RULE`, depois a decisão do `LLM`. Nenhum `.feature` muda. |
-| P6 | **D2 (b) × D2 (a).** Vínculo confirmado por `LLM` e rebaixado por `mark_shared` fica `REVIEW_REQUIRED`, `decided_by = LLM`, com `DOMAIN_SHARED`: a condição (b) deixa o LLM decidir de novo sobre ele (não `CONFIRMED`, por D1, mas `REJECTED`). | Excluir de (b) o vínculo cujas `reasons` têm `DOMAIN_SHARED`. Aplicado como o dono escreveu; a restrição extra espera decisão. |
-| P7 | **D8 — `\x1f` dentro do trecho ou da URL.** A decisão recusa `\x00` (D6), mas não o novo separador; sem recusa, a colisão que D8 quer evitar continua possível em teoria. | `add_evidence` recusar também `\x1f`, com o mesmo `ValueError`. |
-| P8 | **D9 × D5.** Mover as ligações para a evidência existente cria linhas com `seq` novo: uma supressão passa a contar como "evidência nova" para a guarda. | Aceitar: o efeito é só permitir que a regra reavalie; a regra continua precisando de motivo próprio (spec 03 R55). |
-| P9 | **Spec 00 fora das seções aplicadas.** §5.1.9 (texto de `create_engine`), §6 (enunciado de R26 cita `captured_at`), §7.5 (cópia de `repositorios.feature`), §9.2 (lista de steps), §11 e "Acréscimos propostos ao README §9" (duas colunas novas) não foram tocados nesta rodada. | Alinhar numa passada do `auditor-specs`; até lá vale o texto marcado `(ADR-0007)` de §5.6 e §5.7. |
+| P1 | **Resolvido** | A validação de `reasons` depende do autor (D7 acima). `RULE` e `LLM`: `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`, no máximo 10. `HUMAN`: até 10 itens de 1 a 500 caracteres, sem caractere de controle. A spec 08 (R22) mantém `manual_review` e `manual_note: <texto>` (só em decisão `HUMAN`); monta a lista sem empilhar notas antigas, corta o texto da nota em 200 caracteres sem controles e fica em 10 itens descartando os mais antigos. A T8 já sanitiza fórmula de planilha no CSV; a spec 08 reforça (R18, R20): a coluna `motivos` é sanitizada **por item** antes da junção, porque agora traz texto livre. Conferido: `manual_review` em minúsculas não aparece como motivo de `RULE` ou `LLM` em nenhuma spec; os motivos em minúsculas das fixtures de R20 da spec 08 (`name_match`, `cnpj_not_found`) são gravados direto no banco pela fixture, não por `decide_link`. |
+| P2 | **Resolvido** | O sufixo de um motivo aceita `[A-Za-z0-9_.-]{1,253}` (P10, opção b): `BLOCKLISTED:SOCIAL`, `CORROBORATION:CITY_STATE`, `NAME_SCORE:0.92` e `REDIRECTED_FROM:<fqdn>` continuam válidos como na spec 03 e nos `.feature`; espaço, `=`, `@`, `+`, aspas e controle seguem recusados. |
+| P3 | **Resolvido** | Specs 03 (R18, tabela de repositórios) e 04 (seção 4, R33) citam `add_evidence(session, data, *, now)` e `sha256_hex(f"{kind}\x1f{source_url}\x1f{excerpt}")`. |
+| P4 | **Resolvido** | Spec 03, R55 (último parágrafo): a guarda é a ligação com `seq` > `evidence_seq_at_decision`; a ordem "grava, anexa, só então decide" continua. |
+| P5 | **Resolvido** | O step compartilhado `o vínculo da empresa … foi {status} por {decided_by}` (§9.2 da spec 00) monta o estado por `propose_link` → `decide_link(REVIEW_REQUIRED, RULE)` → `decide_link(status, LLM)`, só quando `decided_by` é `LLM`; para `RULE` e `HUMAN` basta `propose_link` + `decide_link`. Nenhum `.feature` muda. Quem implementa é o implementador (tarefa do plano da Fase 0), em `tests/acceptance/conftest.py`. |
+| P6 | **Aceito** | D2 (b) como o dono escreveu: o LLM pode decidir de novo sobre vínculo próprio rebaixado por `mark_shared`, mas nunca `CONFIRMED` (D1). Rejeitar é o lado seguro. Registrado em spec 00 §5.7, passo 4. |
+| P7 | **Resolvido** | `add_evidence` recusa também `\x1f` no trecho e na URL: `ValueError("invalid evidence text")`, sem ecoar o valor. |
+| P8 | **Resolvido** | Na fusão de D9, a linha reapontada de `company_domain_evidence` herda o `seq` da linha apagada (`INSERT … OVERRIDING SYSTEM VALUE`): a fusão não conta como evidência nova. É a única escrita do projeto que informa `seq`. |
+| P9 | **Resolvido** | Spec 00 alinhada: §5.1.9 (`hide_parameters=True`), §6 (R26 por `seq`), §7.5 (cópia de `repositorios.feature` com os cinco cenários, idêntica ao arquivo), §9.2 (step de P5; os sete steps novos ficam locais em `f0/test_repositorios.py`, descritos em §7.5), §10, §11 e "Acréscimos ao README §9"; README §9 ganhou as duas colunas. |
+| P10 | **Resolvido (opção b)** | Sufixo alargado para `[A-Za-z0-9_.-]{1,253}`; nenhum `.feature` muda; a spec 03 volta às formas originais dos motivos. |
 
 ### Avisos para a T3 (sem mudança de contrato agora)
 
