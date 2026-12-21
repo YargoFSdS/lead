@@ -1,7 +1,7 @@
 # 00 — Fase 0: contratos e esqueleto (F0)
 
 > Dono: Fase 0 (um agente, revisão humana linha a linha). Lê: README inteiro, `CLAUDE.md`, `docs/processo/02-bdd-e-tdd.md`.
-> Status: rascunho reconciliado em 2026-12-21 com a auditoria, o ADR-0003, a verificação pós-reconciliação, o ADR-0004 e o ADR-0005 (aguarda aprovação do dono; depois de aprovada vira **congelada**)
+> Status: **aprovada** pelo dono em 2026-12-21 (reconciliada com a auditoria e os ADRs 0003, 0004 e 0005). Vira congelada quando a Fase 0 for para a `main`.
 
 Esta spec é lida por dois públicos:
 
