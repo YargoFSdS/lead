@@ -28,7 +28,7 @@ Estados: especificado → vermelho (steps ativos) → verde (passando) → aceit
 
 ## Estado da Fase 0 (2026-12-21)
 
-Entrega em `docs/entregas/f0.md`. `make lint type test`: 941 testes verdes; cobertura 97,68%; `make test-unit` (586) verde sem Docker.
+Entrega em `docs/entregas/f0.md`. `make lint type test`: 1074 testes verdes (revisão final; eram 941 na F0-45); cobertura 98,25% (era 97,68%); `make test-unit` (669) verde sem Docker.
 
 | Trilha | Cenários | Estado |
 |---|---|---|
