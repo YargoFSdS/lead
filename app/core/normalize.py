@@ -181,3 +181,27 @@ def normalize_phone_br(raw: str) -> str | None:
     if not phonenumbers.is_possible_number(number):
         return None
     return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+
+
+# CPF em texto (R6, spec 00, §5.1.6). Padrões normativos, aplicados nesta ordem.
+_CPF_FORMATTED = re.compile(r"(?<![0-9A-Za-z])\d{3}\.\d{3}\.\d{3}-\d{2}(?![0-9A-Za-z])")
+_CPF_MASKED = re.compile(r"\*{3}\.?\d{3}\.?\d{3}-?\*{2}")
+_CPF_ELEVEN = re.compile(r"(?<![0-9A-Za-z])\d{11}(?![0-9A-Za-z])")
+_CPF_LABEL = re.compile(r"(?<![0-9A-Za-z])CPF[\s:.\-]*(?=\x00)", re.IGNORECASE)
+_CPF_PATTERNS = (_CPF_FORMATTED, _CPF_MASKED, _CPF_ELEVEN)
+
+
+def contains_cpf(text: str) -> bool:
+    return any(p.search(text) for p in _CPF_PATTERNS)
+
+
+def strip_cpf(text: str) -> str:
+    removed = False
+    for pattern in _CPF_PATTERNS:
+        text, count = pattern.subn("\x00", text)
+        removed = removed or count > 0
+    text = _CPF_LABEL.sub(" ", text).replace("\x00", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    if removed:
+        text = text.strip(" -/,:")
+    return text

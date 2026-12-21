@@ -7,10 +7,12 @@ from pathlib import Path
 import pytest
 
 from app.core.normalize import (
+    contains_cpf,
     email_domain,
     is_free_email_domain,
     normalize_email,
     normalize_phone_br,
+    strip_cpf,
 )
 
 _LIST = Path(__file__).resolve().parents[3] / "config" / "free_email_domains.txt"
@@ -75,3 +77,45 @@ def test_normalize_phone_valid(raw: str, expected: str) -> None:
 @pytest.mark.parametrize("raw", ["123", "abc", ""])
 def test_normalize_phone_invalid(raw: str) -> None:
     assert normalize_phone_br(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("FULANO DE TAL 123.456.789-09", "FULANO DE TAL"),
+        ("FULANO DE TAL 12345678909", "FULANO DE TAL"),
+        ("12345678909 FULANO DE TAL", "FULANO DE TAL"),
+        ("EXEMPLO COMERCIO LTDA", "EXEMPLO COMERCIO LTDA"),
+        ("FULANO DE TAL CPF 123.456.789-09", "FULANO DE TAL"),
+        ("FULANO DE TAL - CPF: ***.456.789-**", "FULANO DE TAL"),
+        ("FULANO DE TAL ***456789**", "FULANO DE TAL"),
+        ("EXEMPLO S/A 11222333000181", "EXEMPLO S/A 11222333000181"),
+        ("A 123.456.789-09 e B 98765432100", "A e B"),
+        ("X 1234567890 Y", "X 1234567890 Y"),
+        ("X 123456789012 Y", "X 123456789012 Y"),
+        ("CPF: 123.456.789-09", ""),
+        ("EXEMPLO S/A -", "EXEMPLO S/A -"),
+        ("CPF CONSULTORIA LTDA", "CPF CONSULTORIA LTDA"),
+    ],
+)
+def test_strip_cpf(raw: str, expected: str) -> None:
+    assert strip_cpf(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "FULANO DE TAL 123.456.789-09",
+        "FULANO DE TAL 12345678909",
+        "12345678909 FULANO DE TAL",
+    ],
+)
+def test_contains_cpf_true(raw: str) -> None:
+    assert contains_cpf(raw) is True
+
+
+@pytest.mark.parametrize(
+    "raw", ["EXEMPLO COMERCIO LTDA", "EXEMPLO S/A 11222333000181", "CPF CONSULTORIA LTDA"]
+)
+def test_contains_cpf_false(raw: str) -> None:
+    assert contains_cpf(raw) is False
