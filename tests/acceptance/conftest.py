@@ -23,6 +23,7 @@ from app.core.normalize import (
     normalize_cnpj,
     normalize_email,
 )
+from app.domain.deps import Deps
 from app.domain.enums import (
     CompanyDomainState,
     ContactOrigin,
@@ -64,12 +65,14 @@ from app.repositories.models import (
     ProviderUsageRow,
 )
 from app.repositories.types import (
+    CompanyUpsert,
     ContactUpsert,
     JobCreate,
     LinkDecision,
     LinkProposal,
     RegistryRecordUpsert,
 )
+from app.worker.runner import run_until_idle
 from tests.conftest import TEST_NOW, Fakes
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -629,9 +632,43 @@ def _given_36(
     stub.set_result(result, company_id=ctx.companies[nome])
 
 
+def run_worker_step(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, Any],
+    session: AsyncSession,
+    run: Callable[..., Any],
+) -> int:
+    """Roda `run_until_idle` sobre o job do cenário e devolve quantos itens executou.
+
+    `make_company` grava as empresas na importação dele e `create_scenario_job` cria a do job:
+    antes de semear, as empresas do cenário passam para a importação do job (`upsert_company`).
+    """
+    job = run(jobs_repo.get_job(session, ctx.job_id)) if ctx.job_id is not None else None
+    if job is not None and job.seeded_at is None:
+        for company_id in ctx.companies.values():
+            row = run(companies_repo.get_company(session, company_id))
+            if row is not None and row.import_id != job.import_id:
+                run(
+                    companies_repo.upsert_company(
+                        session,
+                        CompanyUpsert(cnpj=row.cnpj, import_id=job.import_id),
+                        now=deps.clock.now(),
+                    )
+                )
+        run(session.flush())
+    return int(run(run_until_idle(deps, handlers)))
+
+
 @given(parsers.parse("o worker já processou a fila até esvaziar"))
-def _given_37() -> None:
-    raise NotImplementedError("F0-43: o worker já processou a fila até esvaziar")
+def _given_37(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    ctx.processed = run_worker_step(ctx, deps, handlers, db_session, run)
 
 
 @when(parsers.parse('a etapa {step} roda para a empresa "{nome}"'))
@@ -678,8 +715,14 @@ def _when_38(
 
 
 @when(parsers.parse("o worker processa a fila até esvaziar"))
-def _when_39() -> None:
-    raise NotImplementedError("F0-43: o worker processa a fila até esvaziar")
+def _when_39(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    ctx.processed = run_worker_step(ctx, deps, handlers, db_session, run)
 
 
 @then(parsers.parse("nenhuma chamada paga foi registrada"))
@@ -927,8 +970,8 @@ def _then_62(
 
 
 @then(parsers.parse("o worker processou {n:d} itens nesta rodada"))
-def _then_63(n: int) -> None:
-    raise NotImplementedError("F0-43: o worker processou {n:d} itens nesta rodada")
+def _then_63(ctx: ScenarioState, n: int) -> None:
+    assert ctx.processed == n
 
 
 @then(parsers.parse('o log contém "{texto}"'))

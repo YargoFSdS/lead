@@ -16,12 +16,14 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import PermanentError, RetryableError
 from app.core.hashing import value_hash
 from app.domain.constants import (
     JOB_ITEM_LEASE_SECONDS,
     REJECTED_REPORT_MAX_ENTRIES,
     STEP_PRIORITY,
 )
+from app.domain.deps import Deps
 from app.domain.enums import (
     CompanyDomainState,
     ContactOrigin,
@@ -50,6 +52,7 @@ from app.domain.enums import (
     SuppressionReason,
 )
 from app.domain.models import JobOptions
+from app.providers.fakes import FakeStepHandler
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
@@ -86,6 +89,7 @@ from app.repositories.types import (
     ProviderUsageCreate,
     RegistryRecordUpsert,
 )
+from app.worker.runner import run_until_idle
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -3405,3 +3409,143 @@ def test_adr7_d3_mark_shared_concorrente_com_decide_link_da_mesma_empresa(
     status, shared, state = run(go())
     assert (status, shared) == (_RR, True)
     assert state == CompanyDomainState.REVIEW_REQUIRED
+
+
+# --- worker mínimo (F0-43; R21, R23, R32, R33) ---
+
+
+def _worker_job(
+    run: Callable[..., Any],
+    s: AsyncSession,
+    cnpj_factory: CnpjFactory,
+    companies: int,
+    **campos: Any,
+) -> tuple[uuid.UUID, uuid.UUID, list[uuid.UUID]]:
+    import_id, _ = _create(run, s)
+    ids = [
+        run(companies_repo.upsert_company(s, _up(import_id, cnpj_factory.numeric()), now=TEST_NOW))[
+            0
+        ]
+        for _ in range(companies)
+    ]
+    data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("10"), **campos)
+    job_id, _ = run(jobs_repo.create_job(s, data, now=TEST_NOW))
+    return job_id, import_id, ids
+
+
+def _items(run: Callable[..., Any], s: AsyncSession, job_id: uuid.UUID) -> list[JobItemRow]:
+    run(s.flush())
+    s.expire_all()
+    rows = run(s.scalars(select(JobItemRow).where(JobItemRow.job_id == job_id)))
+    return list(rows)
+
+
+def test_run_until_idle_max_items_executa_um_item(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 2)
+    assert run(run_until_idle(deps, handlers, max_items=1)) == 1
+    done = [i for i in _items(run, db_session, job_id) if i.status == JobItemStatus.DONE]
+    assert len(done) == 1
+    assert _get_job(run, db_session, job_id).status == JobStatus.RUNNING
+
+
+def test_run_until_idle_item_pendente_com_retry_futuro_segura_o_fim(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, (company_id,) = _worker_job(run, db_session, cnpj_factory, 1)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.RUNNING, now=TEST_NOW))
+    run(jobs_repo.set_seed_progress(db_session, job_id, cursor=None, done=True, now=TEST_NOW))
+    run(items_repo.enqueue_items(db_session, job_id, [company_id], Step.REGISTRY, now=TEST_NOW))
+    run(
+        db_session.execute(
+            update(JobItemRow)
+            .where(JobItemRow.job_id == job_id)
+            .values(next_retry_at=TEST_NOW + timedelta(hours=1))
+        )
+    )
+    assert run(run_until_idle(deps, handlers)) == 0
+    job = _get_job(run, db_session, job_id)
+    assert (job.status, job.finished_at) == (JobStatus.RUNNING, None)
+    assert [i.status for i in _items(run, db_session, job_id)] == [JobItemStatus.PENDING]
+
+
+def test_run_until_idle_max_companies_semeia_uma_empresa_so(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 3, max_companies=1)
+    run(run_until_idle(deps, handlers))
+    items = _items(run, db_session, job_id)
+    assert len({i.company_id for i in items}) == 1
+    job = _get_job(run, db_session, job_id)
+    assert (job.status, job.seeded_at is not None) == (JobStatus.COMPLETED, True)
+    assert job.counters.get("worker.companies_seeded") == 1
+
+
+def test_run_until_idle_excecao_comum_vira_unexpected(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    stub = FakeStepHandler(Step.REGISTRY)
+    stub.set_error(ValueError("falha com a@b.example"))
+    handlers[Step.REGISTRY] = stub
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, "UNEXPECTED")
+    assert _get_job(run, db_session, job_id).status == JobStatus.COMPLETED_WITH_ERRORS
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (RetryableError("x", error_code="PROVIDER_TEMPORARY"), "PROVIDER_TEMPORARY"),
+        (PermanentError("x", error_code="DOMAIN_X"), "DOMAIN_X"),
+    ],
+)
+def test_run_until_idle_app_error_vira_failed_com_o_codigo_sem_retry(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+    error: Exception,
+    code: str,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    stub = FakeStepHandler(Step.REGISTRY)
+    stub.set_error(error)
+    handlers[Step.REGISTRY] = stub
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, code)
+    assert len(stub.calls) == 1
+
+
+def test_run_until_idle_etapa_sem_handler_vira_failed(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    del handlers[Step.REGISTRY]
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, "WORKER_HANDLER_NOT_REGISTERED")

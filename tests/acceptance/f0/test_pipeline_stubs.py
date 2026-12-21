@@ -2,28 +2,37 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import ValidationError
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from app.domain.enums import StepOutcome
+from app.core.errors import BudgetExceededError
+from app.domain.enums import Step, StepOutcome
 from app.domain.models import StepResult
-from tests.acceptance.conftest import ScenarioState
+from app.domain.pipeline import DEFAULT_NEXT
+from tests.acceptance.conftest import ScenarioState, stub_handler
 
 scenarios("f0/pipeline_stubs.feature")
 
 
 @given(parsers.parse('a etapa {step} fica sem saldo para a empresa "{nome}"'))
-def _given_1(step: str, nome: str) -> None:
-    raise NotImplementedError('F0-43: a etapa {step} fica sem saldo para a empresa "{nome}"')
+def _given_1(step: str, nome: str, ctx: ScenarioState, handlers: dict[Step, Any]) -> None:
+    stub = stub_handler(Step[step], handlers)
+    stub.set_error(BudgetExceededError(), company_id=ctx.companies[nome])
 
 
 @given(
     parsers.parse('a etapa {step} devolve DONE somando {n:d} em "{chave}" para a empresa "{nome}"')
 )
-def _given_2(step: str, n: int, chave: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-43: a etapa {step} devolve DONE somando {n:d} em "{chave}" para a empresa "{nome}"'
+def _given_2(
+    step: str, n: int, chave: str, nome: str, ctx: ScenarioState, handlers: dict[Step, Any]
+) -> None:
+    stub = stub_handler(Step[step], handlers)
+    result = StepResult(
+        outcome=StepOutcome.DONE, next_step=DEFAULT_NEXT[Step[step]], counters={chave: n}
     )
+    stub.set_result(result, company_id=ctx.companies[nome])
 
 
 @when(parsers.parse('um resultado de etapa é criado somando {n:d} em "{chave}"'))
