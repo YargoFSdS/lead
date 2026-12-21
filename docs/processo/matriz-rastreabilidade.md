@@ -1,0 +1,87 @@
+# Matriz de rastreabilidade
+
+Liga cada critério de aceitação do README §17 aos cenários que o provam. Atualizada pelo `implementador` ao fim de cada trilha e conferida pelo `auditor-specs`.
+
+## Critérios do README §17
+
+Cada critério tem um cenário de integração em `tests/integration/features/criterios_aceitacao.feature` (tag `@ACnn`) e é provado em unidade pelos cenários das trilhas indicadas.
+
+| # | Critério (README §17) | Integração (F2) | Trilhas que provam | Estado |
+|---|---|---|---|---|
+| AC01 | Importar e reimportar 1.000 empresas sem duplicação | `@AC01` | T1 `importacao_empresas.feature` | especificado |
+| AC02 | Entradas inválidas sem derrubar o lote | `@AC02` | T1 `importacao_empresas.feature` | especificado |
+| AC03 | Empresas não ativas encerradas sem chamada paga | `@AC03` | T2 `etapa_registry.feature` | especificado |
+| AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | especificado |
+| AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature`, T8 `api_jobs.feature` | especificado |
+| AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | especificado |
+| AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | especificado |
+| AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
+| AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | especificado |
+| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature` | especificado |
+| AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | especificado |
+| AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature` | especificado |
+| AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | especificado |
+| AC14 | Precisão de domínio ≥ 95% na amostra rotulada | `@AC14` | T3 `avaliacao.feature` | especificado |
+| AC15 | Custo por contato útil medido antes de escalar | `@AC15`, `@AC15b` | F2 `metricas_piloto.feature` | especificado |
+
+Estados: especificado → vermelho (steps ativos) → verde (passando) → aceito (piloto).
+
+## Inventário de cenários por trilha
+
+Gerado por `grep`; regerar com o comando no fim desta página.
+
+| Trilha | Arquivo | Cenários |
+|---|---|---|
+| f0 | `tests/acceptance/f0/configuracao.feature` | 11 |
+| f0 | `tests/acceptance/f0/migracao.feature` | 8 |
+| f0 | `tests/acceptance/f0/normalizadores.feature` | 11 |
+| f0 | `tests/acceptance/f0/pipeline_stubs.feature` | 13 |
+| f0 | `tests/acceptance/f0/privacidade_logs.feature` | 7 |
+| f0 | `tests/acceptance/f0/repositorios.feature` | 42 |
+| t1 | `tests/acceptance/t1/decisoes_revisao.feature` | 12 |
+| t1 | `tests/acceptance/t1/importacao_empresas.feature` | 23 |
+| t1 | `tests/acceptance/t1/privacidade_importacao.feature` | 8 |
+| t2 | `tests/acceptance/t2/carga_receita.feature` | 15 |
+| t2 | `tests/acceptance/t2/contatos_cadastro.feature` | 13 |
+| t2 | `tests/acceptance/t2/etapa_registry.feature` | 13 |
+| t2 | `tests/acceptance/t2/sinal_dominio.feature` | 10 |
+| t3 | `tests/acceptance/t3/avaliacao.feature` | 8 |
+| t3 | `tests/acceptance/t3/busca_paga.feature` | 12 |
+| t3 | `tests/acceptance/t3/confirmacao_vinculo.feature` | 14 |
+| t3 | `tests/acceptance/t3/heuristica.feature` | 9 |
+| t3 | `tests/acceptance/t3/matcher_llm.feature` | 15 |
+| t3 | `tests/acceptance/t3/ordem_resolucao.feature` | 11 |
+| t4 | `tests/acceptance/t4/etapa_contacts.feature` | 22 |
+| t4 | `tests/acceptance/t4/extracao_contatos.feature` | 25 |
+| t4 | `tests/acceptance/t4/fetcher_seguro.feature` | 36 |
+| t4 | `tests/acceptance/t4/robots_e_crawl.feature` | 23 |
+| t5 | `tests/acceptance/t5/classificacao_contatos.feature` | 21 |
+| t5 | `tests/acceptance/t5/score_contato.feature` | 18 |
+| t6 | `tests/acceptance/t6/resolvedor_dns.feature` | 13 |
+| t6 | `tests/acceptance/t6/validacao_email_gratuita.feature` | 19 |
+| t6 | `tests/acceptance/t6/validacao_telefone.feature` | 9 |
+| t6 | `tests/acceptance/t6/verificacao_email_paga.feature` | 23 |
+| t7 | `tests/acceptance/t7/estados_do_job.feature` | 17 |
+| t7 | `tests/acceptance/t7/estimativa.feature` | 9 |
+| t7 | `tests/acceptance/t7/fila_e_posse.feature` | 9 |
+| t7 | `tests/acceptance/t7/limites_de_taxa.feature` | 15 |
+| t7 | `tests/acceptance/t7/orcamento.feature` | 23 |
+| t7 | `tests/acceptance/t7/retomada_e_desligamento.feature` | 8 |
+| t7 | `tests/acceptance/t7/retry_e_erros.feature` | 12 |
+| t7 | `tests/acceptance/t7/semeadura_e_encadeamento.feature` | 14 |
+| t8 | `tests/acceptance/t8/api_autenticacao_erros.feature` | 14 |
+| t8 | `tests/acceptance/t8/api_imports.feature` | 8 |
+| t8 | `tests/acceptance/t8/api_jobs.feature` | 16 |
+| t8 | `tests/acceptance/t8/exportacao_contatos.feature` | 40 |
+| t8 | `tests/acceptance/t8/revisao_manual.feature` | 14 |
+| t8 | `tests/acceptance/t8/supressao.feature` | 15 |
+| features | `tests/integration/features/criterios_aceitacao.feature` | 17 |
+| features | `tests/integration/features/metricas_piloto.feature` | 5 |
+| features | `tests/integration/features/provedores_pagos.feature` | 6 |
+
+**Total:** 706 cenários.
+
+```bash
+# regerar a contagem
+for f in $(find tests -name '*.feature' | sort); do echo "$f $(grep -cE '^\s*(Cenário|Esquema do Cenário):' $f)"; done
+```
