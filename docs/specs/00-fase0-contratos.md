@@ -88,6 +88,8 @@ Origem: `docs/adr/0005-remocao-travas-privacidade.md` (decisão do dono; vale ac
 
 Fora do alcance deste arquivo (ficam com o orquestrador): specs 04, 05, 06, 08 e 09 e seus `.feature` (desofuscação e marcação na T4; score por origem na T5; colunas `origin`, `looks_personal` e `deobfuscated` na exportação da T8).
 
+- **2026-12-21 (rodada "ADR-0006", ajustes encontrados na execução da Fase 0):** origem `docs/adr/0006-ajustes-da-fase0-na-execucao.md` (decisão do dono). Errata E1–E4: sem `filterwarnings` do pytest-socket, `extend-exclude` com `*.md`, `.python-version`, guarda de rede complementar em `tests/conftest.py` (§3, §3.1, §4, §9.1, §11). D1–D2: `Charge.report` soma entre chamadas, recusa depois da liquidação e valida `metadata` (§5.1.8, §5.4.8, §8). D3–D4: regras de saída atômicas com `INPUT` e IPv6, redes `db_api` e `db_worker`, segredos por serviço (§3.3, §11). D5: `CONFIG_WEAK_SECRET` (§5.1.1, §6, §8, §10, §15). D6: `normalize_fqdn` remove todos os `www.` do início (§5.1.6, §8). D7: `Dockerfile` e `.dockerignore` (§3.4). Todo trecho alterado leva a marca `(ADR-0006)`. Nenhum `.feature` foi alterado nesta rodada; os cenários sugeridos estão no ADR.
+
 ## 1. Objetivo
 
 Entregar o esqueleto executável do repositório, os contratos congelados (tipos, protocolos, esquema do banco, repositórios de escrita, fakes, stubs e infraestrutura de teste) para que as oito trilhas trabalhem em paralelo sem conversar, e um pipeline que percorre as seis etapas (`Step`) de ponta a ponta com stubs desde o primeiro dia, sem rede e sem custo.
@@ -96,7 +98,7 @@ Entregar o esqueleto executável do repositório, os contratos congelados (tipos
 
 **Dentro:**
 
-- Arquivos de projeto: `pyproject.toml`, `uv.lock`, `Makefile`, `Dockerfile`, `compose.yaml`, `.env.example`, `.gitignore`, `alembic.ini`, `config/tariffs.toml`.
+- Arquivos de projeto: `pyproject.toml`, `uv.lock`, `Makefile`, `Dockerfile`, `compose.yaml`, `.env.example`, `.gitignore`, `.dockerignore`, `.python-version` (ADR-0006), `alembic.ini`, `config/tariffs.toml`.
 - `app/core/`, `app/domain/`, `app/repositories/`, `migrations/`, `app/providers/fakes.py`, `app/wiring.py`, `app/cli.py`, `app/main.py`.
 - Stubs em todos os caminhos fixos das trilhas (§5.9), incluindo um worker mínimo sequencial.
 - Infraestrutura de teste: `tests/conftest.py`, `tests/acceptance/conftest.py`, `tests/fixtures/`, cenários e testes da própria Fase 0.
@@ -121,10 +123,12 @@ A Fase 0 cria a árvore abaixo. `[F0]` = arquivo final, congelado. `[stub→Tn]`
 ├── compose.yaml                      [F0]
 ├── .env.example                      [F0]
 ├── .gitignore                        [F0]
+├── .dockerignore                     [F0] (§3.4)
+├── .python-version                   [F0] (uma linha: `3.12`; sem ele o uv escolhe outra versão) (ADR-0006)
 ├── alembic.ini                       [F0]
 ├── docker/
 │   ├── postgres-test-init.sql        [F0]
-│   └── egress-rules.sh               [F0] (regras de saída do worker; o dono aplica no host)
+│   └── egress-rules.sh               [F0] (regras de saída do worker; recebe `<ponte> <resolvedor>`; o dono aplica no host)
 ├── config/
 │   ├── tariffs.toml                  [F0]
 │   └── free_email_domains.txt        [F0]
@@ -237,7 +241,7 @@ package = false
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["migrations/versions"]
+extend-exclude = ["migrations/versions", "*.md"]  # (ADR-0006) o Ruff formata blocos Python dentro de Markdown
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "ASYNC", "S", "PT", "DTZ", "T20", "RUF"]
@@ -266,7 +270,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 bdd_features_base_dir = "tests/acceptance"
-filterwarnings = ["ignore::pytest_socket.SocketBlockedWarning"]
+# (ADR-0006) sem `filterwarnings`: `pytest_socket.SocketBlockedWarning` não existe no pytest-socket 0.8.1
 markers = [
     "f0: Fase 0",
     "t1: trilha 1 (ingestão)",
@@ -299,7 +303,8 @@ Regras e justificativas:
 - `openai`: SDK oficial exigido pelo README §4 para o adaptador da T3. Está aqui porque trilha não adiciona dependência. A Fase 0 não importa esse pacote.
 - `uvicorn` e `python-multipart` não aparecem na tabela de stack do README; são exigências do FastAPI para servir a API e receber upload (`POST /imports`).
 - As marcas `R1`…`R99` (regras das specs) são registradas em `tests/conftest.py` (§9.1), não aqui.
-- `--disable-socket --allow-unix-socket` (pytest-socket ≥ 0.8) bloqueia TCP/UDP **e** resolução de nomes em todo teste. `--allow-unix-socket` é necessário para o laço de eventos do asyncio. A única exceção é o host do Postgres de teste, liberada por `tests/conftest.py` (§9.1). Nenhum teste usa `@pytest.mark.enable_socket` nem `--force-enable-socket`.
+- `--disable-socket --allow-unix-socket` (pytest-socket ≥ 0.8) bloqueia TCP/UDP **e** resolução de nomes em todo teste **sem** a marca `allow_hosts`. `--allow-unix-socket` é necessário para o laço de eventos do asyncio. A única exceção é o host do Postgres de teste, liberada por `tests/conftest.py` (§9.1). Nenhum teste usa `@pytest.mark.enable_socket` nem `--force-enable-socket`. **(ADR-0006)** No teste marcado com `allow_hosts`, o pytest-socket 0.8.1 guarda só `connect`; resolução de nomes, `connect_ex`, `sendto` e `sendmsg` são fechados pela fixture autouse `_guard_name_resolution_and_datagrams` de `tests/conftest.py` (§9.1), que deixa passar só loopback e os hosts da marca.
+- **(ADR-0006)** Não há `filterwarnings` para o pytest-socket: a classe `pytest_socket.SocketBlockedWarning` não existe na versão 0.8.1 e a linha fazia o pytest falhar ao iniciar. `extend-exclude` inclui `*.md` porque o Ruff atual formata blocos Python dentro de Markdown e reprovaria o README e as specs. A versão do Python do ambiente virtual é fixada pelo arquivo `.python-version` (`3.12`, §3).
 - `asyncio_mode = "auto"`: testes unitários `async def` rodam sem decorador. **pytest-bdd não executa steps `async def`** (chama a função do step de forma síncrona; um step `async def` devolveria uma corrotina nunca aguardada). Por isso steps e testes que usam banco são funções síncronas que usam a fixture `run` (§9.1).
 - `bdd_features_base_dir = "tests/acceptance"`: o caminho passado a `scenarios()` é relativo a essa pasta. Convenção única: `scenarios("<tn>/<assunto>.feature")` (ex.: `scenarios("f0/normalizadores.feature")`).
 - mypy: se uma biblioteca não tiver tipos, a Fase 0 adiciona `[[tool.mypy.overrides]]` com `module = "<pacote>.*"` e `ignore_missing_imports = true`, uma entrada por pacote, com comentário. Nunca `ignore_errors`.
@@ -353,6 +358,34 @@ migrate:
 ```yaml
 name: lead-intelligence-br
 
+# (ADR-0006) Variáveis sem segredo de terceiros, iguais nos dois processos (`build_deps` é o mesmo
+# e o validador de `Settings` roda nos dois). Os padrões são os do `.env.example` (§3.5).
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-development}
+  APP_NAME: ${APP_NAME:-lead-intelligence-br}
+  DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://app:localdev@postgres:5432/leads}
+  SUPPRESSION_PEPPER: ${SUPPRESSION_PEPPER:-}
+  SEARCH_PROVIDER: ${SEARCH_PROVIDER:-fake}
+  LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+  LLM_MODEL: ${LLM_MODEL:-}
+  EMAIL_VERIFIER_PROVIDER: ${EMAIL_VERIFIER_PROVIDER:-fake}
+  ALLOW_PAID_PROVIDERS: ${ALLOW_PAID_PROVIDERS:-false}
+  JOB_DEFAULT_BUDGET_USD: ${JOB_DEFAULT_BUDGET_USD:-10.00}
+  MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
+  MAX_COMPANY_CONCURRENCY: ${MAX_COMPANY_CONCURRENCY:-10}
+  MAX_SEARCHES_PER_COMPANY: ${MAX_SEARCHES_PER_COMPANY:-1}
+  MAX_HEURISTIC_CANDIDATES: ${MAX_HEURISTIC_CANDIDATES:-6}
+  MAX_PAGES_PER_DOMAIN: ${MAX_PAGES_PER_DOMAIN:-5}
+  CRAWL_TIMEOUT_SECONDS: ${CRAWL_TIMEOUT_SECONDS:-15}
+  CRAWL_MAX_RESPONSE_BYTES: ${CRAWL_MAX_RESPONSE_BYTES:-2097152}
+  CRAWLER_USER_AGENT: ${CRAWLER_USER_AGENT:-}
+  SHARED_DOMAIN_ROOT_THRESHOLD: ${SHARED_DOMAIN_ROOT_THRESHOLD:-5}
+  DOMAIN_TTL_DAYS: ${DOMAIN_TTL_DAYS:-90}
+  EMAIL_CHECK_TTL_DAYS: ${EMAIL_CHECK_TTL_DAYS:-90}
+  SEARCH_RETRY_DAYS: ${SEARCH_RETRY_DAYS:-180}
+  REGISTRY_SNAPSHOT_DIR: ${REGISTRY_SNAPSHOT_DIR:-/data/rfb}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -394,15 +427,16 @@ services:
       context: .
       args:
         INSTALL_DEV: "true"
-    env_file: .env
-    environment:
+    environment:                      # (ADR-0006) sem `env_file`: só os segredos da API
+      <<: *app-env
+      API_KEY: ${API_KEY:-}
       TEST_DATABASE_URL: postgresql+asyncpg://app:localdev@postgres_test:5432/leads_test
     command: ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/data
-    networks: [backend, frontend]
+    networks: [db_api, frontend]      # (ADR-0006)
     depends_on:
       postgres:
         condition: service_healthy
@@ -412,11 +446,15 @@ services:
       context: .
       args:
         INSTALL_DEV: "true"
-    env_file: .env
+    environment:                      # (ADR-0006) sem `env_file`: só os segredos do worker (não recebe API_KEY)
+      <<: *app-env
+      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MILLIONVERIFIER_API_KEY: ${MILLIONVERIFIER_API_KEY:-}
     command: ["python", "-m", "app.worker"]
     volumes:
       - ./data:/data
-    networks: [backend, egress]
+    networks: [db_worker, egress]     # (ADR-0006)
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     stop_grace_period: 45s
@@ -425,7 +463,9 @@ services:
         condition: service_healthy
 
 networks:
-  backend:
+  db_api:                             # (ADR-0006) api + postgres
+    internal: true
+  db_worker:                          # (ADR-0006) worker + postgres; a api não está aqui
     internal: true
   frontend: {}
   egress:
@@ -437,7 +477,11 @@ volumes:
   pgdata:
 ```
 
-Os serviços `postgres` e `postgres_test` recebem `networks: [backend, frontend]` (a rede `frontend` existe só para a porta publicada em `127.0.0.1`).
+**(ADR-0006)** O serviço `postgres` recebe `networks: [db_api, db_worker, frontend]` e o `postgres_test` recebe `networks: [db_api, frontend]` (a rede `frontend` existe só para a porta publicada em `127.0.0.1`; o `postgres_test` fica em `db_api` porque `docker compose exec api pytest` o alcança por nome). A antiga rede `backend` não existe mais: `api` e `worker` não compartilham nenhuma rede, e por isso o `worker` não alcança a API.
+
+**Segredos por serviço (ADR-0006).** Nenhum serviço usa `env_file`. Cada variável chega por `environment:`, interpolada pelo Compose a partir do `.env` do diretório do projeto (ou do ambiente de quem roda o Compose); variável ausente recebe o padrão do `.env.example`. O bloco `x-app-env` leva aos dois processos o que os dois leem: toda variável do `.env.example` que não é chave de serviço externo nem a chave da API (os dois chamam o mesmo `build_deps` e o mesmo validador de `Settings`, §5.1.1), mais `DATABASE_URL`, `SUPPRESSION_PEPPER` e `CRAWLER_USER_AGENT`. Fora dele: **só a `api`** recebe `API_KEY`; **só o `worker`** recebe `BRAVE_API_KEY`, `OPENAI_API_KEY` e `MILLIONVERIFIER_API_KEY`. `TEST_DATABASE_URL` continua literal e só na `api`. Variável nova em `Settings` entra também neste bloco (a revisão confere `.env.example` × `x-app-env`).
+
+> **Pendência aberta com o dono (ADR-0006, "Pontos em aberto" P1).** O validador de `Settings` (§5.1.1, R9) é o mesmo nos dois processos e não foi alterado por esta rodada. Com a separação acima: (a) em `APP_ENV=production` o `worker` não recebe `API_KEY` e é recusado com `CONFIG_MISSING_SECRET`; (b) com provedor real (`SEARCH_PROVIDER=brave` etc.) a `api` não recebe a chave do provedor e é recusada com `CONFIG_PAID_PROVIDER_NOT_ALLOWED`. As duas falhas acontecem na subida, sem gasto. Em desenvolvimento com fakes nada muda. O agente da Fase 0 **não** contorna isso (nem repassando o segredo, nem mudando o validador): implementa o Compose acima e espera a decisão.
 
 `docker/postgres-test-init.sql` (uma linha): `CREATE DATABASE leads_test_migrations OWNER app;`
 
@@ -448,8 +492,14 @@ Os serviços `postgres` e `postgres_test` recebem `networks: [backend, frontend]
 
 **Regra de rede do `worker` (D14, README §14 "restringir a saída de rede").** O `worker` é o único serviço que abre conexão para destinos escolhidos por dados (sites de empresas). A regra tem duas camadas:
 
-1. **No Compose (obrigatória, entregue pela Fase 0):** o `worker` não publica porta; fala com o banco só pela rede `backend` (`internal: true`, sem rota para fora); sai para a internet só pela rede `egress`, onde não há outro contêiner; roda sem capacidades (`cap_drop: ALL`) e sem ganho de privilégio. O serviço `api` **não** está na rede `egress`: o `worker` não alcança a API por ela.
-2. **No host (obrigatória antes do piloto, aplicada pelo dono):** o Compose não filtra destino. O bloqueio de redes privadas a partir da ponte `br-leads-egress` é feito na cadeia `DOCKER-USER` do host, com uma regra `DROP` por destino: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (inclui o endereço de metadados de nuvem), `100.64.0.0/10` e `127.0.0.0/8`; e liberação só de TCP 80 e 443 e de DNS (53) para o resolvedor configurado. A Fase 0 entrega `docker/egress-rules.sh` com essas regras (idempotente; recebe a interface como argumento) e não o executa.
+1. **No Compose (obrigatória, entregue pela Fase 0):** o `worker` não publica porta; fala com o banco só pela rede `db_worker` (`internal: true`, sem rota para fora), onde estão só ele e o `postgres` (ADR-0006); sai para a internet só pela rede `egress`, onde não há outro contêiner; roda sem capacidades (`cap_drop: ALL`) e sem ganho de privilégio. O serviço `api` **não** está na rede `egress` nem na `db_worker` (fala com o banco pela `db_api`): o `worker` não alcança a API por nenhuma rede (ADR-0006).
+2. **No host (obrigatória antes do piloto, aplicada pelo dono):** o Compose não filtra destino. O bloqueio de redes privadas a partir da ponte `br-leads-egress` é feito na cadeia `DOCKER-USER` do host, com uma regra `DROP` por destino: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (inclui o endereço de metadados de nuvem), `100.64.0.0/10` e `127.0.0.0/8`, mais (ADR-0006) `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` e `168.63.129.16/32`; e liberação só de TCP 80 e 443 e de DNS (53) para o resolvedor configurado. A Fase 0 entrega `docker/egress-rules.sh` com essas regras e não o executa. **Forma do script (ADR-0006):**
+   - Uso: `docker/egress-rules.sh <ponte> <resolvedor>` (os dois obrigatórios; falta de um → mensagem de uso e saída `2`). Antes de tocar em qualquer regra, valida: `<ponte>` casa com `^[A-Za-z0-9_.-]{1,15}$` e existe (`ip link show`); `<resolvedor>` é um IPv4 com quatro octetos de 0 a 255. Falha de validação → saída `2`, nenhuma regra alterada.
+   - Todo comando usa `iptables -w 5` (e `ip6tables -w 5`): espera a trava do xtables em vez de falhar.
+   - **Montagem atômica e idempotente.** Cada cadeia própria é montada inteira com o nome `<cadeia>-NEW`; só então o salto para ela é inserido no topo da cadeia-pai (`-I <pai> 1 -i <ponte> -j <cadeia>-NEW`), os saltos antigos são removidos, a cadeia antiga é apagada e a nova é renomeada (`-E`). Se um passo falha, o salto antigo continua apontando para a cadeia antiga, completa. Rodar duas vezes deixa o mesmo estado.
+   - **`LEADS-EGRESS`, chamada de `DOCKER-USER`** (tráfego do worker para fora), nesta ordem: `RETURN` para UDP e TCP 53 com destino no resolvedor (antes dos `DROP`: o resolvedor pode ser privado); `DROP` para cada uma das doze redes acima; `RETURN` para TCP 80 e TCP 443; `DROP` para todo o resto.
+   - **`LEADS-EGRESS-IN`, chamada de `INPUT`** (tráfego do worker para o próprio host: gateway da ponte e IPs do host), filtrando `-i <ponte>`, nesta ordem: `ACCEPT` para `ESTABLISHED,RELATED` (`-m conntrack --ctstate`); `ACCEPT` para UDP e TCP 53 com destino no resolvedor **só se** o resolvedor for um IPv4 do próprio host; `DROP` para o resto.
+   - **IPv6:** tudo o que entra pela ponte é derrubado, com uma regra `-i <ponte> -j DROP` no topo de `DOCKER-USER` e outra no topo de `INPUT` do `ip6tables` (inserida só se ainda não existir). Sem `ip6tables`, ou sem a cadeia, o script avisa em `stderr` e segue.
 
 Enquanto a camada 2 não estiver aplicada, a única barreira contra destino interno é o fetcher da T4 (validação do IP resolvido e fixação do IP). Isso é **risco a aceitar pelo dono antes do piloto** (§11). A sintaxe de `networks`, `driver_opts` e `DOCKER-USER` desta seção **não foi conferida em sonda**: o agente da Fase 0 a confere na documentação oficial do Docker antes de escrever e reporta divergência.
 
@@ -458,11 +508,11 @@ Enquanto a camada 2 não estiver aplicada, a única barreira contra destino inte
 Requisitos (o agente escreve o arquivo; não há outro comportamento permitido):
 
 1. Base `python:3.12-slim`. Usuário não-root `app` (UID 1000). `WORKDIR /app`.
-2. Instala `uv` (cópia do binário da imagem oficial `ghcr.io/astral-sh/uv`), copia `pyproject.toml` e `uv.lock`, roda `uv sync --frozen --no-dev` (ou `uv sync --frozen` quando `ARG INSTALL_DEV=true`; padrão `false`).
-3. Copia `app/`, `migrations/`, `alembic.ini`, `config/` e, só com `INSTALL_DEV=true`, `tests/`.
+2. Instala `uv` (cópia do binário da imagem oficial, com a versão fixada: `COPY --from=ghcr.io/astral-sh/uv:0.11.7`, nunca `latest`) (ADR-0006), copia `pyproject.toml` e `uv.lock`, roda `uv sync --frozen --no-dev` (ou `uv sync --frozen` quando `ARG INSTALL_DEV=true`; padrão `false`).
+3. Copia `app/`, `migrations/`, `alembic.ini`, `config/`. `tests/` entra **só** com `INSTALL_DEV=true`, e não por `COPY`: por `RUN --mount=type=bind,source=tests,target=/mnt/tests` seguido de cópia condicional (`if [ "$INSTALL_DEV" = "true" ]; then cp -r /mnt/tests ./tests; fi`), para a imagem de produção não ganhar camada com os testes. Por isso a primeira linha do arquivo é `# syntax=docker/dockerfile:1` (BuildKit) (ADR-0006).
 4. `ENV PATH="/app/.venv/bin:$PATH"`, `PYTHONUNBUFFERED=1`, `PYTHONDONTWRITEBYTECODE=1`.
 5. `EXPOSE 8000`. `CMD` igual ao `command` do serviço `api`.
-6. Nenhum segredo na imagem; `.env` nunca é copiado (`.dockerignore` com `.env`, `.git`, `tests/golden`, `data`).
+6. Nenhum segredo na imagem; `.env` nunca é copiado (`.dockerignore` com `.env`, `.git`, `tests/golden`, `data` e os padrões recursivos `**/.env`, `**/.env.*`, `!.env.example`, `**/__pycache__`, `**/*.pyc`, que valem em qualquer profundidade) (ADR-0006).
 
 ### 3.5 `.env.example`
 
@@ -644,7 +694,7 @@ A Fase 0 não consome contrato de trilha. Consome estas APIs de biblioteca, **co
 |---|---|---|
 | pytest-bdd ≥ 8 | `# language: pt` na primeira linha do `.feature`; palavras-chave `Funcionalidade`, `Contexto`, `Cenário`, `Esquema do Cenário`, `Exemplos`, `Dado`, `Quando`, `Então`, `E`, `Mas`; `scenarios(*feature_paths, encoding="utf-8", features_base_dir=None)`; `parsers.parse`, `parsers.re`; argumentos reservados `datatable` (lista de listas, cabeçalho incluído) e `docstring`; `target_fixture`; tags viram marcas do pytest (com `--strict-markers` precisam estar registradas); várias tabelas `Exemplos` por esquema; **steps não podem ser `async def`** | Docs + sonda (os seis `.feature` desta spec foram lidos pelo parser do pytest-bdd 9.0.1) |
 | pytest-asyncio ≥ 1.0 | `asyncio_mode = "auto"`, `asyncio_default_fixture_loop_scope`, `asyncio_default_test_loop_scope` em `[tool.pytest.ini_options]` | Docs + sonda |
-| pytest-socket ≥ 0.8 | `--disable-socket`, `--allow-unix-socket`, marca `allow_hosts([...])` (aceita nome de host, IP ou CIDR), exceções `SocketBlockedError` e `SocketConnectBlockedError` (ambas em `pytest_socket`), aviso `SocketBlockedWarning`; a marca `allow_hosts` prevalece sobre o `--disable-socket` global; resolução de nomes também é bloqueada | Docs + sonda |
+| pytest-socket ≥ 0.8 | `--disable-socket`, `--allow-unix-socket`, marca `allow_hosts([...])` (aceita nome de host, IP ou CIDR), exceções `SocketBlockedError` e `SocketConnectBlockedError` (ambas em `pytest_socket`); **não** existe `SocketBlockedWarning` na 0.8.1 (ADR-0006); a marca `allow_hosts` prevalece sobre o `--disable-socket` global; resolução de nomes é bloqueada pelo `--disable-socket`, mas com `allow_hosts` a biblioteca guarda **só** `connect` — `getaddrinfo`, `gethostbyname`, `connect_ex`, `sendto` e `sendmsg` são guardados pela fixture de §9.1 (ADR-0006) | Docs + sonda + execução da Fase 0 |
 | SQLAlchemy 2 | `create_async_engine`, `async_sessionmaker(..., expire_on_commit=False)`, `AsyncSession`; sessão presa a uma conexão já em transação com `join_transaction_mode="create_savepoint"` (receita oficial "Joining a Session into an External Transaction"); `select(...).with_for_update(skip_locked=True)`; `sqlalchemy.dialects.postgresql.insert(...).on_conflict_do_update(index_elements=..., set_=...)` e `.on_conflict_do_nothing(...)`; `Index(..., postgresql_where=...)` | Docs + sonda (fixture transacional da §9.1) |
 | Alembic | `env.py` assíncrono do cookbook oficial (`async_engine_from_config`, `connection.run_sync(do_run_migrations)`), com compartilhamento de conexão por `config.attributes["connection"]`; `command.upgrade(cfg, "head")`, `command.downgrade(cfg, "base")`; `alembic.autogenerate.compare_metadata(MigrationContext.configure(conn), metadata)` | Docs |
 | pydantic-settings | `BaseSettings`, `SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False)`, `SecretStr`, argumento `_env_file=None` no construtor para ignorar o `.env` nos testes | Docs |
@@ -735,6 +785,7 @@ Regras (R9):
    - Para cada par (`search_provider`,`brave_api_key`), (`llm_provider`,`openai_api_key`), (`email_verifier_provider`,`millionverifier_api_key`): se o provedor ≠ `"fake"` e (`allow_paid_providers` é falso **ou** a chave é vazia) → `CONFIG_PAID_PROVIDER_NOT_ALLOWED`.
    - Se `llm_provider == "openai"` e `llm_model == ""` → `CONFIG_LLM_MODEL_REQUIRED`.
    - Se `app_env == "production"` e (`api_key` vazio **ou** `suppression_pepper` vazio **ou** `crawler_user_agent` vazio) → `CONFIG_MISSING_SECRET`.
+   - **(ADR-0006)** Se `app_env == "production"` e `suppression_pepper`, codificado em UTF-8, tem menos de 32 bytes → `CONFIG_WEAK_SECRET`. Vem **depois** da regra anterior: pepper vazio continua sendo `CONFIG_MISSING_SECRET`. A mensagem não contém o valor do pepper. Fora de produção não há tamanho mínimo.
 3. `pepper`: `suppression_pepper` em UTF-8; se vazio (só possível fora de produção), `DEV_PEPPER` em UTF-8.
 4. Segredos são `SecretStr`: `repr(settings)` e `str(settings)` nunca mostram o valor. Para usar: `settings.api_key.get_secret_value()`.
 5. `get_settings()` constrói `Settings()` (lê ambiente e `.env`). Testes nunca chamam `get_settings()`; constroem `Settings(_env_file=None, ...)` (fixture `settings`, §9.1).
@@ -965,7 +1016,8 @@ Este é o **único** validador e normalizador do projeto (B10). Nenhuma trilha t
 
 **Domínio (R3).** Um único extrator em nível de módulo: `tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, extra_suffixes=("example",))`. Nunca chame `tldextract.extract` (a função global pode buscar a lista na rede).
 
-- `normalize_fqdn(raw)` devolve o **FQDN canônico** ou `None`. Passos: (1) tira espaços das pontas; vazio → `None`; (2) se contém `://`, o esquema (antes de `://`, sem diferenciar maiúsculas) DEVE ser `http` ou `https`, senão `None`; se não contém, prefixe `//`; (3) `urllib.parse.urlsplit(...).hostname` (descarta credenciais, porta, caminho); `ValueError` ou vazio → `None`; (4) minúsculas e sem ponto final; (5) se `ipaddress.ip_address(host)` aceitar → `None`; (6) `idna.encode(host, uts46=True).decode("ascii")`; `idna.IDNAError` → `None`; (7) remove **um** prefixo `www.`; (8) cada rótulo DEVE casar com `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` e o total ter até 253 caracteres, senão `None`; (9) se o domínio registrável (abaixo) for vazio → `None` (cobre `localhost`, `empresa`, `com.br`).
+- `normalize_fqdn(raw)` devolve o **FQDN canônico** ou `None`. Passos: (1) tira espaços das pontas; vazio → `None`; (2) se contém `://`, o esquema (antes de `://`, sem diferenciar maiúsculas) DEVE ser `http` ou `https`, senão `None`; se não contém, prefixe `//`; (3) `urllib.parse.urlsplit(...).hostname` (descarta credenciais, porta, caminho); `ValueError` ou vazio → `None`; (4) minúsculas e sem ponto final; (5) se `ipaddress.ip_address(host)` aceitar → `None`; (6) `idna.encode(host, uts46=True).decode("ascii")`; `idna.IDNAError` → `None`; (7) remove **todos** os prefixos `www.` repetidos do início, até não sobrar nenhum (`www.www.empresa.example` → `empresa.example`) (ADR-0006); (8) cada rótulo DEVE casar com `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` e o total ter até 253 caracteres, senão `None`; (9) se o domínio registrável (abaixo) for vazio → `None` (cobre `localhost`, `empresa`, `com.br`).
+- **(ADR-0006)** `normalize_fqdn` é **idempotente**: se `normalize_fqdn(x)` devolve `y` não nulo, então `normalize_fqdn(y) == y`. É o passo (7) que garante isso: removendo um prefixo só, `www.www.empresa.example` viraria `www.empresa.example` e uma segunda passada mudaria o resultado.
 - `registrable_domain(raw)`: `normalize_fqdn(raw)`; se `None` → `None`; senão `extrator(fqdn).top_domain_under_public_suffix`.
 - Consequências que as trilhas DEVEM conhecer: `www.empresa.example` e `empresa.example` são o **mesmo** domínio (`fqdn = "empresa.example"`); `loja.empresa.example` é outro `fqdn` com o mesmo `registrable_domain`; sufixos privados da PSL não contam (`a.blogspot.com` → registrável `blogspot.com`); quem busca a página (T4) tenta `https://<fqdn>/` e trata o `www.` por redirecionamento ou segunda tentativa, conforme a spec 04. O prefixo `www.` existe **só** na URL buscada ou no nome consultado no DNS (a spec 03 testa `www.<fqdn>` como tentativa de host); nunca em `domains.fqdn`, em `registry_records.email_domain` nem em `CandidateDossier.fqdn` (D10, N12).
 - O pacote `idna` é dependência direta declarada no `pyproject.toml` (§3.1); não use o codec `"idna"` da biblioteca padrão (é IDNA 2003).
@@ -1040,18 +1092,19 @@ class Charge:
     operation: str
     units: int                                   # unidades reservadas
     estimated_cost_usd: Decimal
-    actual_units: int | None = None
-    actual_cost_usd: Decimal | None = None
-    metadata: dict[str, str | int | float | bool] = field(default_factory=dict)
+    actual_units: int | None = None              # soma das unidades informadas por report (ADR-0006)
+    actual_cost_usd: Decimal | None = None       # soma dos custos informados por report (ADR-0006)
+    metadata: dict[str, str | int | Decimal] = field(default_factory=dict)   # (ADR-0006)
     reported: bool = False
+    settled: bool = False                        # (ADR-0006) o BudgetGate marca True ao liquidar ou liberar o bloco
 
     def report(
         self,
         *,
         units: int | None = None,
         actual_cost_usd: Decimal | None = None,
-        metadata: dict[str, str | int | float | bool] | None = None,
-    ) -> None: ...                               # preenche os campos e marca reported=True
+        metadata: dict[str, str | int | Decimal] | None = None,
+    ) -> None: ...                               # valida, SOMA, mescla e marca reported=True (ADR-0006)
 
 
 current_charge: ContextVar[Charge | None]        # default None
@@ -1061,11 +1114,21 @@ def report_usage(
     *,
     units: int | None = None,
     actual_cost_usd: Decimal | None = None,
-    metadata: dict[str, str | int | float | bool] | None = None,
+    metadata: dict[str, str | int | Decimal] | None = None,
 ) -> None: ...                                   # chama current_charge.get().report(...); sem cobrança ativa, não faz nada
 ```
 
-`metadata` é **minimizado**: só chaves técnicas (`model`, `prompt_version`, `input_tokens`, `output_tokens`, `http_status`, `credits`). Nunca consulta de busca, e-mail, texto de página nem resposta do modelo. O uso completo está em `BudgetGate` (§5.4.8).
+**Contrato de `Charge.report` (ADR-0006).** O adaptador chama `report_usage` **uma vez por requisição HTTP efetivamente enviada** dentro do mesmo bloco de cobrança (§5.4.3); um bloco pode, portanto, receber várias chamadas. Nesta ordem:
+
+1. Se `settled` é verdadeiro (o bloco já foi liquidado ou liberado) → `RuntimeError`. A mensagem é fixa: não contém unidades, custo, chave nem valor de `metadata`.
+2. Validação, antes de alterar qualquer campo (chamada recusada não deixa efeito parcial): `units < 0` → `ValueError`; `actual_cost_usd` negativo ou não finito (`NaN`, `Infinity`; `Decimal.is_finite()` falso) → `ValueError`; `metadata` fora da regra abaixo → `ValueError`.
+3. **Soma.** `units` informado: `actual_units = (actual_units or 0) + units`. `actual_cost_usd` informado: `self.actual_cost_usd = (self.actual_cost_usd or Decimal(0)) + actual_cost_usd`. Argumento `None` não altera o campo (se nenhuma chamada informar unidades, `actual_units` continua `None` e vale o reservado, §5.4.8 item 2).
+4. **Mescla.** `metadata` informado é mesclado ao que já existe (`dict.update`: a chave repetida fica com o valor mais recente).
+5. Marca `reported = True`.
+
+Exemplo: duas requisições no mesmo bloco, `report(units=0, metadata={"http_status": 503})` e depois `report(units=1, metadata={"http_status": 200})` → `actual_units == 1`, `metadata == {"http_status": 200}`.
+
+`metadata` é **minimizado** e **fechado (ADR-0006)**: só as chaves técnicas `model`, `prompt_version`, `input_tokens`, `output_tokens`, `http_status`, `credits`, `reason` e `outcome`. Cada valor é `str` de até 64 caracteres, `int` ou `Decimal` finito. Chave fora da lista ou valor fora disso (outro tipo, `str` com mais de 64 caracteres, `Decimal` não finito) → `ValueError`, cuja mensagem pode citar o nome da chave e **nunca** o valor. Nunca consulta de busca, e-mail, texto de página nem resposta do modelo. O uso completo está em `BudgetGate` (§5.4.8).
 
 #### 5.1.9 `app/core/db.py`
 
@@ -1657,6 +1720,7 @@ Contrato de `charge`:
 7. Tarifa inexistente → `TariffNotFoundError` (antes de chamar o provedor).
 8. **"Cobrado ou não" (regra `billable` da spec 06).** Quando o provedor respondeu mas não cobra aquele resultado, o adaptador chama `report_usage(units=0)` dentro do bloco: a reserva é liquidada com custo real `0`. Quando cobra, `report_usage(units=1)` (ou nada: o padrão é o reservado).
 9. **Reserva órfã (A14).** Se o processo morre entre a entrada e a saída, fica uma linha de `provider_usage` com `actual_cost_usd` nulo e o valor preso em `reserved_usd`. Na partida do worker (processo único), `repositories.jobs.settle_orphan_reservations` liquida cada uma **pelo estimado** (a chamada pode ter sido cobrada; contar como gasto é a escolha conservadora) e marca `metadata_minimized["outcome"] = "orphan"`. Nenhuma linha nova é criada e `operation` continua sendo uma das três de §3.6.
+10. **Várias chamadas de `report` e bloco encerrado (ADR-0006).** `report_usage` pode ser chamado mais de uma vez no mesmo bloco (uma por requisição HTTP enviada): as unidades e o custo real **somam** e `metadata` é mesclada (§5.1.8); os itens 2 e 3 liquidam pelo total. Na saída do bloco, por qualquer caminho (itens 2 e 3, inclusive cancelamento), o `BudgetGate` marca `charge.settled = True` **antes** de calcular a liquidação; `report` chamado depois disso levanta `RuntimeError` (§5.1.8) e não altera o que foi liquidado. Vale para o `BudgetGate` real (T7) e para o `FakeBudgetGate` (§5.8).
 
 Como as specs 03 e 06 escrevem "reserva → chamada → reconciliação": é exatamente um bloco `async with deps.budget.charge(...)`; a reserva é a entrada, a reconciliação é a saída, a liberação é a saída com exceção sem `report`. Não há objeto de reserva para guardar nem rede de segurança para chamar.
 
@@ -2798,7 +2862,7 @@ Cada regra é verificável e citada por cenário (§7) ou teste unitário (§8).
 | R6 | CPF (formatado, mascarado ou 11 dígitos soltos), com o rótulo `CPF` que o precede, é removido de texto | §5.1.6 |
 | R7 | `value_hash` = HMAC-SHA256 do valor normalizado com o pepper; determinístico; depende do pepper | §5.1.5 |
 | R8 | Nenhum e-mail, telefone ou CPF aparece em log: o filtro mascara mensagem e campos extras; CNPJ não é mascarado; saída é JSON de uma linha | §5.1.4 |
-| R9 | Configuração: provedor real exige chave e `ALLOW_PAID_PROVIDERS=true`; produção exige `API_KEY`, `SUPPRESSION_PEPPER` e `CRAWLER_USER_AGENT`; segredos não aparecem em `repr` | §5.1.1 |
+| R9 | Configuração: provedor real exige chave e `ALLOW_PAID_PROVIDERS=true`; produção exige `API_KEY`, `SUPPRESSION_PEPPER` (com 32 bytes ou mais, ADR-0006) e `CRAWLER_USER_AGENT`; segredos não aparecem em `repr` | §5.1.1 |
 | R10 | Custo vem só de `config/tariffs.toml`, pela vigência; sem tarifa não há cobrança (`TARIFF_NOT_FOUND`) | §3.6, §5.1.7 |
 | R11 | Tempo e espera só por `Clock`; `FrozenClock.sleep` não espera | §5.1.2 |
 | R12 | Erros têm `error_code` e `retryable`; mensagens sem dado pessoal; o worker decide só por `BudgetExceededError` e `retryable` | §5.1.3 |
@@ -3865,7 +3929,8 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 **`test_normalize_domain.py`** (R3)
 - Tabela dos cenários mais: `EMPRESA.COM.BR` → `empresa.com.br`; `empresa.com.br/contato` (sem esquema) → `empresa.com.br`; `a_b.example` → `None`; rótulo com 64 caracteres → `None`; `www.com.br` → `None`; `a.blogspot.com` → registrável `blogspot.com`; `HTTPS://Empresa.Example` → `empresa.example`.
 - O extrator do módulo foi criado com `suffix_list_urls=()` e `cache_dir=None` (o teste roda com socket bloqueado; qualquer tentativa de rede falharia).
-- Propriedade: `normalize_fqdn(normalize_fqdn(x)) == normalize_fqdn(x)` para toda saída não nula.
+- (ADR-0006) `www.www.empresa.example` → `empresa.example`; `WWW.www.www.Empresa.Example` → `empresa.example`; `www.www.com.br` → `None`.
+- Propriedade (ADR-0006): `normalize_fqdn` é idempotente — para toda entrada `x` cuja saída `y = normalize_fqdn(x)` não é nula, `normalize_fqdn(y) == y`. O gerador DEVE incluir entradas com zero, um e vários prefixos `www.` no início.
 
 **`test_normalize_contact.py`** (R4, R5, R6)
 - `normalize_email`: tabela dos cenários; `" Contato@Empresa.Example "` (espaços) → normalizado; `a+tag@empresa.example` mantém `+tag`; `contato [arroba] empresa.example` → `None`.
@@ -3884,7 +3949,7 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 - `RedactingFilter`: campo extra `email="contato@empresa.example"` sai mascarado por `mask`; dicionário aninhado é mascarado; `logger.info("x %s", "contato@empresa.example")` (argumento posicional) sai mascarado.
 - `configure_logging` chamado duas vezes deixa um único handler.
 
-**`test_settings.py`** (R9): valores padrão iguais aos do `.env.example`; cada violação do validador com o código certo; `llm_provider="openai"` sem `llm_model` → `CONFIG_LLM_MODEL_REQUIRED`; `pepper` devolve `DEV_PEPPER` fora de produção com pepper vazio; `repr` não mostra segredo; `max_company_concurrency=0` → erro de validação; o teste lê `.env.example` e confere que **toda** variável do arquivo é um campo de `Settings` e vice-versa.
+**`test_settings.py`** (R9): valores padrão iguais aos do `.env.example`; cada violação do validador com o código certo; `llm_provider="openai"` sem `llm_model` → `CONFIG_LLM_MODEL_REQUIRED`; `pepper` devolve `DEV_PEPPER` fora de produção com pepper vazio; (ADR-0006) em `production`, com `api_key` e `crawler_user_agent` preenchidos: pepper de 31 bytes → `CONFIG_WEAK_SECRET`, de 32 bytes → aceito, de 16 caracteres `"ç"` (32 bytes em UTF-8) → aceito, vazio → `CONFIG_MISSING_SECRET` (não `CONFIG_WEAK_SECRET`), e o valor do pepper não aparece em `str(erro)`; em `development`, pepper de 5 bytes → aceito; `repr` não mostra segredo; `max_company_concurrency=0` → erro de validação; o teste lê `.env.example` e confere que **toda** variável do arquivo é um campo de `Settings` e vice-versa.
 
 **`test_tariffs.py`** (R10): vigência inclusiva nas duas pontas; antes da primeira vigência → `TariffNotFoundError`; `cost` arredonda em 6 casas; `units` negativo → `ValueError`; `usd_per_unit` numérico (não string), `version = 2`, vigências sobrepostas, `valid_to < valid_from`, `operation` desconhecida → `CONFIG_TARIFFS_INVALID`; `config/tariffs.toml` do repositório carrega e tem tarifa para `fake` nas três operações.
 
@@ -3902,7 +3967,7 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 
 **`test_pipeline.py`** (R22): tabela completa `resolve_next_step` (7 valores de `proposed` × 8 combinações de opções) e `step_allowed`; `DEFAULT_NEXT` cobre todos os `Step`.
 
-**`test_usage.py`**: `report_usage` sem cobrança ativa não levanta; com `current_charge` definido, preenche e marca `reported`; duas tarefas asyncio concorrentes não enxergam a cobrança uma da outra.
+**`test_usage.py`**: `report_usage` sem cobrança ativa não levanta; com `current_charge` definido, preenche e marca `reported`; duas tarefas asyncio concorrentes não enxergam a cobrança uma da outra. **(ADR-0006)** `report(units=0)` e depois `report(units=1)` → `actual_units == 1`; `report(units=2)` duas vezes → `4`; `report(actual_cost_usd=Decimal("0.001"))` duas vezes → `Decimal("0.002")`; `report(metadata={"http_status": 503})` e depois `report(metadata={"http_status": 200, "model": "m"})` → `{"http_status": 200, "model": "m"}`; `report()` sem argumentos só marca `reported` (`actual_units` continua `None`); `units=-1`, `actual_cost_usd` igual a `Decimal("-0.01")`, `Decimal("NaN")` e `Decimal("Infinity")` → `ValueError`, e o `Charge` fica como estava; `metadata={"query": "x"}` (chave desconhecida), `{"reason": "a" * 65}`, `{"credits": 1.5}` (float), `{"credits": Decimal("NaN")}` → `ValueError`, e `"a" * 65` não aparece em `str(erro)`; `{"reason": "a" * 64}` e `{"credits": Decimal("1.5")}` são aceitos; com `settled = True`, `report(units=1)` → `RuntimeError`, `actual_units` não muda e `str(erro)` não contém dígito.
 
 **`test_fakes.py`** (R24): para cada fake, o comportamento sem configuração e com configuração da tabela de §5.8; registro de chamadas em ordem; `fail_next` levanta uma vez só; `reset` limpa. `FakeBudgetGate`: saída normal liquida; exceção sem `report` libera; exceção com `report` liquida; `limit_usd` recusa com `BudgetExceededError` **antes** de o corpo rodar; custo zero nunca é recusado; `report_usage` dentro do bloco chega ao `Charge`; `report_usage(units=0)` liquida com custo real `0` (não com o estimado). `FakeDnsResolver.add_host_sequence`: respostas na ordem e repetição da última. `FakeRateLimits`: `max_concurrent` registra 2 quando dois blocos da mesma chave ficam abertos juntos; `defer_provider` aparece em `deferred`. `FakeReviewApplier`: padrão `skipped`; `set_outcome("rejected")` sem `reason` → `ValueError`; totais do relatório batem. `FakePageFetcher.add_html(needs_js=True)` devolve `needs_js=True`. Conformidade de tipo: ao fim de `app/providers/fakes.py`, um bloco `if TYPE_CHECKING:` atribui uma instância de cada fake a uma variável anotada com o protocolo (`_search: SearchProvider = FakeSearchProvider()` etc.), para o `mypy` acusar qualquer divergência de assinatura.
 
@@ -3926,7 +3991,9 @@ Padrão **verificado numa sonda local** (pytest 9, pytest-asyncio 1.5, pytest-bd
 from __future__ import annotations
 
 import asyncio
+import ipaddress                                 # (ADR-0006)
 import os
+import socket                                    # (ADR-0006)
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any, TypeVar
@@ -3934,6 +4001,7 @@ from typing import Any, TypeVar
 import pytest
 from alembic import command
 from alembic.config import Config
+from pytest_socket import SocketBlockedError     # (ADR-0006)
 from sqlalchemy import Connection, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
@@ -3961,7 +4029,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     host = make_url(TEST_DATABASE_URL).host or "localhost"
     for item in items:
         uses_db = "db_engine" in getattr(item, "fixturenames", ())
-        if uses_db or DB_DIRS.intersection(item.path.parts):
+        # (ADR-0006) caminho relativo à raiz: o absoluto casaria com um diretório-pai chamado "acceptance"
+        if uses_db or DB_DIRS.intersection(item.path.relative_to(config.rootpath).parts):
             item.add_marker(pytest.mark.db)
             item.add_marker(pytest.mark.allow_hosts([host]))
 
@@ -4043,7 +4112,78 @@ def settings() -> Settings:
         api_key="test-api-key", suppression_pepper="test-pepper",
         crawler_user_agent="LeadIntelligenceBR-Test/0.1",
     )
+
+
+# ---------- guarda de rede complementar (ADR-0006) ----------
+def _host_allowed(host: object, allowed: set[str]) -> bool:
+    """Aceita loopback, caminhos de AF_UNIX e os hosts liberados pela marca."""
+    if host is None or host == "" or isinstance(host, int):
+        return True
+    text = host.decode() if isinstance(host, bytes) else str(host)
+    if text in allowed or text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text.split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _address_host(address: object) -> object:
+    """Host de um endereço de socket; endereços AF_UNIX (str/bytes) não são de rede."""
+    if isinstance(address, tuple) and address:
+        return address[0]
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _guard_name_resolution_and_datagrams(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pytest-socket 0.8.1 com `allow_hosts` só protege `connect`: fecha o resto (R25)."""
+    marker = request.node.get_closest_marker("allow_hosts")
+    if marker is None:
+        return  # `--disable-socket` já cobre tudo
+    arg = marker.args[0] if marker.args else marker.kwargs.get("allowed_hosts", [])
+    allowed = {arg} if isinstance(arg, str) else set(arg)
+
+    def check(host: object, what: str) -> None:
+        if not _host_allowed(host, allowed):
+            raise SocketBlockedError(f"A test tried to use {what} with a host not allowed.")
+
+    real_getaddrinfo, real_gethostbyname = socket.getaddrinfo, socket.gethostbyname
+    real_connect_ex, real_sendto, real_sendmsg = (
+        socket.socket.connect_ex, socket.socket.sendto, socket.socket.sendmsg,
+    )
+
+    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
+        check(host, "socket.getaddrinfo")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def gethostbyname(host: Any) -> Any:
+        check(host, "socket.gethostbyname")
+        return real_gethostbyname(host)
+
+    def connect_ex(self: socket.socket, address: Any) -> Any:
+        check(_address_host(address), "socket.connect_ex")
+        return real_connect_ex(self, address)
+
+    def sendto(self: socket.socket, data: Any, *args: Any) -> Any:
+        check(_address_host(args[-1]) if args else None, "socket.sendto")
+        return real_sendto(self, data, *args)
+
+    def sendmsg(self: socket.socket, buffers: Any, *args: Any) -> Any:
+        address = args[2] if len(args) > 2 else None
+        check(_address_host(address), "socket.sendmsg")
+        return real_sendmsg(self, buffers, *args)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket.socket, "sendto", sendto)
+    monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
 ```
+
+**Guarda de rede complementar (ADR-0006).** No teste marcado com `allow_hosts` (todo teste de banco, pelo gancho acima), o pytest-socket 0.8.1 guarda só `socket.connect`. A fixture autouse `_guard_name_resolution_and_datagrams` fecha o resto **só nesses testes** (sem a marca ela não faz nada: o `--disable-socket` já impede a criação do socket): troca, por `monkeypatch`, `socket.getaddrinfo`, `socket.gethostbyname`, `socket.socket.connect_ex`, `socket.socket.sendto` e `socket.socket.sendmsg` por versões que conferem o host antes de chamar a original. Passa: host ausente, vazio ou inteiro; endereço que não é tupla (AF_UNIX); `localhost`; IP de loopback (IPv4 ou IPv6, com ou sem `%zona`); e os hosts da marca, comparados como **texto exato** (a fixture não interpreta CIDR). Qualquer outro host → `SocketBlockedError`, antes de qualquer pacote. O nome da fixture e os dois auxiliares são internos (prefixo `_`): nenhuma trilha os usa nem os sobrescreve.
 
 Fixtures adicionais obrigatórias no mesmo arquivo (assinatura e comportamento):
 
@@ -4065,7 +4205,7 @@ Regras de uso (R25):
 - Teste que usa banco (tudo em `tests/acceptance/` e `tests/integration/`): **função síncrona**; toda operação assíncrona passa por `run(...)`. Nunca misture `async def` com `db_session` (são laços de eventos diferentes).
 - Dentro de `run(...)` vale tudo o que é assíncrono, inclusive `asyncio.gather` (concorrência real, usada com `committed_session_factory`).
 - O código sob teste que faz `async with deps.session_factory() as s, s.begin():` funciona sem mudança: o `commit` vira `SAVEPOINT` e tudo é desfeito no fim do teste. Como todas as sessões do teste compartilham **uma** conexão, não execute duas operações de banco concorrentes com a `session_factory` transacional; para isso existe `committed_session_factory`.
-- A liberação de socket para o Postgres é automática: por caminho (`tests/acceptance/`, `tests/integration/`) ou por uso de fixture de banco. Qualquer outra conexão falha com `SocketBlockedError` ou `SocketConnectBlockedError`.
+- A liberação de socket para o Postgres é automática: por caminho (`tests/acceptance/`, `tests/integration/`) ou por uso de fixture de banco. Qualquer outra conexão falha com `SocketBlockedError` ou `SocketConnectBlockedError`. Nos testes com essa liberação, resolver nome ou enviar datagrama para host que não seja loopback nem o do Postgres também falha com `SocketBlockedError` (guarda complementar acima, ADR-0006).
 - HTTP de adaptadores é simulado com `respx`; DNS com `FakeDnsResolver`. Nenhum teste usa chave, base real nem `sleep` real.
 
 ### 9.2 `tests/acceptance/conftest.py`: steps compartilhados
@@ -4180,7 +4320,7 @@ Dados de teste são sempre fictícios: domínios `.example` (endereços IP de do
 
 ## 10. Erros, limites e observabilidade
 
-- **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
+- **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_WEAK_SECRET` (ADR-0006), `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
 - **Retentável:** só subclasses de `RetryableError`. A Fase 0 não levanta nenhuma por conta própria.
 - **Limites fixados aqui:** os de §5.3 (`JOB_ITEM_LEASE_SECONDS = 420`, `STEP_TIMEOUT_SECONDS = 330`, `JOB_ITEM_MAX_ATTEMPTS = 3`, `SEED_PAGE_SIZE = 500`, limites de retry, DNS, API e por provedor), 1.000 linhas por upsert em lote, trecho de evidência de 300 caracteres, 10.000 entradas em `rejected_report`, 50.000 linhas no CSV de decisões.
 - **Contadores do job** (`jobs.counters`, via `StepResult.counters` ou `increment_counters`). Chave: `^[a-z0-9_]+(\.[a-z0-9_]+)+$`, **sempre em minúsculas**, inclusive o trecho que vem de enum. O catálogo abaixo é **fechado** (B14, D13, R28): é a única lista de chaves do projeto, `app/domain/counters.py` a reproduz, e chave fora dela é recusada. Chave nova é pedido à Fase 0 (§12). As consultas de métricas da Fase 2 (spec 09, Anexo C) leem **estas** chaves.
@@ -4246,14 +4386,14 @@ Nomes antigos que as specs das trilhas usavam e a chave que vale: `registry_acti
 | Risco | Defesa na Fase 0 | Coberto por |
 |---|---|---|
 | Gasto por engano | Provedores `fake` por padrão; validador de `Settings`; `BudgetGate` como único caminho; stub de orçamento com limite zero | `configuracao.feature`, `pipeline_stubs.feature`, `test_fakes.py` |
-| Teste acessando rede ou serviço pago | `--disable-socket` global; liberação só do host do Postgres de teste | `configuracao.feature` (`@R25`) |
+| Teste acessando rede ou serviço pago | `--disable-socket` global; liberação só do host do Postgres de teste; nos testes com essa liberação, guarda própria de resolução de nomes, `connect_ex`, `sendto` e `sendmsg` (§9.1, ADR-0006) | `configuracao.feature` (`@R25`) |
 | Dado pessoal em log | `RedactingFilter` obrigatório; `mask`; exceções sem mensagem; proibição de `print` (regra `T20` do Ruff) | `privacidade_logs.feature`, `test_logging.py` |
 | CPF em razão social | `strip_cpf`; `CompanyIdentity.legal_name` já sem CPF | `privacidade_logs.feature` (`@R6`) |
 | Valor suprimido reentrar | `upsert_contact` consulta `suppression_list` na mesma transação, para qualquer origem (`IMPORT`, `SITE`, `REGISTRY`); lista guarda só hash com pepper | `repositorios.feature` (`@R17`) |
 | Contato do cadastro ou com cara de pessoa física usado sem critério (ADR-0005) | A origem e as marcações `looks_personal` e `deobfuscated` ficam gravadas em toda linha de `contacts` e saem na exportação; a supressão continua valendo; a base legal do uso é avaliação dos sócios (README §4, pendente) | `repositorios.feature` (`@R16`, `@R17`) |
-| Segredo vazando | `SecretStr`; `.env` fora do git e da imagem; produção exige segredos | `configuracao.feature` (`@R9`) |
+| Segredo vazando | `SecretStr`; `.env` fora do git e da imagem; produção exige segredos e pepper de 32 bytes ou mais; cada serviço do Compose recebe só os seus segredos (§3.3, ADR-0006) | `configuracao.feature` (`@R9`); revisão do `compose.yaml` |
 | SSRF por domínio malformado | `normalize_fqdn` recusa IP, `localhost`, credenciais na URL (descartadas), esquema diferente de HTTP(S). **Isto não substitui** as defesas do fetcher (T4), que valida o destino depois da resolução | `normalizadores.feature` (`@R3`) |
-| Worker alcançando rede interna (SSRF que passe pelo fetcher) | Camada 1: rede `egress` própria, banco em rede interna, sem portas, sem capacidades (§3.3). Camada 2: filtro de destino no host (`docker/egress-rules.sh`), **aplicado pelo dono antes do piloto**. Sem a camada 2 o risco residual é: destino privado alcançável se o fetcher falhar. **Risco a aceitar pelo dono, por escrito, se o piloto rodar sem ela** | revisão do `compose.yaml`; lista de verificação do piloto (spec 09) |
+| Worker alcançando rede interna (SSRF que passe pelo fetcher) | Camada 1: rede `egress` própria, banco em rede interna só do worker (`db_worker`; a API fica em `db_api`, ADR-0006), sem portas, sem capacidades (§3.3). Camada 2: filtro de destino no host (`docker/egress-rules.sh`: `DOCKER-USER`, `INPUT` e IPv6, ADR-0006), **aplicado pelo dono antes do piloto**. Sem a camada 2 o risco residual é: destino privado alcançável se o fetcher falhar. **Risco a aceitar pelo dono, por escrito, se o piloto rodar sem ela** | revisão do `compose.yaml`; lista de verificação do piloto (spec 09) |
 | Métrica lendo zero por nome de contador errado | Catálogo fechado e validação em `StepResult` e `increment_counters` | `pipeline_stubs.feature` (`@R28`), `test_counters.py` |
 | Resultado gravado por worker que perdeu a posse; etapa paga rodando em job pausado | Token de posse; `claim_items` e `reserve_budget` condicionados ao status do job | `repositorios.feature` (`@R18`, `@R19`, `@R29`) |
 | Injeção de SQL | Só SQLAlchemy com parâmetros; nenhum SQL montado por concatenação | revisão |
@@ -4354,7 +4494,7 @@ Vindas da primeira versão:
 |---|---|---|
 | Q3 | Empresa sem domínio confirmado pode ter e-mail e telefone importados. O README não diz se eles são validados. | **Sim: `DOMAIN_PAID` sem confirmação (ou não permitida pelas opções) encadeia `VALIDATE_FREE`, pulando `CONTACTS`.** Ressalva decidida (ADR-0004, 07 Q8): se o item `DOMAIN_PAID` da empresa ficou `WAITING_BUDGET`, não há etapa posterior naquele job e esses contatos só são validados no job seguinte. |
 | Q4 | `docs/processo/02-bdd-e-tdd.md` manda `scenarios("<assunto>.feature")`, mas com `bdd_features_base_dir` (pedido para esta spec) o caminho é relativo a `tests/acceptance`. | **`scenarios("<tn>/<assunto>.feature")`.** O documento de processo precisa ser ajustado. |
-| Q11 | `.env.example` traz `SUPPRESSION_PEPPER` vazio e o README diz que o desenvolvimento funciona sem chaves. | **Fora de produção, pepper vazio usa uma constante de desenvolvimento; em produção, vazio é erro.** Hashes gerados em desenvolvimento não valem em produção. |
+| Q11 | `.env.example` traz `SUPPRESSION_PEPPER` vazio e o README diz que o desenvolvimento funciona sem chaves. | **Fora de produção, pepper vazio usa uma constante de desenvolvimento; em produção, vazio é erro, e com menos de 32 bytes também (`CONFIG_WEAK_SECRET`, ADR-0006).** Hashes gerados em desenvolvimento não valem em produção. |
 | Q12 | A árvore do README §5 não tem `tests/acceptance/`, `docs/processo/` nem `docs/pedidos/`; `CLAUDE.md` e o processo os usam. `docs/templates/pedido-mudanca-congelado.md` é citado e ainda não existe. | **Criados/assumidos conforme `CLAUDE.md`.** O README precisa ganhar essas pastas; o modelo de pedido está em §12. |
 | Q13 | `docker compose exec api pytest` (README §12) exige um Postgres de teste, que o README não lista entre os serviços. | **Serviço `postgres_test` no perfil `test`; portas de host 54320/54321.** O comando do README passa a exigir `docker compose --profile test up -d`. |
 | Q14 | Dependências fora da tabela de stack do README: `uvicorn`, `python-multipart`, `idna`, `tldextract`, `openai` (versão maior 3, não conferida pela Fase 0). | **Incluídas.** A T3 confere a API do SDK `openai` na documentação oficial antes de usar. |
