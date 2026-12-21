@@ -4,17 +4,28 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.constants import REJECTED_REPORT_MAX_ENTRIES
-from app.domain.enums import CompanyDomainState, Eligibility, ImportKind, ImportStatus
+from app.domain.enums import (
+    CompanyDomainState,
+    DnsStatus,
+    Eligibility,
+    EmailDomainKind,
+    ImportKind,
+    ImportStatus,
+    MxStatus,
+    RegistryStatus,
+)
 from app.repositories import companies as companies_repo
+from app.repositories import domains as domains_repo
 from app.repositories import imports as imports_repo
-from app.repositories.models import CompanyRow, ImportRow
-from app.repositories.types import CompanyUpsert
+from app.repositories import registry as registry_repo
+from app.repositories.models import CompanyRow, DomainRow, ImportRow
+from app.repositories.types import CompanyUpsert, RegistryRecordUpsert
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -278,3 +289,129 @@ def test_list_companies_for_seeding_ordem_e_cursor(
                     db_session, imp, after_cnpj=None, limit=bad
                 )
             )
+
+
+# --- registry e domains (F0-25; R16, R15) ---
+
+
+def _rec(cnpj: str, snapshot: str, **kw: Any) -> RegistryRecordUpsert:
+    base: dict[str, Any] = {
+        "cnpj": cnpj,
+        "status": RegistryStatus.ACTIVE,
+        "status_date": None,
+        "is_head": True,
+        "legal_nature_code": None,
+        "cnae_main": None,
+        "email_domain": None,
+        "email_domain_kind": None,
+        "snapshot": snapshot,
+    }
+    return RegistryRecordUpsert(**{**base, **kw})
+
+
+def test_bulk_upsert_registry_records_respeita_snapshot(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    cnpj = cnpj_factory.numeric()
+    s = db_session
+    assert run(registry_repo.bulk_upsert_registry_records(s, [_rec(cnpj, "2026-11")], now=TEST_NOW))
+    older = _rec(cnpj, "2026-10", status=RegistryStatus.CLOSED)
+    assert run(registry_repo.bulk_upsert_registry_records(s, [older], now=TEST_NOW)) == 0
+    row = run(registry_repo.get_registry_record(s, cnpj))
+    assert row is not None
+    assert (row.snapshot, row.status) == ("2026-11", RegistryStatus.ACTIVE)
+    newer = _rec(cnpj, "2026-12", status=RegistryStatus.SUSPENDED)
+    assert run(registry_repo.bulk_upsert_registry_records(s, [newer], now=TEST_NOW)) == 1
+    row = run(registry_repo.get_registry_record(s, cnpj))
+    assert row is not None
+    assert (row.snapshot, row.status) == ("2026-12", RegistryStatus.SUSPENDED)
+    assert run(registry_repo.get_registry_record(s, "00000000000000")) is None
+
+
+def test_bulk_upsert_registry_records_vazio_e_excesso(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    assert run(registry_repo.bulk_upsert_registry_records(db_session, [], now=TEST_NOW)) == 0
+    rows = [_rec(cnpj_factory.numeric(), "2026-11")] * 1001
+    with pytest.raises(ValueError, match="no máximo"):
+        run(registry_repo.bulk_upsert_registry_records(db_session, rows, now=TEST_NOW))
+
+
+def test_set_email_domain_stats(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    a, b, c = (cnpj_factory.numeric() for _ in range(3))
+    corp = {"email_domain": "empresa.example", "email_domain_kind": EmailDomainKind.CORPORATE}
+    rows = [_rec(a, "2026-11", **corp), _rec(b, "2026-11", **corp), _rec(c, "2026-11")]
+    run(registry_repo.bulk_upsert_registry_records(db_session, rows, now=TEST_NOW))
+    count = run(
+        registry_repo.set_email_domain_stats(
+            db_session,
+            email_domain="empresa.example",
+            root_count=2,
+            kind=EmailDomainKind.FREE_PROVIDER,
+        )
+    )
+    assert count == 2
+    row = run(registry_repo.get_registry_record(db_session, a))
+    assert row is not None
+    assert (row.email_domain_root_count, row.email_domain_kind) == (
+        2,
+        EmailDomainKind.FREE_PROVIDER,
+    )
+    other = run(registry_repo.get_registry_record(db_session, c))
+    assert other is not None
+    assert other.email_domain_root_count is None
+
+
+def test_get_or_create_domain(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    first = run(domains_repo.get_or_create_domain(db_session, "https://www.Empresa.Example/x"))
+    assert first.fqdn == "empresa.example"
+    assert first.registrable_domain == "empresa.example"
+    assert first.dns_status == DnsStatus.NOT_CHECKED
+    again = run(domains_repo.get_or_create_domain(db_session, "empresa.example"))
+    assert again.id == first.id
+    sub = run(domains_repo.get_or_create_domain(db_session, "loja.empresa.example"))
+    assert (sub.fqdn, sub.registrable_domain) == ("loja.empresa.example", "empresa.example")
+    found = run(domains_repo.get_domain_by_fqdn(db_session, "empresa.example"))
+    assert found is not None
+    assert found.id == first.id
+    assert run(domains_repo.get_domain_by_fqdn(db_session, "outro.example")) is None
+    with pytest.raises(ValueError, match="invalid fqdn"):
+        run(domains_repo.get_or_create_domain(db_session, "localhost"))
+
+
+def test_atualizacoes_de_dominio(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    s = db_session
+    dom = run(domains_repo.get_or_create_domain(s, "empresa.example"))
+
+    def read() -> DomainRow:
+        row = run(domains_repo.get_domain_by_fqdn(s, "empresa.example"))
+        assert row is not None
+        return cast(DomainRow, row)
+
+    run(domains_repo.set_dns_result(s, dom.id, mx_status=MxStatus.HAS_MX, now=TEST_NOW))
+    row = read()
+    assert (row.mx_status, row.dns_status, row.checked_at) == (
+        MxStatus.HAS_MX,
+        DnsStatus.NOT_CHECKED,
+        TEST_NOW,
+    )
+    later = TEST_NOW.replace(hour=15)
+    run(domains_repo.set_dns_result(s, dom.id, dns_status=DnsStatus.RESOLVES, now=later))
+    row = read()
+    assert (row.mx_status, row.dns_status, row.checked_at) == (
+        MxStatus.HAS_MX,
+        DnsStatus.RESOLVES,
+        later,
+    )
+    run(domains_repo.set_catch_all(s, dom.id, True))
+    assert read().catch_all is True
+    run(domains_repo.set_catch_all(s, dom.id, None))
+    assert read().catch_all is None
+    assert read().needs_js is False
+    run(domains_repo.mark_needs_js(s, dom.id))
+    assert read().needs_js is True
+    assert read().crawled_at is None
+    run(domains_repo.mark_crawled(s, dom.id, now=TEST_NOW))
+    assert read().crawled_at == TEST_NOW

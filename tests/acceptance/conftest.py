@@ -12,10 +12,14 @@ from pytest_bdd import given, parsers, then, when
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.core.normalize import normalize_cnpj
-from app.domain.enums import CompanyDomainState, Eligibility
+from app.core.normalize import cnpj_is_head, is_free_email_domain, normalize_cnpj
+from app.domain.enums import CompanyDomainState, Eligibility, EmailDomainKind, RegistryStatus
 from app.repositories import companies as companies_repo
+from app.repositories import domains as domains_repo
+from app.repositories import registry as registry_repo
 from app.repositories.models import CompanyRow
+from app.repositories.types import RegistryRecordUpsert
+from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
 
@@ -85,26 +89,74 @@ def _given_4(
     _register(ctx, nome, make_company(name=nome, cnpj=cnpj))
 
 
+REGISTRY_SNAPSHOT = "2026-11"
+
+
+def _registry_record(
+    ctx: ScenarioState,
+    nome: str,
+    run: Callable[..., Any],
+    session: AsyncSession,
+    *,
+    status: RegistryStatus = RegistryStatus.ACTIVE,
+    email_domain: str | None = None,
+) -> None:
+    """Grava (ou regrava) o `registry_records` da empresa, no snapshot fixo dos cenários."""
+    cnpj = ctx.cnpjs[nome]
+    current = run(registry_repo.get_registry_record(session, cnpj))
+    keep = email_domain is None and current is not None
+    domain = current.email_domain if keep and current else email_domain
+    kind = current.email_domain_kind if keep and current else None
+    if email_domain is not None:
+        kind = (
+            EmailDomainKind.FREE_PROVIDER
+            if is_free_email_domain(email_domain)
+            else EmailDomainKind.CORPORATE
+        )
+    record = RegistryRecordUpsert(
+        cnpj=cnpj,
+        status=status,
+        status_date=None,
+        is_head=cnpj_is_head(cnpj),
+        legal_nature_code=None,
+        cnae_main=None,
+        email_domain=domain,
+        email_domain_kind=kind,
+        snapshot=REGISTRY_SNAPSHOT,
+    )
+    run(registry_repo.bulk_upsert_registry_records(session, [record], now=TEST_NOW))
+    eligibility = (
+        Eligibility.ELIGIBLE if status == RegistryStatus.ACTIVE else Eligibility.INELIGIBLE
+    )
+    run(companies_repo.set_eligibility(session, ctx.companies[nome], eligibility, now=TEST_NOW))
+
+
 @given(parsers.parse('a empresa "{nome}" está ativa no cadastro'))
-def _given_5(nome: str) -> None:
-    raise NotImplementedError('F0-25: a empresa "{nome}" está ativa no cadastro')
+def _given_5(
+    nome: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    _registry_record(ctx, nome, run, db_session)
 
 
 @given(parsers.parse('a empresa "{nome}" está com situação {status} no cadastro'))
-def _given_6(nome: str, status: str) -> None:
-    raise NotImplementedError('F0-25: a empresa "{nome}" está com situação {status} no cadastro')
+def _given_6(
+    nome: str, status: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    _registry_record(ctx, nome, run, db_session, status=RegistryStatus(status))
 
 
 @given(parsers.parse('o cadastro informa o domínio de e-mail "{fqdn}" para a empresa "{nome}"'))
-def _given_7(fqdn: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-25: o cadastro informa o domínio de e-mail "{fqdn}" para a empresa "{nome}"'
-    )
+def _given_7(
+    fqdn: str, nome: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    current = run(registry_repo.get_registry_record(db_session, ctx.cnpjs[nome]))
+    status = current.status if current is not None else RegistryStatus.ACTIVE
+    _registry_record(ctx, nome, run, db_session, status=status, email_domain=fqdn)
 
 
 @given(parsers.parse('o domínio "{fqdn}" cadastrado'))
-def _given_8(fqdn: str) -> None:
-    raise NotImplementedError('F0-25: o domínio "{fqdn}" cadastrado')
+def _given_8(fqdn: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    run(domains_repo.get_or_create_domain(db_session, fqdn))
 
 
 @given(parsers.parse('o candidato "{fqdn}" de origem {source} para a empresa "{nome}"'))
