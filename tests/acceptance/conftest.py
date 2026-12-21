@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,7 +16,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.core.normalize import cnpj_is_head, is_free_email_domain, normalize_cnpj
+from app.core.errors import AppError, PermanentError
+from app.core.normalize import (
+    cnpj_is_head,
+    is_free_email_domain,
+    normalize_cnpj,
+    normalize_email,
+)
 from app.domain.enums import (
     CompanyDomainState,
     ContactOrigin,
@@ -25,16 +32,21 @@ from app.domain.enums import (
     DomainLinkStatus,
     DomainSource,
     Eligibility,
+    EmailCheckStatus,
     EmailDomainKind,
+    FetchStatus,
     ImportKind,
     JobItemStatus,
     JobStatus,
+    MatchDecision,
     RegistryStatus,
     SharedReason,
     Step,
+    StepOutcome,
     SuppressionReason,
 )
-from app.domain.models import JobOptions
+from app.domain.models import JobOptions, SearchResult, StepContext, StepResult
+from app.providers.fakes import FakeStepHandler
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
@@ -44,7 +56,13 @@ from app.repositories import job_items as items_repo
 from app.repositories import jobs as jobs_repo
 from app.repositories import registry as registry_repo
 from app.repositories import suppression as suppression_repo
-from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow, JobItemRow
+from app.repositories.models import (
+    CompanyDomainRow,
+    CompanyRow,
+    ContactRow,
+    JobItemRow,
+    ProviderUsageRow,
+)
 from app.repositories.types import (
     ContactUpsert,
     JobCreate,
@@ -52,10 +70,20 @@ from app.repositories.types import (
     LinkProposal,
     RegistryRecordUpsert,
 )
-from tests.conftest import TEST_NOW
+from tests.conftest import TEST_NOW, Fakes
 from tests.fixtures.cnpj import CnpjFactory
 
+FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 TEST_PEPPER = b"pepper-de-teste"
+
+
+def stub_handler(step: Step, handlers: dict[Step, Any]) -> FakeStepHandler:
+    """Troca `handlers[step]` por um `FakeStepHandler` (reaproveita o já trocado)."""
+    current = handlers[step]
+    if not isinstance(current, FakeStepHandler):
+        current = FakeStepHandler(step)
+        handlers[step] = current
+    return current
 
 
 @dataclass
@@ -364,18 +392,19 @@ def _given_15(valor: str, fqdn: str, db_session: AsyncSession, run: Callable[...
 
 
 @given(parsers.parse('o valor "{valor}" está na lista de supressão'))
-def _given_16(valor: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
-    # F0-42: completar com fakes.suppression
+def _given_16(valor: str, fakes: Fakes, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    contact_type = contact_type_of(valor)
     run(
         suppression_repo.add_suppression(
             db_session,
-            contact_type=contact_type_of(valor),
+            contact_type=contact_type,
             normalized_value=valor,
             reason=SuppressionReason.OPPOSITION,
             pepper=TEST_PEPPER,
             now=TEST_NOW,
         )
     )
+    fakes.suppression.suppress(contact_type, valor)
 
 
 def ensure_import(
@@ -514,8 +543,8 @@ def _given_22(
 
 
 @given(parsers.parse('o orçamento disponível é de "{valor}" dólares'))
-def _given_23(valor: str) -> None:
-    raise NotImplementedError('F0-42: o orçamento disponível é de "{valor}" dólares')
+def _given_23(valor: str, fakes: Fakes) -> None:
+    fakes.budget.set_limit(Decimal(valor))
 
 
 @given(parsers.parse('o relógio marca "{iso}"'))
@@ -534,59 +563,70 @@ def _given_26(clock: FrozenClock, n: int) -> None:
 
 
 @given(parsers.parse('a página "{url}" responde com o arquivo "{caminho}"'))
-def _given_27(url: str, caminho: str) -> None:
-    raise NotImplementedError('F0-42: a página "{url}" responde com o arquivo "{caminho}"')
+def _given_27(url: str, caminho: str, fakes: Fakes) -> None:
+    html = (FIXTURES_DIR / caminho).read_text(encoding="utf-8")
+    fakes.fetcher.add_html(url, html)
 
 
 @given(parsers.parse('a página "{url}" responde com o HTML:'))
-def _given_28(url: str, docstring: str) -> None:
-    raise NotImplementedError('F0-42: a página "{url}" responde com o HTML:')
+def _given_28(url: str, docstring: str, fakes: Fakes) -> None:
+    fakes.fetcher.add_html(url, docstring)
 
 
 @given(parsers.parse('a página "{url}" responde com o status {fetch_status}'))
-def _given_29(url: str, fetch_status: str) -> None:
-    raise NotImplementedError('F0-42: a página "{url}" responde com o status {fetch_status}')
+def _given_29(url: str, fetch_status: str, fakes: Fakes) -> None:
+    fakes.fetcher.add_status(url, FetchStatus[fetch_status])
 
 
 @given(parsers.parse('o DNS resolve "{fqdn}"'))
-def _given_30(fqdn: str) -> None:
-    raise NotImplementedError('F0-42: o DNS resolve "{fqdn}"')
+def _given_30(fqdn: str, fakes: Fakes) -> None:
+    fakes.dns.add_host(fqdn)
 
 
 @given(parsers.parse('o domínio "{fqdn}" tem MX'))
-def _given_31(fqdn: str) -> None:
-    raise NotImplementedError('F0-42: o domínio "{fqdn}" tem MX')
+def _given_31(fqdn: str, fakes: Fakes) -> None:
+    fakes.dns.add_mx(fqdn)
 
 
 @given(parsers.parse('a busca por "{trecho}" devolve os resultados:'))
-def _given_32(trecho: str, datatable: list[list[str]]) -> None:
-    raise NotImplementedError('F0-42: a busca por "{trecho}" devolve os resultados:')
+def _given_32(trecho: str, datatable: list[list[str]], fakes: Fakes) -> None:
+    header, *rows = datatable
+    results = [
+        SearchResult(position=i, **dict(zip(header, row, strict=True)))
+        for i, row in enumerate(rows, start=1)
+    ]
+    fakes.search.add_results(trecho, results)
 
 
 @given(parsers.parse('o matcher decide {decision} para "{fqdn}"'))
-def _given_33(decision: str, fqdn: str) -> None:
-    raise NotImplementedError('F0-42: o matcher decide {decision} para "{fqdn}"')
+def _given_33(decision: str, fqdn: str, fakes: Fakes) -> None:
+    fakes.matcher.set_decision(fqdn, MatchDecision[decision])
 
 
 @given(parsers.parse('o verificador responde {status} para "{email}"'))
-def _given_34(status: str, email: str) -> None:
-    raise NotImplementedError('F0-42: o verificador responde {status} para "{email}"')
+def _given_34(status: str, email: str, fakes: Fakes) -> None:
+    normalized = normalize_email(email)
+    assert normalized is not None
+    fakes.email_verifier.set_status(normalized, EmailCheckStatus[status])
 
 
 @given(
     parsers.parse('a etapa {step} falha com o erro definitivo "{codigo}" para a empresa "{nome}"')
 )
-def _given_35(step: str, codigo: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-42: a etapa {step} falha com o erro definitivo "{codigo}" para a empresa "{nome}"'
-    )
+def _given_35(
+    step: str, codigo: str, nome: str, ctx: ScenarioState, handlers: dict[Step, Any]
+) -> None:
+    stub = stub_handler(Step[step], handlers)
+    stub.set_error(PermanentError("", error_code=codigo), company_id=ctx.companies[nome])
 
 
 @given(parsers.parse('a etapa {step} devolve SKIPPED propondo {proximo} para a empresa "{nome}"'))
-def _given_36(step: str, proximo: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-42: a etapa {step} devolve SKIPPED propondo {proximo} para a empresa "{nome}"'
-    )
+def _given_36(
+    step: str, proximo: str, nome: str, ctx: ScenarioState, handlers: dict[Step, Any]
+) -> None:
+    stub = stub_handler(Step[step], handlers)
+    result = StepResult(outcome=StepOutcome.SKIPPED, next_step=Step[proximo])
+    stub.set_result(result, company_id=ctx.companies[nome])
 
 
 @given(parsers.parse("o worker já processou a fila até esvaziar"))
@@ -595,8 +635,46 @@ def _given_37() -> None:
 
 
 @when(parsers.parse('a etapa {step} roda para a empresa "{nome}"'))
-def _when_38(step: str, nome: str) -> None:
-    raise NotImplementedError('F0-42: a etapa {step} roda para a empresa "{nome}"')
+def _when_38(
+    step: str,
+    nome: str,
+    ctx: ScenarioState,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    if ctx.job_id is None:
+        create_scenario_job(ctx, db_session, run, clock.now(), options=JobOptions())
+    # D4: claim_items só entrega item de job RUNNING; create_job cria QUEUED.
+    run(
+        jobs_repo.set_job_status(
+            db_session,
+            ctx.job_id,
+            JobStatus.RUNNING,
+            now=clock.now(),
+            expected={JobStatus.QUEUED},
+        )
+    )
+    company_id = ctx.companies[nome]
+    run(items_repo.enqueue_items(db_session, ctx.job_id, [company_id], Step[step], now=clock.now()))
+    claimed = run(items_repo.claim_items(db_session, now=clock.now(), limit=1, job_id=ctx.job_id))
+    assert [(c.company_id, c.step) for c in claimed] == [(company_id, Step[step])]
+    item = claimed[0]
+    context = StepContext(
+        job_id=item.job_id,
+        job_item_id=item.id,
+        company_id=item.company_id,
+        step=item.step,
+        options=item.options,
+        attempt=1,
+    )
+    ctx.result = None
+    ctx.error = None
+    try:
+        ctx.result = run(handlers[Step[step]].handle(context))
+    except AppError as error:
+        ctx.error = error
 
 
 @when(parsers.parse("o worker processa a fila até esvaziar"))
@@ -605,40 +683,49 @@ def _when_39() -> None:
 
 
 @then(parsers.parse("nenhuma chamada paga foi registrada"))
-def _then_40() -> None:
-    raise NotImplementedError("F0-42: nenhuma chamada paga foi registrada")
+def _then_40(fakes: Fakes, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    assert fakes.search.calls == []
+    assert fakes.matcher.calls == []
+    assert fakes.email_verifier.calls == []
+    assert fakes.budget.charges == []
+    run(db_session.flush())
+    total = run(db_session.scalar(select(func.count()).select_from(ProviderUsageRow)))
+    assert total == 0
 
 
 @then(parsers.parse('foram registradas {n:d} chamadas de "{operacao}" ao provedor "{provedor}"'))
-def _then_41(n: int, operacao: str, provedor: str) -> None:
-    raise NotImplementedError(
-        'F0-42: foram registradas {n:d} chamadas de "{operacao}" ao provedor "{provedor}"'
-    )
+def _then_41(n: int, operacao: str, provedor: str, fakes: Fakes) -> None:
+    found = [c for c in fakes.budget.charges if (c.provider, c.operation) == (provedor, operacao)]
+    assert len(found) == n
 
 
 @then(parsers.parse("o resultado da etapa é {outcome}"))
-def _then_42(outcome: str) -> None:
-    raise NotImplementedError("F0-42: o resultado da etapa é {outcome}")
+def _then_42(outcome: str, ctx: ScenarioState) -> None:
+    assert ctx.result is not None
+    assert ctx.result.outcome == StepOutcome[outcome]
 
 
 @then(parsers.parse("a próxima etapa proposta é {step}"))
-def _then_43(step: str) -> None:
-    raise NotImplementedError("F0-42: a próxima etapa proposta é {step}")
+def _then_43(step: str, ctx: ScenarioState) -> None:
+    assert ctx.result is not None
+    assert ctx.result.next_step == Step[step]
 
 
 @then(parsers.parse("nenhuma próxima etapa é proposta"))
-def _then_44() -> None:
-    raise NotImplementedError("F0-42: nenhuma próxima etapa é proposta")
+def _then_44(ctx: ScenarioState) -> None:
+    assert ctx.result is not None
+    assert ctx.result.next_step is None
 
 
 @then(parsers.parse('a etapa falha com o erro "{codigo}"'))
-def _then_45(codigo: str) -> None:
-    raise NotImplementedError('F0-42: a etapa falha com o erro "{codigo}"')
+def _then_45(codigo: str, ctx: ScenarioState) -> None:
+    assert ctx.error is not None
+    assert ctx.error.code == codigo
 
 
 @then(parsers.parse("a etapa não falha"))
-def _then_46() -> None:
-    raise NotImplementedError("F0-42: a etapa não falha")
+def _then_46(ctx: ScenarioState) -> None:
+    assert ctx.error is None
 
 
 @then(parsers.parse('o estado de domínio da empresa "{nome}" é {estado}'))
@@ -855,5 +942,5 @@ def _then_65(log_lines: list[str], texto: str) -> None:
 
 
 @then(parsers.parse('a página "{url}" foi buscada {n:d} vezes'))
-def _then_66(url: str, n: int) -> None:
-    raise NotImplementedError('F0-42: a página "{url}" foi buscada {n:d} vezes')
+def _then_66(url: str, n: int, fakes: Fakes) -> None:
+    assert fakes.fetcher.calls.count(url) == n
