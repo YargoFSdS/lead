@@ -46,6 +46,7 @@ from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
 from app.repositories import registry as registry_repo
+from app.repositories import suppression as suppression_repo
 from app.repositories.models import (
     CompanyDomainEvidenceRow,
     CompanyDomainRow,
@@ -1281,3 +1282,177 @@ def test_list_contacts_for_validation(
         (ContactType.EMAIL, "z@empresa.example"),
         (ContactType.PHONE, _PHONE),
     ]
+
+
+def _suppress(
+    run: Callable[..., Any],
+    s: AsyncSession,
+    value: str = _EMAIL,
+    contact_type: ContactType = ContactType.EMAIL,
+    reason: SuppressionReason = SuppressionReason.OPPOSITION,
+    now: datetime = TEST_NOW,
+) -> Any:
+    return run(
+        suppression_repo.add_suppression(
+            s,
+            contact_type=contact_type,
+            normalized_value=value,
+            reason=reason,
+            pepper=PEPPER,
+            now=now,
+        )
+    )
+
+
+def _site_evidence(
+    run: Callable[..., Any], s: AsyncSession, excerpt: str
+) -> tuple[uuid.UUID, uuid.UUID]:
+    did = run(domains_repo.get_or_create_domain(s, "empresa.example")).id
+    ev = run(evidence_repo.add_evidence(s, _evidence_at(did, None, TEST_NOW, excerpt)))
+    return did, ev
+
+
+def _evidence_row(run: Callable[..., Any], s: AsyncSession, ev: uuid.UUID) -> EvidenceRow | None:
+    return cast(
+        "EvidenceRow | None",
+        run(
+            s.execute(
+                select(EvidenceRow)
+                .where(EvidenceRow.id == ev)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none(),
+    )
+
+
+def test_add_suppression_apaga_contato_e_evidencia_exclusiva(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    did, ev = _site_evidence(run, db_session, f"fale com {_EMAIL}")
+    _upsert(run, db_session, _contact(origin=ContactOrigin.SITE, domain_id=did, evidence_id=ev))
+    out = _suppress(run, db_session)
+    assert (out.created, out.contacts_deleted, out.evidence_deleted, out.evidence_redacted) == (
+        True,
+        1,
+        1,
+        0,
+    )
+    assert _evidence_row(run, db_session, ev) is None
+
+
+def test_add_suppression_redige_evidencia_usada_por_outro_contato(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    did, ev = _site_evidence(
+        run, db_session, "fale com CONTATO@Empresa.example ou vendas@x.example"
+    )
+    site = {"origin": ContactOrigin.SITE, "domain_id": did, "evidence_id": ev}
+    _upsert(run, db_session, _contact(**site))
+    _upsert(run, db_session, _contact(normalized_value="vendas@x.example", **site))
+    before = _evidence_row(run, db_session, ev)
+    assert before is not None
+    old_hash = before.content_hash
+    out = _suppress(run, db_session)
+    assert (out.contacts_deleted, out.evidence_deleted, out.evidence_redacted) == (1, 0, 1)
+    row = _evidence_row(run, db_session, ev)
+    assert row is not None
+    assert row.excerpt == "fale com [suprimido] ou vendas@x.example"
+    expected = hashlib.sha256(
+        f"{row.kind.value}|{row.source_url}|{row.excerpt}".encode()
+    ).hexdigest()
+    assert row.content_hash == expected != old_hash
+
+
+def test_add_suppression_redige_evidencia_usada_por_vinculo(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    did, ev = _site_evidence(run, db_session, f"email {_EMAIL}")
+    _upsert(run, db_session, _contact(origin=ContactOrigin.SITE, domain_id=did, evidence_id=ev))
+    link = run(
+        links_repo.propose_link(
+            db_session,
+            LinkProposal(
+                company_id=company,
+                domain_id=did,
+                kind=DomainLinkKind.WEBSITE,
+                source=DomainSource.INFORMED,
+            ),
+            now=TEST_NOW,
+        )
+    )
+    run(links_repo.attach_evidence(db_session, link, [ev]))
+    out = _suppress(run, db_session)
+    assert (out.evidence_deleted, out.evidence_redacted) == (0, 1)
+    row = _evidence_row(run, db_session, ev)
+    assert row is not None
+    assert row.excerpt == "email [suprimido]"
+
+
+def test_add_suppression_redige_telefone_com_mascara(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    phone = "+5521999998888"
+    did, ev = _site_evidence(
+        run, db_session, "ligue (21) 99999-8888, +55 21 99999-8888 ou 21 3000-0000"
+    )
+    site = {"origin": ContactOrigin.SITE, "domain_id": did, "evidence_id": ev}
+    _upsert(
+        run,
+        db_session,
+        _contact(type=ContactType.PHONE, normalized_value=phone, **site),
+    )
+    _upsert(run, db_session, _contact(normalized_value="vendas@x.example", **site))
+    out = _suppress(run, db_session, phone, ContactType.PHONE)
+    assert (out.contacts_deleted, out.evidence_redacted) == (1, 1)
+    row = _evidence_row(run, db_session, ev)
+    assert row is not None
+    assert row.excerpt == "ligue [suprimido], [suprimido] ou 21 3000-0000"
+    assert company
+
+
+def test_add_suppression_apaga_verificacao(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    now = TEST_NOW
+    _put_check(run, db_session, _check(), now)
+    out = _suppress(run, db_session)
+    assert out.checks_deleted == 1
+    count = run(db_session.scalar(select(func.count()).select_from(ContactCheckRow)))
+    assert count == 0
+
+
+def test_add_suppression_apaga_contato_do_cadastro(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    _upsert(run, db_session, _contact(origin=ContactOrigin.REGISTRY, company_id=company))
+    out = _suppress(run, db_session)
+    assert out.contacts_deleted == 1
+
+
+def test_add_suppression_segunda_chamada_mantem_original(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    _suppress(run, db_session, reason=SuppressionReason.OPPOSITION)
+    later = TEST_NOW + timedelta(days=1)
+    out = _suppress(run, db_session, reason=SuppressionReason.BLOCK, now=later)
+    assert out.created is False
+    row = run(db_session.execute(select(SuppressionRow))).scalar_one()
+    assert (row.reason, row.created_at) == (SuppressionReason.OPPOSITION, TEST_NOW)
+
+
+def test_suppressed_hashes_devolve_so_os_presentes(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    _suppress(run, db_session)
+    present = value_hash(_EMAIL, PEPPER)
+    absent = value_hash("outro@empresa.example", PEPPER)
+    assert run(
+        suppression_repo.suppressed_hashes(db_session, ContactType.EMAIL, [present, absent])
+    ) == {present}
+    assert (
+        run(suppression_repo.suppressed_hashes(db_session, ContactType.PHONE, [present])) == set()
+    )
+    assert run(suppression_repo.suppressed_hashes(db_session, ContactType.EMAIL, [])) == set()

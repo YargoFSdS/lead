@@ -26,12 +26,14 @@ from app.domain.enums import (
     EmailDomainKind,
     RegistryStatus,
     SharedReason,
+    SuppressionReason,
 )
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import registry as registry_repo
+from app.repositories import suppression as suppression_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow
 from app.repositories.types import (
     ContactUpsert,
@@ -345,8 +347,18 @@ def _given_15(valor: str, fqdn: str, db_session: AsyncSession, run: Callable[...
 
 
 @given(parsers.parse('o valor "{valor}" está na lista de supressão'))
-def _given_16(valor: str) -> None:
-    raise NotImplementedError('F0-30: o valor "{valor}" está na lista de supressão')
+def _given_16(valor: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    # F0-42: completar com fakes.suppression
+    run(
+        suppression_repo.add_suppression(
+            db_session,
+            contact_type=contact_type_of(valor),
+            normalized_value=valor,
+            reason=SuppressionReason.OPPOSITION,
+            pepper=TEST_PEPPER,
+            now=TEST_NOW,
+        )
+    )
 
 
 @given(parsers.parse("um job com as opções pagas desligadas"))

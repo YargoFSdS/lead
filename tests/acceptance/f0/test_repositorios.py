@@ -21,6 +21,7 @@ from app.domain.enums import (
     EvidenceKind,
     EvidenceSourceType,
     ImportKind,
+    SuppressionReason,
 )
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
@@ -28,17 +29,20 @@ from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
-from app.repositories.models import CompanyRow, ContactRow, ImportRow
+from app.repositories import suppression as suppression_repo
+from app.repositories.models import CompanyRow, ContactRow, ImportRow, SuppressionRow
 from app.repositories.types import CompanyUpsert, ContactCheckUpsert, EvidenceCreate
 from tests.acceptance.conftest import (
     TEST_PEPPER,
     ScenarioState,
+    contact_type_of,
     decide_for,
     propose_candidate,
     save_company_contact,
     save_site_contact,
     website_link,
 )
+from tests.conftest import TEST_NOW
 
 scenarios("f0/repositorios.feature")
 
@@ -266,35 +270,49 @@ def _then_13(email: str, status: str, db_session: AsyncSession, run: Callable[..
 
 
 @when(parsers.parse('o contato "{valor}" é gravado como importado para a empresa "{nome}"'))
-def _when_14(valor: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-30: o contato "{valor}" é gravado como importado para a empresa "{nome}"'
-    )
+def _when_14(
+    valor: str, nome: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    ctx.result = save_company_contact(ctx, valor, nome, ContactOrigin.IMPORT, db_session, run)
 
 
 @then(parsers.parse("a gravação do contato é recusada por supressão"))
-def _then_15() -> None:
-    raise NotImplementedError("F0-30: a gravação do contato é recusada por supressão")
+def _then_15(ctx: ScenarioState) -> None:
+    assert ctx.result is None
 
 
 @when(parsers.parse('o valor "{valor}" é suprimido por {motivo}'))
-def _when_16(valor: str, motivo: str) -> None:
-    raise NotImplementedError('F0-30: o valor "{valor}" é suprimido por {motivo}')
+def _when_16(valor: str, motivo: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    run(
+        suppression_repo.add_suppression(
+            db_session,
+            contact_type=contact_type_of(valor),
+            normalized_value=valor,
+            reason=SuppressionReason(motivo),
+            pepper=TEST_PEPPER,
+            now=TEST_NOW,
+        )
+    )
 
 
 @then(parsers.parse("a lista de supressão tem {n:d} registro"))
-def _then_17(n: int) -> None:
-    raise NotImplementedError("F0-30: a lista de supressão tem {n:d} registro")
+def _then_17(n: int, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    assert run(db_session.scalar(select(func.count()).select_from(SuppressionRow))) == n
 
 
 @then(parsers.parse('nenhuma coluna da lista de supressão contém "{valor}"'))
-def _then_18(valor: str) -> None:
-    raise NotImplementedError('F0-30: nenhuma coluna da lista de supressão contém "{valor}"')
+def _then_18(valor: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    rows = run(db_session.execute(select(SuppressionRow))).scalars().all()
+    assert rows
+    for row in rows:
+        columns = (row.type, row.value_hash, row.reason, row.created_at)
+        assert all(valor.lower() not in str(c).lower() for c in columns)
 
 
 @then(parsers.parse("o motivo registrado para o valor suprimido é {motivo}"))
-def _then_19(motivo: str) -> None:
-    raise NotImplementedError("F0-30: o motivo registrado para o valor suprimido é {motivo}")
+def _then_19(motivo: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    row = run(db_session.execute(select(SuppressionRow))).scalar_one()
+    assert row.reason == SuppressionReason(motivo)
 
 
 @when(parsers.parse('o contato "{valor}" é gravado como do cadastro para a empresa "{nome}"'))
