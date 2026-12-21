@@ -1,0 +1,376 @@
+"""Steps compartilhados (spec 00, §9.2); cada um levanta NotImplementedError até a tarefa citada."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+from pytest_bdd import given, parsers, then, when
+
+
+@dataclass
+class ScenarioState:
+    """Estado mutável de um cenário (campos de §9.2)."""
+
+    companies: dict[str, Any] = field(default_factory=dict)
+    cnpjs: dict[str, str] = field(default_factory=dict)
+    import_id: Any = None
+    job_id: Any = None
+    result: Any = None
+    error: Any = None
+    processed: int | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@pytest.fixture
+def ctx() -> ScenarioState:
+    return ScenarioState()
+
+
+@given(parsers.parse('a empresa "{nome}" com CNPJ "{cnpj}"'))
+def _given_1(nome: str, cnpj: str) -> None:
+    raise NotImplementedError('F0-24: a empresa "{nome}" com CNPJ "{cnpj}"')
+
+
+@given(parsers.parse('a empresa "{nome}" com um CNPJ válido'))
+def _given_2(nome: str) -> None:
+    raise NotImplementedError('F0-24: a empresa "{nome}" com um CNPJ válido')
+
+
+@given(parsers.parse('a empresa "{nome}" com um CNPJ alfanumérico válido'))
+def _given_3(nome: str) -> None:
+    raise NotImplementedError('F0-24: a empresa "{nome}" com um CNPJ alfanumérico válido')
+
+
+@given(parsers.parse('a filial "{nome}" da mesma raiz de "{matriz}"'))
+def _given_4(nome: str, matriz: str) -> None:
+    raise NotImplementedError('F0-24: a filial "{nome}" da mesma raiz de "{matriz}"')
+
+
+@given(parsers.parse('a empresa "{nome}" está ativa no cadastro'))
+def _given_5(nome: str) -> None:
+    raise NotImplementedError('F0-25: a empresa "{nome}" está ativa no cadastro')
+
+
+@given(parsers.parse('a empresa "{nome}" está com situação {status} no cadastro'))
+def _given_6(nome: str, status: str) -> None:
+    raise NotImplementedError('F0-25: a empresa "{nome}" está com situação {status} no cadastro')
+
+
+@given(parsers.parse('o cadastro informa o domínio de e-mail "{fqdn}" para a empresa "{nome}"'))
+def _given_7(fqdn: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-25: o cadastro informa o domínio de e-mail "{fqdn}" para a empresa "{nome}"'
+    )
+
+
+@given(parsers.parse('o domínio "{fqdn}" cadastrado'))
+def _given_8(fqdn: str) -> None:
+    raise NotImplementedError('F0-25: o domínio "{fqdn}" cadastrado')
+
+
+@given(parsers.parse('o candidato "{fqdn}" de origem {source} para a empresa "{nome}"'))
+def _given_9(fqdn: str, source: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-27: o candidato "{fqdn}" de origem {source} para a empresa "{nome}"'
+    )
+
+
+@given(parsers.parse('o domínio "{fqdn}" confirmado para a empresa "{nome}"'))
+def _given_10(fqdn: str, nome: str) -> None:
+    raise NotImplementedError('F0-28: o domínio "{fqdn}" confirmado para a empresa "{nome}"')
+
+
+@given(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}'))
+def _given_11(nome: str, fqdn: str, status: str, decided_by: str) -> None:
+    raise NotImplementedError(
+        'F0-28: o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}'
+    )
+
+
+@given(parsers.parse('o domínio "{fqdn}" é compartilhado'))
+def _given_12(fqdn: str) -> None:
+    raise NotImplementedError('F0-28: o domínio "{fqdn}" é compartilhado')
+
+
+@given(parsers.parse('o contato "{valor}" importado para a empresa "{nome}"'))
+def _given_13(valor: str, nome: str) -> None:
+    raise NotImplementedError('F0-29: o contato "{valor}" importado para a empresa "{nome}"')
+
+
+@given(parsers.parse('o contato "{valor}" do cadastro para a empresa "{nome}"'))
+def _given_14(valor: str, nome: str) -> None:
+    raise NotImplementedError('F0-29: o contato "{valor}" do cadastro para a empresa "{nome}"')
+
+
+@given(parsers.parse('o contato "{valor}" publicado no domínio "{fqdn}"'))
+def _given_15(valor: str, fqdn: str) -> None:
+    raise NotImplementedError('F0-29: o contato "{valor}" publicado no domínio "{fqdn}"')
+
+
+@given(parsers.parse('o valor "{valor}" está na lista de supressão'))
+def _given_16(valor: str) -> None:
+    raise NotImplementedError('F0-30: o valor "{valor}" está na lista de supressão')
+
+
+@given(parsers.parse("um job com as opções pagas desligadas"))
+def _given_17() -> None:
+    raise NotImplementedError("F0-31: um job com as opções pagas desligadas")
+
+
+@given(parsers.parse("um job com busca, IA e verificação de e-mail ligadas"))
+def _given_18() -> None:
+    raise NotImplementedError("F0-31: um job com busca, IA e verificação de e-mail ligadas")
+
+
+@given(parsers.parse('um job com orçamento de "{valor}" dólares'))
+def _given_19(valor: str) -> None:
+    raise NotImplementedError('F0-31: um job com orçamento de "{valor}" dólares')
+
+
+@given(parsers.parse("o job está {status}"))
+def _given_20(status: str) -> None:
+    raise NotImplementedError("F0-31: o job está {status}")
+
+
+@given(parsers.parse('o item {step} da empresa "{nome}" está pendente'))
+def _given_21(step: str, nome: str) -> None:
+    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" está pendente')
+
+
+@given(parsers.parse('o item {step} da empresa "{nome}" foi reservado com posse de {n:d} segundos'))
+def _given_22(step: str, nome: str, n: int) -> None:
+    raise NotImplementedError(
+        'F0-33: o item {step} da empresa "{nome}" foi reservado com posse de {n:d} segundos'
+    )
+
+
+@given(parsers.parse('o orçamento disponível é de "{valor}" dólares'))
+def _given_23(valor: str) -> None:
+    raise NotImplementedError('F0-42: o orçamento disponível é de "{valor}" dólares')
+
+
+@given(parsers.parse('o relógio marca "{iso}"'))
+def _given_24(iso: str) -> None:
+    raise NotImplementedError('F0-12: o relógio marca "{iso}"')
+
+
+@given(parsers.parse("passam {n:d} dias"))
+def _given_25(n: int) -> None:
+    raise NotImplementedError("F0-12: passam {n:d} dias")
+
+
+@given(parsers.parse("passam {n:d} segundos"))
+def _given_26(n: int) -> None:
+    raise NotImplementedError("F0-12: passam {n:d} segundos")
+
+
+@given(parsers.parse('a página "{url}" responde com o arquivo "{caminho}"'))
+def _given_27(url: str, caminho: str) -> None:
+    raise NotImplementedError('F0-42: a página "{url}" responde com o arquivo "{caminho}"')
+
+
+@given(parsers.parse('a página "{url}" responde com o HTML:'))
+def _given_28(url: str, docstring: str) -> None:
+    raise NotImplementedError('F0-42: a página "{url}" responde com o HTML:')
+
+
+@given(parsers.parse('a página "{url}" responde com o status {fetch_status}'))
+def _given_29(url: str, fetch_status: str) -> None:
+    raise NotImplementedError('F0-42: a página "{url}" responde com o status {fetch_status}')
+
+
+@given(parsers.parse('o DNS resolve "{fqdn}"'))
+def _given_30(fqdn: str) -> None:
+    raise NotImplementedError('F0-42: o DNS resolve "{fqdn}"')
+
+
+@given(parsers.parse('o domínio "{fqdn}" tem MX'))
+def _given_31(fqdn: str) -> None:
+    raise NotImplementedError('F0-42: o domínio "{fqdn}" tem MX')
+
+
+@given(parsers.parse('a busca por "{trecho}" devolve os resultados:'))
+def _given_32(trecho: str, datatable: list[list[str]]) -> None:
+    raise NotImplementedError('F0-42: a busca por "{trecho}" devolve os resultados:')
+
+
+@given(parsers.parse('o matcher decide {decision} para "{fqdn}"'))
+def _given_33(decision: str, fqdn: str) -> None:
+    raise NotImplementedError('F0-42: o matcher decide {decision} para "{fqdn}"')
+
+
+@given(parsers.parse('o verificador responde {status} para "{email}"'))
+def _given_34(status: str, email: str) -> None:
+    raise NotImplementedError('F0-42: o verificador responde {status} para "{email}"')
+
+
+@given(
+    parsers.parse('a etapa {step} falha com o erro definitivo "{codigo}" para a empresa "{nome}"')
+)
+def _given_35(step: str, codigo: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-42: a etapa {step} falha com o erro definitivo "{codigo}" para a empresa "{nome}"'
+    )
+
+
+@given(parsers.parse('a etapa {step} devolve SKIPPED propondo {proximo} para a empresa "{nome}"'))
+def _given_36(step: str, proximo: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-42: a etapa {step} devolve SKIPPED propondo {proximo} para a empresa "{nome}"'
+    )
+
+
+@given(parsers.parse("o worker já processou a fila até esvaziar"))
+def _given_37() -> None:
+    raise NotImplementedError("F0-43: o worker já processou a fila até esvaziar")
+
+
+@when(parsers.parse('a etapa {step} roda para a empresa "{nome}"'))
+def _when_38(step: str, nome: str) -> None:
+    raise NotImplementedError('F0-42: a etapa {step} roda para a empresa "{nome}"')
+
+
+@when(parsers.parse("o worker processa a fila até esvaziar"))
+def _when_39() -> None:
+    raise NotImplementedError("F0-43: o worker processa a fila até esvaziar")
+
+
+@then(parsers.parse("nenhuma chamada paga foi registrada"))
+def _then_40() -> None:
+    raise NotImplementedError("F0-42: nenhuma chamada paga foi registrada")
+
+
+@then(parsers.parse('foram registradas {n:d} chamadas de "{operacao}" ao provedor "{provedor}"'))
+def _then_41(n: int, operacao: str, provedor: str) -> None:
+    raise NotImplementedError(
+        'F0-42: foram registradas {n:d} chamadas de "{operacao}" ao provedor "{provedor}"'
+    )
+
+
+@then(parsers.parse("o resultado da etapa é {outcome}"))
+def _then_42(outcome: str) -> None:
+    raise NotImplementedError("F0-42: o resultado da etapa é {outcome}")
+
+
+@then(parsers.parse("a próxima etapa proposta é {step}"))
+def _then_43(step: str) -> None:
+    raise NotImplementedError("F0-42: a próxima etapa proposta é {step}")
+
+
+@then(parsers.parse("nenhuma próxima etapa é proposta"))
+def _then_44() -> None:
+    raise NotImplementedError("F0-42: nenhuma próxima etapa é proposta")
+
+
+@then(parsers.parse('a etapa falha com o erro "{codigo}"'))
+def _then_45(codigo: str) -> None:
+    raise NotImplementedError('F0-42: a etapa falha com o erro "{codigo}"')
+
+
+@then(parsers.parse("a etapa não falha"))
+def _then_46() -> None:
+    raise NotImplementedError("F0-42: a etapa não falha")
+
+
+@then(parsers.parse('o estado de domínio da empresa "{nome}" é {estado}'))
+def _then_47(nome: str, estado: str) -> None:
+    raise NotImplementedError('F0-42: o estado de domínio da empresa "{nome}" é {estado}')
+
+
+@then(parsers.parse('a elegibilidade da empresa "{nome}" é {elegibilidade}'))
+def _then_48(nome: str, elegibilidade: str) -> None:
+    raise NotImplementedError('F0-42: a elegibilidade da empresa "{nome}" é {elegibilidade}')
+
+
+@then(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" fica {status}'))
+def _then_49(nome: str, fqdn: str, status: str) -> None:
+    raise NotImplementedError('F0-27: o vínculo da empresa "{nome}" com "{fqdn}" fica {status}')
+
+
+@then(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" não fica {status}'))
+def _then_50(nome: str, fqdn: str, status: str) -> None:
+    raise NotImplementedError('F0-27: o vínculo da empresa "{nome}" com "{fqdn}" não fica {status}')
+
+
+@then(parsers.parse('a empresa "{nome}" tem {n:d} vínculo com "{fqdn}"'))
+def _then_51(nome: str, n: int, fqdn: str) -> None:
+    raise NotImplementedError('F0-27: a empresa "{nome}" tem {n:d} vínculo com "{fqdn}"')
+
+
+@then(parsers.parse('a origem do vínculo da empresa "{nome}" com "{fqdn}" é {source}'))
+def _then_52(nome: str, fqdn: str, source: str) -> None:
+    raise NotImplementedError(
+        'F0-27: a origem do vínculo da empresa "{nome}" com "{fqdn}" é {source}'
+    )
+
+
+@then(parsers.parse('a empresa "{nome}" tem {n:d} contatos'))
+def _then_53(nome: str, n: int) -> None:
+    raise NotImplementedError('F0-29: a empresa "{nome}" tem {n:d} contatos')
+
+
+@then(parsers.parse('o domínio "{fqdn}" tem {n:d} contatos'))
+def _then_54(fqdn: str, n: int) -> None:
+    raise NotImplementedError('F0-29: o domínio "{fqdn}" tem {n:d} contatos')
+
+
+@then(parsers.parse("o job fica {status}"))
+def _then_55(status: str) -> None:
+    raise NotImplementedError("F0-31: o job fica {status}")
+
+
+@then(parsers.parse("o job tem data de término"))
+def _then_56() -> None:
+    raise NotImplementedError("F0-31: o job tem data de término")
+
+
+@then(parsers.parse("o job não tem data de término"))
+def _then_57() -> None:
+    raise NotImplementedError("F0-31: o job não tem data de término")
+
+
+@then(parsers.parse("o job tem {n:d} itens no total"))
+def _then_58(n: int) -> None:
+    raise NotImplementedError("F0-33: o job tem {n:d} itens no total")
+
+
+@then(parsers.parse('o contador "{chave}" do job vale {n:d}'))
+def _then_59(chave: str, n: int) -> None:
+    raise NotImplementedError('F0-31: o contador "{chave}" do job vale {n:d}')
+
+
+@then(parsers.parse('o item {step} da empresa "{nome}" fica {status}'))
+def _then_60(step: str, nome: str, status: str) -> None:
+    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" fica {status}')
+
+
+@then(parsers.parse('o item {step} da empresa "{nome}" tem o erro "{codigo}"'))
+def _then_61(step: str, nome: str, codigo: str) -> None:
+    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" tem o erro "{codigo}"')
+
+
+@then(parsers.parse('a empresa "{nome}" não tem item {step}'))
+def _then_62(nome: str, step: str) -> None:
+    raise NotImplementedError('F0-33: a empresa "{nome}" não tem item {step}')
+
+
+@then(parsers.parse("o worker processou {n:d} itens nesta rodada"))
+def _then_63(n: int) -> None:
+    raise NotImplementedError("F0-43: o worker processou {n:d} itens nesta rodada")
+
+
+@then(parsers.parse('o log contém "{texto}"'))
+def _then_64(texto: str) -> None:
+    raise NotImplementedError('F0-11: o log contém "{texto}"')
+
+
+@then(parsers.parse('o log não contém "{texto}"'))
+def _then_65(texto: str) -> None:
+    raise NotImplementedError('F0-11: o log não contém "{texto}"')
+
+
+@then(parsers.parse('a página "{url}" foi buscada {n:d} vezes'))
+def _then_66(url: str, n: int) -> None:
+    raise NotImplementedError('F0-42: a página "{url}" foi buscada {n:d} vezes')
