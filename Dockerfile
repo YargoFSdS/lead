@@ -25,8 +25,13 @@ COPY --chown=app:app migrations/ ./migrations/
 COPY --chown=app:app alembic.ini ./
 COPY --chown=app:app config/ ./config/
 # tests/ só entra com INSTALL_DEV=true: montado só durante o RUN (BuildKit), sem camada própria em produção.
+# Também entram só no dev: .env.example e docker/ (lidos por tests/unit/f0/test_settings.py e test_egress_rules.py).
 RUN --mount=type=bind,source=tests,target=/mnt/tests \
-    if [ "$INSTALL_DEV" = "true" ]; then cp -r /mnt/tests ./tests; fi
+    --mount=type=bind,source=docker,target=/mnt/docker \
+    --mount=type=bind,source=.env.example,target=/mnt/env.example \
+    if [ "$INSTALL_DEV" = "true" ]; then \
+        cp -r /mnt/tests ./tests && cp -r /mnt/docker ./docker && cp /mnt/env.example ./.env.example; \
+    fi
 
 EXPOSE 8000
 

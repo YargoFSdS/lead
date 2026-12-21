@@ -26,6 +26,17 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 
 Estados: especificado → vermelho (steps ativos) → verde (passando) → aceito (piloto).
 
+## Estado da Fase 0 (2026-12-21)
+
+Entrega em `docs/entregas/f0.md`. `make lint type test`: 941 testes verdes; cobertura 97,68%; `make test-unit` (586) verde sem Docker.
+
+| Trilha | Cenários | Estado |
+|---|---|---|
+| f0 (7 arquivos, 107 cenários) | `tests/acceptance/f0/` | verde |
+| t1 a t8, integração | `tests/acceptance/t*/`, `tests/integration/` | especificado (steps das trilhas ainda não ativos; a F0 entrega os steps compartilhados e os stubs) |
+
+Os AC01 a AC15 seguem "especificado": nenhum é provado antes das trilhas T1 a T8.
+
 ## Inventário de cenários por trilha
 
 Gerado por `grep`; regerar com o comando no fim desta página.

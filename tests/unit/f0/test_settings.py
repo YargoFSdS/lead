@@ -12,6 +12,15 @@ from app.core.errors import ConfigError
 from app.core.settings import DEV_PEPPER, Settings, get_settings
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(autouse=True)
+def _ambiente_limpo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settings não depende de variáveis do ambiente (ex.: TEST_DATABASE_URL do compose)."""
+    for campo in Settings.model_fields:
+        monkeypatch.delenv(campo.upper(), raising=False)
+
+
 PAGOS = {
     "search_provider": ("brave", "brave_api_key"),
     "llm_provider": ("openai", "openai_api_key"),
