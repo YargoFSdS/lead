@@ -187,3 +187,9 @@ def test_metadata_rejects_others(bad: dict[str, object]) -> None:
         if isinstance(value, str) and len(value) > 3:
             assert value not in str(exc.value)
     assert charge.metadata == {}
+
+
+def test_decimal_gigante_na_metadata_rejeitado() -> None:
+    charge = _charge()
+    with pytest.raises(ValueError, match="acima do teto"):
+        charge.report(units=0, metadata={"credits": Decimal("5511987654321")})

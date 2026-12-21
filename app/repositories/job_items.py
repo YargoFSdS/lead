@@ -102,12 +102,19 @@ async def _fail_invalid_options(session: AsyncSession, rows: Sequence[Any], now:
     """
     claimed_ids = [row.id for row in rows]
     for job_id in sorted({row.job_id for row in rows}):
-        await session.execute(
-            update(JobItemRow)
+        # `SKIP LOCKED`: item travado por outro worker será falhado por ele; esperar aqui daria
+        # impasse entre dois workers com lotes cruzados (revisão final 5)
+        lockable = (
+            select(JobItemRow.id)
             .where(
                 JobItemRow.job_id == job_id,
                 or_(_open_items(now), JobItemRow.id.in_(claimed_ids)),
             )
+            .with_for_update(skip_locked=True)
+        )
+        await session.execute(
+            update(JobItemRow)
+            .where(JobItemRow.id.in_(lockable))
             .values(
                 status=JobItemStatus.FAILED,
                 error_code="UNEXPECTED",

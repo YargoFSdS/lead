@@ -39,6 +39,8 @@ def _validate_metadata(metadata: dict[str, MetadataValue]) -> None:
         elif isinstance(value, Decimal):
             if not value.is_finite():
                 raise ValueError(f"valor de metadata não finito: {key}")
+            if abs(value) >= _MAX_METADATA_INT:
+                raise ValueError(f"valor de metadata acima do teto: {key}")
         elif not isinstance(value, int) or abs(value) >= _MAX_METADATA_INT:
             raise ValueError(f"valor de metadata inválido: {key}")
 

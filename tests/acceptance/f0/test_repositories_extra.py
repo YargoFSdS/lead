@@ -4948,3 +4948,78 @@ def test_n8_options_invalidas_falham_o_job_inteiro_numa_chamada(
     assert len(rows_ruins) == 1500
     assert {(i.status, i.error_code) for i in rows_ruins} == {(JobItemStatus.FAILED, "UNEXPECTED")}
     assert _get_job(run, s, ruim).counters.get("worker.job_errors") == 1
+
+
+def test_r5_telefone_com_separador_espacado_em_evidencia_nao_ligada_e_redigido(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    did, e1 = _site_evidence(run, db_session, "Fale conosco: (11) 98765-4321")
+    e2 = run(
+        evidence_repo.add_evidence(
+            db_session,
+            _evidence_at(did, None, TEST_NOW, "Rodapé - Fone: (11) 98765 - 4321 | Seg a Sex"),
+            now=TEST_NOW,
+        )
+    )
+    site = {"origin": ContactOrigin.SITE, "domain_id": did, "evidence_id": e1}
+    phone = "+5511987654321"
+    _upsert(run, db_session, _contact(type=ContactType.PHONE, normalized_value=phone, **site))
+    _suppress(run, db_session, phone, ContactType.PHONE)
+    ligada = _evidence_row(run, db_session, e1)  # pode ser apagada: era só deste contato
+    assert ligada is None or "98765" not in ligada.excerpt
+    row = _evidence_row(run, db_session, e2)
+    assert row is not None
+    assert row.excerpt == "[suprimido]"
+
+
+def test_r5_options_invalidas_com_workers_concorrentes_sem_impasse(
+    deps: Deps,
+    committed_session_factory: Any,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    f = committed_session_factory
+
+    async def seed() -> tuple[uuid.UUID, uuid.UUID]:
+        async with f() as s:
+            ids: list[uuid.UUID] = []
+            for n in (300, 5):
+                import_id, _ = await imports_repo.create_import(
+                    s,
+                    kind=ImportKind.COMPANIES,
+                    filename=f"r5-{n}.csv",
+                    sha256=uuid.uuid4().hex * 2,
+                    now=TEST_NOW,
+                )
+                data = JobCreate(
+                    import_id=import_id, options=JobOptions(), budget_usd=Decimal("10")
+                )
+                for _ in range(n):
+                    await companies_repo.upsert_company(
+                        s, _up(import_id, cnpj_factory.numeric()), now=TEST_NOW
+                    )
+                job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+                ids.append(job_id)
+            await s.execute(update(JobRow).where(JobRow.id == ids[0]).values(options={"bogus": 1}))
+            await s.commit()
+        return ids[0], ids[1]
+
+    ruim, bom = run(seed())
+    stub = _so_registry()
+    concurrent = replace(deps, session_factory=f)
+    results = run(
+        asyncio.gather(
+            *(run_until_idle(concurrent, {Step.REGISTRY: stub}) for _ in range(4)),
+            return_exceptions=True,
+        )
+    )
+    assert [r for r in results if isinstance(r, BaseException)] == []
+
+    async def status(job_id: uuid.UUID) -> JobStatus:
+        async with f() as s:
+            job = await jobs_repo.get_job(s, job_id)
+            assert job is not None
+            return cast(JobStatus, job.status)
+
+    assert run(status(bom)) is JobStatus.COMPLETED
+    assert run(status(ruim)) is JobStatus.COMPLETED_WITH_ERRORS

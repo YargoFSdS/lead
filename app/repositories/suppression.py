@@ -46,8 +46,11 @@ _AT_WORD = re.compile(r"[\[(<{]\s{0,3}(?:at|arroba)\s{0,3}[\])>}]|\s{1,3}(?:at|a
 _DOT_WORD = re.compile(
     r"[\[(<{]\s{0,3}(?:dot|ponto)\s{0,3}[\])>}]|\s{1,3}(?:dot|ponto)(?=\s)", re.I
 )
-# no máximo 2 separadores entre dois dígitos do telefone (revisão final 4, N5)
-_SEP = r"[\s().\-/_\u2010-\u2015\u2212]{0,2}"
+# entre dois dígitos do telefone, no máximo 3 caracteres: `" - "` (espaço, pontuação, espaço) ou
+# até 2 pontuações coladas; `" -- "` (4) continua fora, por causa de datas e pedidos (revisão final
+# 4 N5; revisão final 5). Cada alternativa é limitada, então não há custo quadrático.
+_PUNCT = r"[().\-/_\u2010-\u2015\u2212·•|*]"
+_SEP = r"(?:\s?" + _PUNCT + r"?\s?|" + _PUNCT + r"{2})"
 _PHONE_PREFIX = (
     r"(?:0{0,2}\+?" + _SEP + r"55" + _SEP + r")?(?:0" + _SEP + r"(?:xx|\d{2})?" + _SEP + r")?"
 )

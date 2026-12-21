@@ -192,6 +192,33 @@ def test_n5_telefone_com_ddd_continua_pego_sem_o_padrao_local() -> None:
         assert redact_excerpt(ContactType.PHONE, _PHONE, text, local=False) == REDACTED
 
 
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        (_PHONE, "(11) 98765 - 4321"),
+        ("+551133334444", "(11) 3333 \u2013 4444"),
+        (_PHONE, "11 - 98765-4321"),
+        (_PHONE, "+55 ( 11 ) 98765-4321"),
+        (_PHONE, "(11) 98765 / 4321"),
+        (_PHONE, "(11) 9 . 8765 . 4321"),
+        (_PHONE, "(11) 98765\u00b74321"),
+        (_PHONE, "(11) 98765\u20224321"),
+        (_PHONE, "(11) 98765*4321"),
+    ],
+)
+def test_telefone_com_separador_espacado_e_redigido(value: str, text: str) -> None:
+    assert redact_excerpt(ContactType.PHONE, value, text, local=False) == REDACTED
+
+
+@pytest.mark.parametrize("fill", ["1 - ", "1 ", "1 . ", "1(", "1\u00b7 ", "1 | "])
+def test_telefone_texto_adversarial_longo_termina_rapido(fill: str) -> None:
+    text = (fill * (200_000 // len(fill)))[:200_000]
+    patterns = value_patterns(ContactType.PHONE, _PHONE, local=False)
+    t0 = time.perf_counter()
+    _hit(patterns, text)
+    assert time.perf_counter() - t0 < 0.5
+
+
 def test_n4_url_gigante_de_espacos_codificados_termina_rapido() -> None:
     patterns = value_patterns(ContactType.EMAIL, _EMAIL)
     t0 = time.perf_counter()
