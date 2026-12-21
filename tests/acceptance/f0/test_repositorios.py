@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from pytest_bdd import given, parsers, scenarios, then, when
@@ -12,14 +12,33 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.domain.enums import CompanyDomainState, EvidenceKind, EvidenceSourceType, ImportKind
+from app.core.hashing import value_hash
+from app.domain.enums import (
+    CompanyDomainState,
+    ContactOrigin,
+    ContactType,
+    EmailCheckStatus,
+    EvidenceKind,
+    EvidenceSourceType,
+    ImportKind,
+)
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
+from app.repositories import contacts as contacts_repo
+from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
-from app.repositories.models import CompanyRow, ImportRow
-from app.repositories.types import CompanyUpsert, EvidenceCreate
-from tests.acceptance.conftest import ScenarioState, decide_for, propose_candidate, website_link
+from app.repositories.models import CompanyRow, ContactRow, ImportRow
+from app.repositories.types import CompanyUpsert, ContactCheckUpsert, EvidenceCreate
+from tests.acceptance.conftest import (
+    TEST_PEPPER,
+    ScenarioState,
+    decide_for,
+    propose_candidate,
+    save_company_contact,
+    save_site_contact,
+    website_link,
+)
 
 scenarios("f0/repositorios.feature")
 
@@ -177,17 +196,46 @@ def _given_10(
     run(links_repo.attach_evidence(db_session, link.id, [evidence_id]))
 
 
+def _sim(valor: str) -> bool:
+    assert valor in ("sim", "não"), valor
+    return valor == "sim"
+
+
+def _save_check(
+    email: str,
+    status: str,
+    provedor: str,
+    expires_at: datetime | None,
+    clock: FrozenClock,
+    session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    data = ContactCheckUpsert(
+        type=ContactType.EMAIL,
+        normalized_value=email,
+        status=EmailCheckStatus(status),
+        provider=provedor,
+        expires_at=expires_at,
+    )
+    run(contacts_repo.upsert_contact_check(session, data, pepper=TEST_PEPPER, now=clock.now()))
+
+
 @given(
     parsers.parse(
         'a verificação {status} do provedor "{provedor}" para o e-mail '
         '"{email}" válida por {n:d} dias'
     )
 )
-def _given_11(status: str, provedor: str, email: str, n: int) -> None:
-    raise NotImplementedError(
-        'F0-29: a verificação {status} do provedor "{provedor}" para o '
-        'e-mail "{email}" válida por {n:d} dias'
-    )
+def _given_11(
+    status: str,
+    provedor: str,
+    email: str,
+    n: int,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _save_check(email, status, provedor, clock.now() + timedelta(days=n), clock, db_session, run)
 
 
 @when(
@@ -195,15 +243,26 @@ def _given_11(status: str, provedor: str, email: str, n: int) -> None:
         'a verificação {status} do provedor "{provedor}" é gravada para o e-mail "{email}"'
     )
 )
-def _when_12(status: str, provedor: str, email: str) -> None:
-    raise NotImplementedError(
-        'F0-29: a verificação {status} do provedor "{provedor}" é gravada para o e-mail "{email}"'
-    )
+def _when_12(
+    status: str,
+    provedor: str,
+    email: str,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _save_check(email, status, provedor, None, clock, db_session, run)
 
 
 @then(parsers.parse('a verificação do e-mail "{email}" continua {status}'))
-def _then_13(email: str, status: str) -> None:
-    raise NotImplementedError('F0-29: a verificação do e-mail "{email}" continua {status}')
+def _then_13(email: str, status: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    row = run(
+        contacts_repo.get_contact_check(
+            db_session, ContactType.EMAIL, value_hash(email, TEST_PEPPER)
+        )
+    )
+    assert row is not None
+    assert row.status == status
 
 
 @when(parsers.parse('o contato "{valor}" é gravado como importado para a empresa "{nome}"'))
@@ -239,15 +298,30 @@ def _then_19(motivo: str) -> None:
 
 
 @when(parsers.parse('o contato "{valor}" é gravado como do cadastro para a empresa "{nome}"'))
-def _when_20(valor: str, nome: str) -> None:
-    raise NotImplementedError(
-        'F0-29: o contato "{valor}" é gravado como do cadastro para a empresa "{nome}"'
-    )
+def _when_20(
+    valor: str, nome: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    ctx.result = save_company_contact(ctx, valor, nome, ContactOrigin.REGISTRY, db_session, run)
 
 
 @then(parsers.parse('a origem do contato "{valor}" da empresa "{nome}" é {source}'))
-def _then_21(valor: str, nome: str, source: str) -> None:
-    raise NotImplementedError('F0-29: a origem do contato "{valor}" da empresa "{nome}" é {source}')
+def _then_21(
+    valor: str,
+    nome: str,
+    source: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    origin = run(
+        db_session.scalar(
+            select(ContactRow.origin).where(
+                ContactRow.company_id == ctx.companies[nome],
+                ContactRow.normalized_value == valor,
+            )
+        )
+    )
+    assert origin == ContactOrigin(source)
 
 
 @given(
@@ -256,11 +330,10 @@ def _then_21(valor: str, nome: str, source: str) -> None:
         "física {pf} e desofuscado {des}"
     )
 )
-def _given_22(valor: str, fqdn: str, pf: str, des: str) -> None:
-    raise NotImplementedError(
-        'F0-29: o contato "{valor}" publicado no domínio "{fqdn}" com '
-        "pessoa física {pf} e desofuscado {des}"
-    )
+def _given_22(
+    valor: str, fqdn: str, pf: str, des: str, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    save_site_contact(valor, fqdn, db_session, run, looks_personal=_sim(pf), deobfuscated=_sim(des))
 
 
 @when(
@@ -269,11 +342,10 @@ def _given_22(valor: str, fqdn: str, pf: str, des: str) -> None:
         "com pessoa física {pf} e desofuscado {des}"
     )
 )
-def _when_23(valor: str, fqdn: str, pf: str, des: str) -> None:
-    raise NotImplementedError(
-        'F0-29: o contato "{valor}" é publicado de novo no domínio '
-        '"{fqdn}" com pessoa física {pf} e desofuscado {des}'
-    )
+def _when_23(
+    valor: str, fqdn: str, pf: str, des: str, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    save_site_contact(valor, fqdn, db_session, run, looks_personal=_sim(pf), deobfuscated=_sim(des))
 
 
 @then(
@@ -281,11 +353,18 @@ def _when_23(valor: str, fqdn: str, pf: str, des: str) -> None:
         'o contato "{valor}" do domínio "{fqdn}" está com pessoa física {pf} e desofuscado {des}'
     )
 )
-def _then_24(valor: str, fqdn: str, pf: str, des: str) -> None:
-    raise NotImplementedError(
-        'F0-29: o contato "{valor}" do domínio "{fqdn}" está com '
-        "pessoa física {pf} e desofuscado {des}"
-    )
+def _then_24(
+    valor: str, fqdn: str, pf: str, des: str, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    domain = run(domains_repo.get_domain_by_fqdn(db_session, fqdn))
+    row = run(
+        db_session.execute(
+            select(ContactRow)
+            .where(ContactRow.domain_id == domain.id, ContactRow.normalized_value == valor)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert (row.looks_personal, row.deobfuscated) == (_sim(pf), _sim(des))
 
 
 @given(parsers.parse('um job em execução confirmado no banco com orçamento de "{valor}" dólares'))

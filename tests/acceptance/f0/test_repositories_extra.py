@@ -9,29 +9,39 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.hashing import value_hash
 from app.domain.constants import REJECTED_REPORT_MAX_ENTRIES
 from app.domain.enums import (
     CompanyDomainState,
+    ContactOrigin,
+    ContactType,
     DecidedBy,
+    Department,
     DnsStatus,
     DomainLinkKind,
     DomainLinkStatus,
     DomainSource,
     Eligibility,
+    EmailCheckStatus,
     EmailDomainKind,
     EvidenceKind,
     EvidenceSourceType,
     ImportKind,
     ImportStatus,
     MxStatus,
+    PhoneCheckStatus,
+    PhoneLineType,
     RegistryStatus,
     SharedReason,
+    SuppressionReason,
 )
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
+from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
@@ -40,12 +50,17 @@ from app.repositories.models import (
     CompanyDomainEvidenceRow,
     CompanyDomainRow,
     CompanyRow,
+    ContactCheckRow,
+    ContactRow,
     DomainRow,
     EvidenceRow,
     ImportRow,
+    SuppressionRow,
 )
 from app.repositories.types import (
     CompanyUpsert,
+    ContactCheckUpsert,
+    ContactUpsert,
     EvidenceCreate,
     LinkDecision,
     LinkProposal,
@@ -946,3 +961,323 @@ def test_count_linked_roots(
     assert run(domains_repo.count_linked_roots(db_session, did)) == 2
     _decide(run, db_session, _decision(c3, did, DomainLinkStatus.REJECTED, DecidedBy.RULE))
     assert run(domains_repo.count_linked_roots(db_session, did)) == 2
+
+
+PEPPER = b"pepper-de-teste"
+_EMAIL = "contato@empresa.example"
+_PHONE = "+552130000000"
+
+
+def _contact(**campos: Any) -> ContactUpsert:
+    base: dict[str, Any] = {
+        "type": ContactType.EMAIL,
+        "normalized_value": _EMAIL,
+        "origin": ContactOrigin.IMPORT,
+    }
+    return ContactUpsert(**{**base, **campos})
+
+
+def _upsert(
+    run: Callable[..., Any], s: AsyncSession, data: ContactUpsert, now: datetime = TEST_NOW
+):
+    return run(contacts_repo.upsert_contact(s, data, pepper=PEPPER, now=now))
+
+
+def _contact_row(run: Callable[..., Any], s: AsyncSession, contact_id: uuid.UUID) -> ContactRow:
+    row = run(
+        s.execute(
+            select(ContactRow)
+            .where(ContactRow.id == contact_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    return cast(ContactRow, row)
+
+
+def test_upsert_contact_dono_inconsistente(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    domain = run(domains_repo.get_or_create_domain(db_session, "empresa.example")).id
+    for data in (
+        _contact(company_id=company, domain_id=domain),
+        _contact(domain_id=domain),
+        _contact(),
+        _contact(origin=ContactOrigin.REGISTRY, domain_id=domain),
+        _contact(origin=ContactOrigin.REGISTRY, company_id=company, domain_id=domain),
+        _contact(origin=ContactOrigin.SITE, company_id=company),
+        _contact(origin=ContactOrigin.SITE),
+    ):
+        with pytest.raises(ValueError, match="dono inconsistente") as info:
+            _upsert(run, db_session, data)
+        assert _EMAIL not in str(info.value)
+
+
+def test_upsert_contact_registry_padroes(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    cid = _upsert(run, db_session, _contact(origin=ContactOrigin.REGISTRY, company_id=company))
+    row = _contact_row(run, db_session, cid)
+    assert (row.looks_personal, row.deobfuscated) == (False, False)
+    assert (row.department, row.evidence_id, row.origin) == (
+        Department.UNKNOWN,
+        None,
+        ContactOrigin.REGISTRY,
+    )
+    assert row.value_hash == value_hash(_EMAIL, PEPPER)
+    assert (row.first_seen_at, row.last_seen_at) == (TEST_NOW, TEST_NOW)
+
+
+def test_upsert_contact_classificacao_e_evidencia(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    first = _upsert(run, db_session, _contact(company_id=company))
+    later = TEST_NOW + timedelta(days=1)
+    better = _contact(
+        company_id=company,
+        department=Department.SALES,
+        department_confidence=0.6,
+        rule_id="r1",
+        origin=ContactOrigin.REGISTRY,
+    )
+    assert _upsert(run, db_session, better, later) == first
+    row = _contact_row(run, db_session, first)
+    assert (row.department, float(row.department_confidence or 0), row.rule_id) == (
+        Department.SALES,
+        0.6,
+        "r1",
+    )
+    assert (row.origin, row.first_seen_at, row.last_seen_at) == (
+        ContactOrigin.IMPORT,
+        TEST_NOW,
+        later,
+    )
+    worse = _contact(
+        company_id=company, department=Department.FINANCE, department_confidence=0.3, rule_id="r2"
+    )
+    _upsert(run, db_session, worse, later)
+    row = _contact_row(run, db_session, first)
+    assert (row.department, row.rule_id) == (Department.SALES, "r1")
+    best = _contact(
+        company_id=company, department=Department.FINANCE, department_confidence=0.9, rule_id="r3"
+    )
+    _upsert(run, db_session, best, later)
+    row = _contact_row(run, db_session, first)
+    assert (row.department, row.rule_id) == (Department.FINANCE, "r3")
+    assert row.evidence_id is None
+    assert (
+        run(
+            db_session.scalar(
+                select(func.count()).select_from(ContactRow).where(ContactRow.company_id == company)
+            )
+        )
+        == 1
+    )
+
+
+def test_upsert_contact_evidencia_so_se_nula(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    domain = run(domains_repo.get_or_create_domain(db_session, "empresa.example")).id
+
+    def _ev(excerpt: str) -> uuid.UUID:
+        return cast(
+            uuid.UUID,
+            run(
+                evidence_repo.add_evidence(
+                    db_session,
+                    EvidenceCreate(
+                        domain_id=domain,
+                        company_id=None,
+                        source_type=EvidenceSourceType.PAGE_TEXT,
+                        kind=EvidenceKind.CONTACT_PUBLISHED,
+                        source_url="https://empresa.example/",
+                        excerpt=excerpt,
+                        captured_at=TEST_NOW,
+                    ),
+                )
+            ),
+        )
+
+    e1, e2 = _ev("um"), _ev("dois")
+    base = {"origin": ContactOrigin.SITE, "domain_id": domain}
+    cid = _upsert(run, db_session, _contact(**base))
+    _upsert(run, db_session, _contact(evidence_id=e1, **base))
+    assert _contact_row(run, db_session, cid).evidence_id == e1
+    _upsert(run, db_session, _contact(evidence_id=e2, **base))
+    assert _contact_row(run, db_session, cid).evidence_id == e1
+
+
+def test_upsert_contact_marcacoes_site(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    domain = run(domains_repo.get_or_create_domain(db_session, "empresa.example")).id
+    base = {"origin": ContactOrigin.SITE, "domain_id": domain}
+    cid = _upsert(run, db_session, _contact(looks_personal=True, deobfuscated=True, **base))
+    _upsert(run, db_session, _contact(looks_personal=False, deobfuscated=False, **base))
+    row = _contact_row(run, db_session, cid)
+    assert (row.looks_personal, row.deobfuscated) == (True, False)
+
+
+def test_upsert_contact_suprimido(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    for origin in (ContactOrigin.IMPORT, ContactOrigin.REGISTRY):
+        run(
+            db_session.execute(
+                insert(SuppressionRow)
+                .values(
+                    type=ContactType.EMAIL,
+                    value_hash=value_hash(_EMAIL, PEPPER),
+                    reason=SuppressionReason.OPPOSITION,
+                    created_at=TEST_NOW,
+                )
+                .on_conflict_do_nothing()
+            )
+        )
+        assert _upsert(run, db_session, _contact(origin=origin, company_id=company)) is None
+    count = run(
+        db_session.scalar(
+            select(func.count()).select_from(ContactRow).where(ContactRow.company_id == company)
+        )
+    )
+    assert count == 0
+
+
+def _check(**campos: Any) -> ContactCheckUpsert:
+    base: dict[str, Any] = {
+        "type": ContactType.EMAIL,
+        "normalized_value": _EMAIL,
+        "status": EmailCheckStatus.DELIVERABLE,
+        "provider": "fake",
+    }
+    return ContactCheckUpsert(**{**base, **campos})
+
+
+def _put_check(run: Callable[..., Any], s: AsyncSession, data: ContactCheckUpsert, now: datetime):
+    return run(contacts_repo.upsert_contact_check(s, data, pepper=PEPPER, now=now))
+
+
+def _get_check(run: Callable[..., Any], s: AsyncSession, value: str = _EMAIL) -> ContactCheckRow:
+    row = run(contacts_repo.get_contact_check(s, ContactType.EMAIL, value_hash(value, PEPPER)))
+    return cast(ContactCheckRow, row)
+
+
+def test_contact_check_pago_nao_e_rebaixado(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    valid = TEST_NOW + timedelta(days=90)
+    assert _put_check(run, db_session, _check(expires_at=valid), TEST_NOW) is True
+    local = _check(provider="local", status=EmailCheckStatus.NOT_CHECKED)
+    assert _put_check(run, db_session, local, TEST_NOW + timedelta(days=1)) is False
+    assert _get_check(run, db_session).status == "DELIVERABLE"
+    # sem validade (nulo = não expira) também protege
+    other = _check(normalized_value="b@empresa.example")
+    assert _put_check(run, db_session, other, TEST_NOW) is True
+    other_local = _check(
+        normalized_value="b@empresa.example", provider="local", status=EmailCheckStatus.UNKNOWN
+    )
+    assert _put_check(run, db_session, other_local, TEST_NOW) is False
+    # pago sobrescreve pago
+    assert _put_check(run, db_session, _check(status=EmailCheckStatus.CATCH_ALL), TEST_NOW) is True
+    assert _get_check(run, db_session).status == "CATCH_ALL"
+
+
+def test_contact_check_expirado_e_sobrescrito_por_local(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    expires = TEST_NOW + timedelta(days=1)
+    _put_check(run, db_session, _check(expires_at=expires), TEST_NOW)
+    local = _check(provider="local", status=EmailCheckStatus.NOT_CHECKED)
+    assert _put_check(run, db_session, local, expires) is True
+    row = _get_check(run, db_session)
+    assert (row.provider, row.status, row.checked_at, row.expires_at) == (
+        "local",
+        "NOT_CHECKED",
+        expires,
+        None,
+    )
+
+
+def test_contact_check_status_invalido(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    with pytest.raises(ValueError, match="status incompatível"):
+        _put_check(run, db_session, _check(status=PhoneCheckStatus.INVALID), TEST_NOW)
+    with pytest.raises(ValueError, match="status incompatível"):
+        _put_check(
+            run,
+            db_session,
+            _check(
+                type=ContactType.PHONE, normalized_value=_PHONE, status=EmailCheckStatus.UNKNOWN
+            ),
+            TEST_NOW,
+        )
+    with pytest.raises(ValueError, match="line_type"):
+        _put_check(run, db_session, _check(line_type=PhoneLineType.MOBILE), TEST_NOW)
+    ok = _check(
+        type=ContactType.PHONE,
+        normalized_value=_PHONE,
+        status=PhoneCheckStatus.FORMAT_VALID,
+        provider="local",
+        line_type=PhoneLineType.FIXED,
+    )
+    assert _put_check(run, db_session, ok, TEST_NOW) is True
+
+
+def test_get_contact_checks_omite_chave_sem_linha(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    _put_check(run, db_session, _check(), TEST_NOW)
+    present = (ContactType.EMAIL, value_hash(_EMAIL, PEPPER))
+    absent = (ContactType.PHONE, value_hash(_PHONE, PEPPER))
+    found = run(contacts_repo.get_contact_checks(db_session, [present, absent]))
+    assert list(found) == [present]
+    assert found[present].status == "DELIVERABLE"
+    assert run(contacts_repo.get_contact_checks(db_session, [])) == {}
+    assert run(contacts_repo.get_contact_check(db_session, *absent)) is None
+
+
+def test_list_contacts_for_validation(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    company = make_company().id
+    other = make_company(name="Outra").id
+    confirmed = run(domains_repo.get_or_create_domain(db_session, "confirmado.example")).id
+    candidate = run(domains_repo.get_or_create_domain(db_session, "candidato.example")).id
+    for did, status in ((confirmed, DomainLinkStatus.CONFIRMED), (candidate, None)):
+        run(
+            links_repo.propose_link(
+                db_session, _proposal(company, did, DomainSource.SEARCH), now=TEST_NOW
+            )
+        )
+        if status is not None:
+            _decide(run, db_session, _decision(company, did, status, DecidedBy.RULE))
+    site = {"origin": ContactOrigin.SITE}
+    _upsert(run, db_session, _contact(normalized_value="z@empresa.example", company_id=company))
+    _upsert(
+        run,
+        db_session,
+        _contact(
+            origin=ContactOrigin.REGISTRY,
+            type=ContactType.PHONE,
+            normalized_value=_PHONE,
+            company_id=company,
+        ),
+    )
+    _upsert(
+        run,
+        db_session,
+        _contact(normalized_value="a@confirmado.example", domain_id=confirmed, **site),
+    )
+    _upsert(
+        run,
+        db_session,
+        _contact(normalized_value="a@candidato.example", domain_id=candidate, **site),
+    )
+    _upsert(run, db_session, _contact(normalized_value="o@empresa.example", company_id=other))
+    rows = run(contacts_repo.list_contacts_for_validation(db_session, company))
+    assert [(r.type, r.normalized_value) for r in rows] == [
+        (ContactType.EMAIL, "a@confirmado.example"),
+        (ContactType.EMAIL, "z@empresa.example"),
+        (ContactType.PHONE, _PHONE),
+    ]

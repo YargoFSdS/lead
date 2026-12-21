@@ -16,6 +16,8 @@ from app.core.clock import FrozenClock
 from app.core.normalize import cnpj_is_head, is_free_email_domain, normalize_cnpj
 from app.domain.enums import (
     CompanyDomainState,
+    ContactOrigin,
+    ContactType,
     DecidedBy,
     DomainLinkKind,
     DomainLinkStatus,
@@ -27,12 +29,20 @@ from app.domain.enums import (
 )
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
+from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import registry as registry_repo
-from app.repositories.models import CompanyDomainRow, CompanyRow
-from app.repositories.types import LinkDecision, LinkProposal, RegistryRecordUpsert
+from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow
+from app.repositories.types import (
+    ContactUpsert,
+    LinkDecision,
+    LinkProposal,
+    RegistryRecordUpsert,
+)
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
+
+TEST_PEPPER = b"pepper-de-teste"
 
 
 @dataclass
@@ -272,19 +282,66 @@ def _given_12(
     run(domains_repo.mark_shared(db_session, domain.id, SharedReason.MANUAL, now=clock.now()))
 
 
+def contact_type_of(valor: str) -> ContactType:
+    return ContactType.EMAIL if "@" in valor else ContactType.PHONE
+
+
+def save_company_contact(
+    ctx: ScenarioState,
+    valor: str,
+    nome: str,
+    origin: ContactOrigin,
+    session: AsyncSession,
+    run: Callable[..., Any],
+) -> Any:
+    """`upsert_contact` de contato da empresa; devolve o `id` ou `None` (suprimido)."""
+    data = ContactUpsert(
+        type=contact_type_of(valor),
+        normalized_value=valor,
+        origin=origin,
+        company_id=ctx.companies[nome],
+    )
+    return run(contacts_repo.upsert_contact(session, data, pepper=TEST_PEPPER, now=TEST_NOW))
+
+
+def save_site_contact(
+    valor: str,
+    fqdn: str,
+    session: AsyncSession,
+    run: Callable[..., Any],
+    *,
+    looks_personal: bool = False,
+    deobfuscated: bool = False,
+) -> Any:
+    domain = run(domains_repo.get_or_create_domain(session, fqdn))
+    data = ContactUpsert(
+        type=contact_type_of(valor),
+        normalized_value=valor,
+        origin=ContactOrigin.SITE,
+        domain_id=domain.id,
+        looks_personal=looks_personal,
+        deobfuscated=deobfuscated,
+    )
+    return run(contacts_repo.upsert_contact(session, data, pepper=TEST_PEPPER, now=TEST_NOW))
+
+
 @given(parsers.parse('o contato "{valor}" importado para a empresa "{nome}"'))
-def _given_13(valor: str, nome: str) -> None:
-    raise NotImplementedError('F0-29: o contato "{valor}" importado para a empresa "{nome}"')
+def _given_13(
+    valor: str, nome: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    save_company_contact(ctx, valor, nome, ContactOrigin.IMPORT, db_session, run)
 
 
 @given(parsers.parse('o contato "{valor}" do cadastro para a empresa "{nome}"'))
-def _given_14(valor: str, nome: str) -> None:
-    raise NotImplementedError('F0-29: o contato "{valor}" do cadastro para a empresa "{nome}"')
+def _given_14(
+    valor: str, nome: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    save_company_contact(ctx, valor, nome, ContactOrigin.REGISTRY, db_session, run)
 
 
 @given(parsers.parse('o contato "{valor}" publicado no domínio "{fqdn}"'))
-def _given_15(valor: str, fqdn: str) -> None:
-    raise NotImplementedError('F0-29: o contato "{valor}" publicado no domínio "{fqdn}"')
+def _given_15(valor: str, fqdn: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    save_site_contact(valor, fqdn, db_session, run)
 
 
 @given(parsers.parse('o valor "{valor}" está na lista de supressão'))
@@ -536,13 +593,32 @@ def _then_52(
 
 
 @then(parsers.parse('a empresa "{nome}" tem {n:d} contatos'))
-def _then_53(nome: str, n: int) -> None:
-    raise NotImplementedError('F0-29: a empresa "{nome}" tem {n:d} contatos')
+def _then_53(
+    nome: str, n: int, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    count = run(
+        db_session.scalar(
+            select(func.count())
+            .select_from(ContactRow)
+            .where(ContactRow.company_id == ctx.companies[nome])
+        )
+    )
+    assert count == n
 
 
 @then(parsers.parse('o domínio "{fqdn}" tem {n:d} contatos'))
-def _then_54(fqdn: str, n: int) -> None:
-    raise NotImplementedError('F0-29: o domínio "{fqdn}" tem {n:d} contatos')
+def _then_54(fqdn: str, n: int, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    domain = run(domains_repo.get_domain_by_fqdn(db_session, fqdn))
+    count = 0
+    if domain is not None:
+        count = run(
+            db_session.scalar(
+                select(func.count())
+                .select_from(ContactRow)
+                .where(ContactRow.domain_id == domain.id)
+            )
+        )
+    assert count == n
 
 
 @then(parsers.parse("o job fica {status}"))
