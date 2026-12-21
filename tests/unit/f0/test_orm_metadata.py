@@ -1,6 +1,6 @@
 """Metadados do ORM (spec 00 §5.6): sem banco."""
 
-from sqlalchemy import CheckConstraint, Enum, UniqueConstraint
+from sqlalchemy import BigInteger, CheckConstraint, Enum, String, UniqueConstraint
 
 from app.repositories.models import NAMING, Base
 
@@ -33,6 +33,30 @@ EXPECTED_COLUMNS: dict[str, set[str]] = {
         "captured_at", "excerpt", "content_hash",
     },
     "company_domain_evidence": {"company_domain_id", "evidence_id"},
+    "contacts": {
+        "id", "company_id", "domain_id", "type", "normalized_value", "value_hash",
+        "department", "department_confidence", "rule_id", "origin", "looks_personal",
+        "deobfuscated", "evidence_id", "first_seen_at", "last_seen_at",
+    },
+    "contact_checks": {
+        "type", "value_hash", "status", "line_type", "provider", "checked_at",
+        "expires_at", "metadata_minimized",
+    },
+    "jobs": {
+        "id", "import_id", "status", "options", "max_companies", "budget_usd",
+        "reserved_usd", "spent_usd", "counters", "idempotency_key", "seed_cursor",
+        "seeded_at", "created_at", "started_at", "finished_at",
+    },
+    "job_items": {
+        "id", "job_id", "company_id", "step", "status", "priority", "seq",
+        "attempt_count", "next_retry_at", "locked_until", "error_code", "created_at",
+        "updated_at",
+    },
+    "provider_usage": {
+        "id", "job_id", "provider", "operation", "units", "estimated_cost_usd",
+        "actual_cost_usd", "metadata_minimized", "created_at",
+    },
+    "suppression_list": {"type", "value_hash", "reason", "created_at"},
 }  # fmt: skip
 
 
@@ -50,8 +74,8 @@ def test_tables_and_columns() -> None:
         assert {c.name for c in Base.metadata.tables[name].columns} == cols, name
 
 
-def test_contacts_not_yet() -> None:
-    assert "contacts" not in Base.metadata.tables
+def test_thirteen_tables() -> None:
+    assert len(Base.metadata.tables) == 13
     assert set(Base.metadata.tables) == set(EXPECTED_COLUMNS)
 
 
@@ -62,6 +86,8 @@ def test_companies_unique_cnpj() -> None:
 def test_unique_constraints() -> None:
     assert "uq_imports_kind_sha256" in _names("imports", UniqueConstraint)
     assert "uq_domains_fqdn" in _names("domains", UniqueConstraint)
+    assert "uq_jobs_idempotency_key" in _names("jobs", UniqueConstraint)
+    assert "uq_job_items_job_id_company_id_step" in _names("job_items", UniqueConstraint)
     assert "uq_company_domains_company_id_domain_id_kind" in _names(
         "company_domains", UniqueConstraint
     )
@@ -75,6 +101,21 @@ def test_checks_named() -> None:
     assert len(checks["company_domains"]) == 2
     assert len(checks["evidence"]) == 2
     assert len(checks["imports"]) == 2
+    assert checks["contacts"] == {
+        "ck_contacts_one_owner",
+        "ck_contacts_origin_owner",
+        "ck_contacts_value_hash",
+        "ck_contacts_dept_confidence",
+    }
+    assert checks["contact_checks"] == {
+        "ck_contact_checks_status_by_type",
+        "ck_contact_checks_line_type",
+        "ck_contact_checks_value_hash",
+    }
+    assert checks["jobs"] == {"ck_jobs_money", "ck_jobs_max_companies"}
+    assert checks["job_items"] == {"ck_job_items_attempt", "ck_job_items_priority"}
+    assert checks["provider_usage"] == {"ck_provider_usage_units", "ck_provider_usage_costs"}
+    assert checks["suppression_list"] == {"ck_suppression_list_value_hash"}
 
 
 def test_indexes() -> None:
@@ -109,6 +150,22 @@ def test_indexes() -> None:
     assert ev["uq_evidence_domain_hash"] == (True, "company_id IS NULL")
     assert ev["uq_evidence_company_hash"] == (True, "company_id IS NOT NULL")
     assert set(idx("company_domain_evidence")) == {"ix_company_domain_evidence_evidence_id"}
+    ct = idx("contacts")
+    assert set(ct) == {
+        "uq_contacts_company_value",
+        "uq_contacts_domain_value",
+        "ix_contacts_type_value_hash",
+    }
+    assert ct["uq_contacts_company_value"] == (True, "company_id IS NOT NULL")
+    assert ct["uq_contacts_domain_value"] == (True, "domain_id IS NOT NULL")
+    assert set(idx("contact_checks")) == set()
+    assert set(idx("jobs")) == {"ix_jobs_status", "ix_jobs_import_id"}
+    assert set(idx("job_items")) == {"ix_job_items_status_next_retry_at", "ix_job_items_claim"}
+    assert set(idx("provider_usage")) == {
+        "ix_provider_usage_job_id_provider_operation",
+        "ix_provider_usage_created_at",
+    }
+    assert set(idx("suppression_list")) == set()
 
 
 def test_foreign_keys_ondelete() -> None:
@@ -122,6 +179,16 @@ def test_foreign_keys_ondelete() -> None:
         "company_domain_id": "CASCADE",
         "evidence_id": "CASCADE",
     }
+    assert fks("contacts") == {
+        "company_id": "CASCADE",
+        "domain_id": "CASCADE",
+        "evidence_id": "SET NULL",
+    }
+    assert fks("jobs") == {"import_id": "RESTRICT"}
+    assert fks("job_items") == {"job_id": "CASCADE", "company_id": "CASCADE"}
+    assert fks("provider_usage") == {"job_id": "SET NULL"}
+    assert fks("contact_checks") == {}
+    assert fks("suppression_list") == {}
 
 
 def test_enum_types_native() -> None:
@@ -141,6 +208,16 @@ def test_enum_types_native() -> None:
         ("company_domains", "decided_by"): "decided_by",
         ("evidence", "source_type"): "evidence_source_type",
         ("evidence", "kind"): "evidence_kind",
+        ("contacts", "type"): "contact_type",
+        ("contacts", "department"): "department",
+        ("contacts", "origin"): "contact_origin",
+        ("contact_checks", "type"): "contact_type",
+        ("contact_checks", "line_type"): "phone_line_type",
+        ("jobs", "status"): "job_status",
+        ("job_items", "step"): "step",
+        ("job_items", "status"): "job_item_status",
+        ("suppression_list", "type"): "contact_type",
+        ("suppression_list", "reason"): "suppression_reason",
     }
     for (table, col), type_name in expected.items():
         t = Base.metadata.tables[table].c[col].type
@@ -159,3 +236,43 @@ def test_pks_and_defaults() -> None:
     assert str(t["imports"].c.row_count.server_default.arg) == "0"  # type: ignore[union-attr]
     assert t["companies"].c.created_at.server_default is None
     assert t["domains"].c.catch_all.nullable is True
+
+
+def test_job_items_seq_identity() -> None:
+    seq = Base.metadata.tables["job_items"].c.seq
+    assert isinstance(seq.type, BigInteger)
+    assert seq.identity is not None
+    assert seq.identity.always is True
+    assert seq.nullable is False
+
+
+def test_contacts_flags_default_false() -> None:
+    c = Base.metadata.tables["contacts"].c
+    for name in ("looks_personal", "deobfuscated"):
+        assert c[name].nullable is False
+        assert str(c[name].server_default.arg) == "false"  # type: ignore[union-attr]
+    assert str(c.department.server_default.arg) == "UNKNOWN"  # type: ignore[union-attr]
+
+
+def test_contact_checks_status_is_varchar_20() -> None:
+    t = Base.metadata.tables["contact_checks"]
+    status = t.c.status.type
+    assert isinstance(status, String)
+    assert not isinstance(status, Enum)
+    assert status.length == 20
+    assert [c.name for c in t.primary_key] == ["type", "value_hash"]
+    assert [c.name for c in Base.metadata.tables["suppression_list"].primary_key] == [
+        "type",
+        "value_hash",
+    ]
+
+
+def test_jobs_seed_cursor_varchar_14() -> None:
+    t = Base.metadata.tables["jobs"]
+    assert isinstance(t.c.seed_cursor.type, String)
+    assert t.c.seed_cursor.type.length == 14
+    assert t.c.seed_cursor.nullable is True
+    assert str(t.c.reserved_usd.server_default.arg) == "0"  # type: ignore[union-attr]
+    assert str(t.c.status.server_default.arg) == "QUEUED"  # type: ignore[union-attr]
+    assert t.c.options.server_default is None
+    assert Base.metadata.tables["job_items"].c.priority.type.__class__.__name__ == "SmallInteger"

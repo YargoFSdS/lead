@@ -10,16 +10,19 @@ from typing import Any
 
 from sqlalchemy import (
     CHAR,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     MetaData,
     Numeric,
     PrimaryKeyConstraint,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -32,7 +35,10 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.domain.enums import (
     CompanyDomainState,
+    ContactOrigin,
+    ContactType,
     DecidedBy,
+    Department,
     DnsStatus,
     DomainLinkKind,
     DomainLinkStatus,
@@ -43,9 +49,14 @@ from app.domain.enums import (
     EvidenceSourceType,
     ImportKind,
     ImportStatus,
+    JobItemStatus,
+    JobStatus,
     MxStatus,
+    PhoneLineType,
     RegistryStatus,
     SharedReason,
+    Step,
+    SuppressionReason,
 )
 
 NAMING = {
@@ -279,3 +290,185 @@ class CompanyDomainEvidenceRow(Base):
     evidence_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("evidence.id", ondelete="CASCADE")
     )
+
+
+class ContactRow(Base):
+    __tablename__ = "contacts"
+    __table_args__ = (
+        CheckConstraint("num_nonnulls(company_id, domain_id) = 1", name="one_owner"),
+        CheckConstraint(
+            "(origin IN ('IMPORT', 'REGISTRY')) = (company_id IS NOT NULL)",
+            name="origin_owner",
+        ),
+        CheckConstraint(_HASH64.format(c="value_hash"), name="value_hash"),
+        CheckConstraint(
+            "department_confidence IS NULL OR "
+            "(department_confidence >= 0 AND department_confidence <= 1)",
+            name="dept_confidence",
+        ),
+        Index(
+            "uq_contacts_company_value",
+            "company_id",
+            "type",
+            "normalized_value",
+            unique=True,
+            postgresql_where=text("company_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_contacts_domain_value",
+            "domain_id",
+            "type",
+            "normalized_value",
+            unique=True,
+            postgresql_where=text("domain_id IS NOT NULL"),
+        ),
+        Index(None, "type", "value_hash"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    company_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("companies.id", ondelete="CASCADE")
+    )
+    domain_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("domains.id", ondelete="CASCADE")
+    )
+    type: Mapped[ContactType] = mapped_column(_enum(ContactType, "contact_type"))
+    normalized_value: Mapped[str] = mapped_column(Text)
+    value_hash: Mapped[str] = mapped_column(CHAR(64))
+    department: Mapped[Department] = mapped_column(
+        _enum(Department, "department"), server_default="UNKNOWN"
+    )
+    department_confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
+    rule_id: Mapped[str | None] = mapped_column(Text)
+    origin: Mapped[ContactOrigin] = mapped_column(_enum(ContactOrigin, "contact_origin"))
+    looks_personal: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    deobfuscated: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    evidence_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("evidence.id", ondelete="SET NULL")
+    )
+    first_seen_at: Mapped[dt.datetime] = mapped_column(_TS)
+    last_seen_at: Mapped[dt.datetime] = mapped_column(_TS)
+
+
+class ContactCheckRow(Base):
+    __tablename__ = "contact_checks"
+    __table_args__ = (
+        PrimaryKeyConstraint("type", "value_hash"),
+        CheckConstraint(
+            "(type = 'EMAIL' AND status IN ('NOT_CHECKED','SYNTAX_INVALID','DOMAIN_INVALID',"
+            "'DELIVERABLE','UNDELIVERABLE','CATCH_ALL','UNKNOWN','TEMPORARY_ERROR')) "
+            "OR (type = 'PHONE' AND status IN ('INVALID','FORMAT_VALID','UNKNOWN'))",
+            name="status_by_type",
+        ),
+        CheckConstraint("type = 'PHONE' OR line_type IS NULL", name="line_type"),
+        CheckConstraint(_HASH64.format(c="value_hash"), name="value_hash"),
+    )
+
+    type: Mapped[ContactType] = mapped_column(_enum(ContactType, "contact_type"))
+    value_hash: Mapped[str] = mapped_column(CHAR(64))
+    status: Mapped[str] = mapped_column(String(20))
+    line_type: Mapped[PhoneLineType | None] = mapped_column(_enum(PhoneLineType, "phone_line_type"))
+    provider: Mapped[str] = mapped_column(Text)
+    checked_at: Mapped[dt.datetime] = mapped_column(_TS)
+    expires_at: Mapped[dt.datetime | None] = mapped_column(_TS)
+    metadata_minimized: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+
+
+class JobRow(Base):
+    __tablename__ = "jobs"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key"),
+        CheckConstraint("budget_usd >= 0 AND reserved_usd >= 0 AND spent_usd >= 0", name="money"),
+        CheckConstraint("max_companies IS NULL OR max_companies > 0", name="max_companies"),
+        Index(None, "status"),
+        Index(None, "import_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    import_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("imports.id", ondelete="RESTRICT")
+    )
+    status: Mapped[JobStatus] = mapped_column(
+        _enum(JobStatus, "job_status"), server_default="QUEUED"
+    )
+    options: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    max_companies: Mapped[int | None] = mapped_column(Integer)
+    budget_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
+    reserved_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default=text("0"))
+    spent_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default=text("0"))
+    counters: Mapped[dict[str, int]] = mapped_column(JSONB, server_default=text("'{}'"))
+    idempotency_key: Mapped[str | None] = mapped_column(Text)
+    seed_cursor: Mapped[str | None] = mapped_column(String(14))
+    seeded_at: Mapped[dt.datetime | None] = mapped_column(_TS)
+    created_at: Mapped[dt.datetime] = mapped_column(_TS)
+    started_at: Mapped[dt.datetime | None] = mapped_column(_TS)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(_TS)
+
+
+class JobItemRow(Base):
+    __tablename__ = "job_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "company_id", "step"),
+        CheckConstraint("attempt_count >= 0", name="attempt"),
+        CheckConstraint("priority BETWEEN 0 AND 5", name="priority"),
+        Index(None, "status", "next_retry_at"),
+        Index("ix_job_items_claim", "job_id", "status", text("priority DESC"), "seq"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    job_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("jobs.id", ondelete="CASCADE"))
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("companies.id", ondelete="CASCADE")
+    )
+    step: Mapped[Step] = mapped_column(_enum(Step, "step"))
+    status: Mapped[JobItemStatus] = mapped_column(
+        _enum(JobItemStatus, "job_item_status"), server_default="PENDING"
+    )
+    priority: Mapped[int] = mapped_column(SmallInteger)
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(always=True), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    next_retry_at: Mapped[dt.datetime | None] = mapped_column(_TS)
+    locked_until: Mapped[dt.datetime | None] = mapped_column(_TS)
+    error_code: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(_TS)
+    updated_at: Mapped[dt.datetime] = mapped_column(_TS)
+
+
+class ProviderUsageRow(Base):
+    __tablename__ = "provider_usage"
+    __table_args__ = (
+        CheckConstraint("units >= 0", name="units"),
+        CheckConstraint(
+            "estimated_cost_usd >= 0 AND (actual_cost_usd IS NULL OR actual_cost_usd >= 0)",
+            name="costs",
+        ),
+        Index(None, "job_id", "provider", "operation"),
+        Index(None, "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    job_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("jobs.id", ondelete="SET NULL")
+    )
+    provider: Mapped[str] = mapped_column(Text)
+    operation: Mapped[str] = mapped_column(Text)
+    units: Mapped[int] = mapped_column(Integer)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
+    actual_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    metadata_minimized: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    created_at: Mapped[dt.datetime] = mapped_column(_TS)
+
+
+class SuppressionRow(Base):
+    __tablename__ = "suppression_list"
+    __table_args__ = (
+        PrimaryKeyConstraint("type", "value_hash"),
+        CheckConstraint(_HASH64.format(c="value_hash"), name="value_hash"),
+    )
+
+    type: Mapped[ContactType] = mapped_column(_enum(ContactType, "contact_type"))
+    value_hash: Mapped[str] = mapped_column(CHAR(64))
+    reason: Mapped[SuppressionReason] = mapped_column(
+        _enum(SuppressionReason, "suppression_reason")
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(_TS)
