@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+
+from app.core.clock import FrozenClock
 
 
 @dataclass
@@ -152,18 +155,18 @@ def _given_23(valor: str) -> None:
 
 
 @given(parsers.parse('o relógio marca "{iso}"'))
-def _given_24(iso: str) -> None:
-    raise NotImplementedError('F0-12: o relógio marca "{iso}"')
+def _given_24(clock: FrozenClock, iso: str) -> None:
+    clock.set(datetime.fromisoformat(iso))
 
 
 @given(parsers.parse("passam {n:d} dias"))
-def _given_25(n: int) -> None:
-    raise NotImplementedError("F0-12: passam {n:d} dias")
+def _given_25(clock: FrozenClock, n: int) -> None:
+    clock.advance(timedelta(days=n))
 
 
 @given(parsers.parse("passam {n:d} segundos"))
-def _given_26(n: int) -> None:
-    raise NotImplementedError("F0-12: passam {n:d} segundos")
+def _given_26(clock: FrozenClock, n: int) -> None:
+    clock.advance(n)
 
 
 @given(parsers.parse('a página "{url}" responde com o arquivo "{caminho}"'))

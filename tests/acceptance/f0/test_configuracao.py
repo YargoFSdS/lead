@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import socket
+from pathlib import Path
+
+from pydantic import ValidationError
 from pytest_bdd import given, parsers, scenarios, then, when
+from pytest_socket import SocketBlockedError, SocketConnectBlockedError
+
+from app.core.settings import Settings
+from tests.acceptance.conftest import ScenarioState
 
 scenarios("f0/configuracao.feature")
 
 
 @given(parsers.parse("a configuração padrão do arquivo .env.example"))
-def _given_1() -> None:
-    raise NotImplementedError("F0-12: a configuração padrão do arquivo .env.example")
+def _given_1(ctx: ScenarioState) -> None:
+    env: dict[str, str] = {}
+    for linha in Path(".env.example").read_text(encoding="utf-8").splitlines():
+        if linha.strip() and not linha.startswith("#"):
+            nome, _, valor = linha.partition("=")
+            env[nome] = valor
+    ctx.extra["env"] = env
 
 
 @given(parsers.re(r'a variável "(?P<nome>[^"]*)" igual a "(?P<valor>[^"]*)"'))
-def _given_2(nome: str, valor: str) -> None:
-    raise NotImplementedError('F0-12: a variável "(?P<nome>[^"]*)" igual a "(?P<valor>[^"]*)"')
+def _given_2(ctx: ScenarioState, nome: str, valor: str) -> None:
+    ctx.extra.setdefault("env", {})[nome] = valor
 
 
 @given(parsers.parse('o arquivo de tarifas "{caminho}"'))
@@ -28,8 +41,12 @@ def _when_1() -> None:
 
 
 @when(parsers.parse("a configuração é carregada"))
-def _when_2() -> None:
-    raise NotImplementedError("F0-12: a configuração é carregada")
+def _when_2(ctx: ScenarioState) -> None:
+    env = {nome.lower(): valor for nome, valor in ctx.extra.get("env", {}).items()}
+    try:
+        ctx.result = Settings(_env_file=None, **env)
+    except ValidationError as erro:
+        ctx.error = erro
 
 
 @when(
@@ -44,15 +61,20 @@ def _when_3(quantidade: int, operacao: str, provedor: str, data: str) -> None:
 
 
 @when(parsers.parse('um teste tenta abrir uma conexão TCP com "{host}" na porta {porta:d}'))
-def _when_4(host: str, porta: int) -> None:
-    raise NotImplementedError(
-        'F0-12: um teste tenta abrir uma conexão TCP com "{host}" na porta {porta:d}'
-    )
+def _when_4(ctx: ScenarioState, host: str, porta: int) -> None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.connect((host, porta))
+    except (SocketBlockedError, SocketConnectBlockedError) as erro:
+        ctx.error = erro
 
 
 @when(parsers.parse('um teste tenta resolver o nome "{nome}" pelo DNS do sistema'))
-def _when_5(nome: str) -> None:
-    raise NotImplementedError('F0-12: um teste tenta resolver o nome "{nome}" pelo DNS do sistema')
+def _when_5(ctx: ScenarioState, nome: str) -> None:
+    try:
+        socket.getaddrinfo(nome, 80)
+    except SocketBlockedError as erro:
+        ctx.error = erro
 
 
 @when(parsers.parse("os fakes são consultados sem nenhuma configuração de cenário"))
@@ -76,18 +98,22 @@ def _then_3() -> None:
 
 
 @then(parsers.parse('a configuração é recusada com o erro "{codigo}"'))
-def _then_4(codigo: str) -> None:
-    raise NotImplementedError('F0-12: a configuração é recusada com o erro "{codigo}"')
+def _then_4(ctx: ScenarioState, codigo: str) -> None:
+    assert isinstance(ctx.error, ValidationError)
+    assert codigo in str(ctx.error)
 
 
 @then(parsers.parse("a configuração é aceita"))
-def _then_5() -> None:
-    raise NotImplementedError("F0-12: a configuração é aceita")
+def _then_5(ctx: ScenarioState) -> None:
+    assert ctx.error is None
+    assert isinstance(ctx.result, Settings)
 
 
 @then(parsers.parse('a representação textual da configuração não contém "{texto}"'))
-def _then_6(texto: str) -> None:
-    raise NotImplementedError('F0-12: a representação textual da configuração não contém "{texto}"')
+def _then_6(ctx: ScenarioState, texto: str) -> None:
+    assert isinstance(ctx.result, Settings)
+    assert texto not in repr(ctx.result)
+    assert texto not in str(ctx.result)
 
 
 @then(parsers.parse('o custo calculado é "{valor}"'))
@@ -101,13 +127,13 @@ def _then_8(codigo: str) -> None:
 
 
 @then(parsers.parse("a conexão é bloqueada pelo ambiente de teste"))
-def _then_9() -> None:
-    raise NotImplementedError("F0-12: a conexão é bloqueada pelo ambiente de teste")
+def _then_9(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, (SocketBlockedError, SocketConnectBlockedError))
 
 
 @then(parsers.parse("a resolução é bloqueada pelo ambiente de teste"))
-def _then_10() -> None:
-    raise NotImplementedError("F0-12: a resolução é bloqueada pelo ambiente de teste")
+def _then_10(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, SocketBlockedError)
 
 
 @then(parsers.parse("a busca fake devolve {n:d} resultados"))
