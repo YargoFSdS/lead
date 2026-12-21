@@ -1,24 +1,38 @@
-"""Ganchos globais do pytest (spec 00, §9.1). As demais fixtures chegam nas tarefas seguintes."""
+"""Ganchos e fixtures globais do pytest (spec 00, §9.1)."""
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import os
 import socket
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from pytest_socket import SocketBlockedError
+from sqlalchemy import Connection, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
 
 from app.core.clock import FrozenClock
 from app.core.logging import JsonFormatter, RedactingFilter
 from app.core.settings import Settings
+from app.repositories.models import Base
 from tests.fixtures.cnpj import CnpjFactory
 
+T = TypeVar("T")
 TEST_NOW = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
 TEST_DATABASE_URL = os.environ.get(  # o .env NÃO é lido nos testes
     "TEST_DATABASE_URL", "postgresql+asyncpg://app:localdev@localhost:54321/leads_test"
@@ -38,6 +52,104 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if uses_db or DB_DIRS.intersection(item.path.relative_to(config.rootpath).parts):
             item.add_marker(pytest.mark.db)
             item.add_marker(pytest.mark.allow_hosts([host]))
+
+
+@pytest.fixture(scope="session")
+def _runner() -> Iterator[asyncio.Runner]:
+    with asyncio.Runner() as runner:
+        yield runner
+
+
+@pytest.fixture(scope="session")
+def run(_runner: asyncio.Runner) -> Callable[[Awaitable[T]], T]:
+    """Executa um aguardável no laço único dos testes síncronos (steps BDD e testes [db])."""
+
+    async def _await(aw: Awaitable[T]) -> T:
+        return await aw
+
+    def _run(aw: Awaitable[T]) -> T:
+        return _runner.run(_await(aw))
+
+    return _run
+
+
+def _alembic(connection: Connection, action: str, revision: str) -> None:
+    cfg = Config("alembic.ini")
+    cfg.attributes["connection"] = connection
+    getattr(command, action)(cfg, revision)
+
+
+@pytest.fixture(scope="session")
+def db_engine(run: Callable[..., Any]) -> Iterator[AsyncEngine]:
+    engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
+
+    async def _reset_schema() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+            await conn.run_sync(_alembic, "upgrade", "head")
+
+    run(_reset_schema())
+    yield engine
+    run(engine.dispose())
+
+
+@pytest.fixture
+def db_connection(db_engine: AsyncEngine, run: Callable[..., Any]) -> Iterator[AsyncConnection]:
+    conn = run(db_engine.connect())
+    trans = run(conn.begin())
+    yield conn
+    run(trans.rollback())
+    run(conn.close())
+
+
+@pytest.fixture
+def session_factory(db_connection: AsyncConnection) -> async_sessionmaker[AsyncSession]:
+    """Fábrica cujas sessões vivem dentro da transação do teste: commit vira SAVEPOINT."""
+    return async_sessionmaker(
+        bind=db_connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+    )
+
+
+@pytest.fixture
+def db_session(
+    session_factory: async_sessionmaker[AsyncSession], run: Callable[..., Any]
+) -> Iterator[AsyncSession]:
+    session = session_factory()
+    yield session
+    run(session.close())
+
+
+@pytest.fixture
+def committed_session_factory(
+    db_engine: AsyncEngine, run: Callable[..., Any]
+) -> Iterator[async_sessionmaker[AsyncSession]]:
+    """Sessões em conexões reais (commit de verdade); só para testes de concorrência."""
+    yield async_sessionmaker(bind=db_engine, expire_on_commit=False)
+    names = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
+
+    async def _truncate() -> None:
+        async with db_engine.begin() as conn:
+            await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+
+    run(_truncate())
+
+
+@pytest.fixture
+def migrations_engine(run: Callable[..., Any]) -> Iterator[AsyncEngine]:
+    """Engine em `<banco de teste>_migrations`; `public` zerado antes e depois."""
+    url = make_url(TEST_DATABASE_URL)
+    engine = create_async_engine(url.set(database=f"{url.database}_migrations"), poolclass=NullPool)
+
+    async def _reset() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP SCHEMA public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+
+    run(_reset())
+    yield engine
+    run(_reset())
+    run(engine.dispose())
 
 
 @pytest.fixture
