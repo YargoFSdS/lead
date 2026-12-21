@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -568,20 +569,23 @@ def test_add_evidence_deduplica_e_calcula_hash(
     db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
 ) -> None:
     cid, did = _link_setup(run, db_session, make_company)
-    first = run(evidence_repo.add_evidence(db_session, _evidence(did, cid)))
-    again = run(evidence_repo.add_evidence(db_session, _evidence(did, cid)))
+    first = run(evidence_repo.add_evidence(db_session, _evidence(did, cid), now=TEST_NOW))
+    again = run(evidence_repo.add_evidence(db_session, _evidence(did, cid), now=TEST_NOW))
     assert first == again
     rows = run(db_session.execute(select(EvidenceRow).where(EvidenceRow.domain_id == did))).all()
     assert len(rows) == 1
-    expected = hashlib.sha256(b"CNPJ_EXACT|https://empresa.example/|trecho").hexdigest()
+    expected = hashlib.sha256(b"CNPJ_EXACT\x1fhttps://empresa.example/\x1ftrecho").hexdigest()
     assert rows[0][0].content_hash == expected
     # sem empresa (evidência de contato) é outra chave de unicidade
-    no_company = run(evidence_repo.add_evidence(db_session, _evidence(did, None)))
+    no_company = run(evidence_repo.add_evidence(db_session, _evidence(did, None), now=TEST_NOW))
     assert no_company != first
-    assert run(evidence_repo.add_evidence(db_session, _evidence(did, None))) == no_company
-    assert run(evidence_repo.add_evidence(db_session, _evidence(did, cid, "x" * 300)))
+    assert (
+        run(evidence_repo.add_evidence(db_session, _evidence(did, None), now=TEST_NOW))
+        == no_company
+    )
+    assert run(evidence_repo.add_evidence(db_session, _evidence(did, cid, "x" * 300), now=TEST_NOW))
     with pytest.raises(ValueError, match="excerpt"):
-        run(evidence_repo.add_evidence(db_session, _evidence(did, cid, "x" * 301)))
+        run(evidence_repo.add_evidence(db_session, _evidence(did, cid, "x" * 301), now=TEST_NOW))
 
 
 def test_attach_evidence_repetido(
@@ -591,7 +595,7 @@ def test_attach_evidence_repetido(
     link_id = run(
         links_repo.propose_link(db_session, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
     )
-    ev = run(evidence_repo.add_evidence(db_session, _evidence(did, cid)))
+    ev = run(evidence_repo.add_evidence(db_session, _evidence(did, cid), now=TEST_NOW))
     run(links_repo.attach_evidence(db_session, link_id, [ev]))
     run(links_repo.attach_evidence(db_session, link_id, [ev]))
     run(links_repo.attach_evidence(db_session, link_id, []))
@@ -695,6 +699,36 @@ def _decide(
     return applied
 
 
+def _state(
+    run: Callable[..., Any],
+    s: AsyncSession,
+    cid: Any,
+    did: Any,
+    status: DomainLinkStatus,
+    by: DecidedBy,
+    now: datetime = TEST_NOW,
+) -> Any:
+    """Monta o estado pelo caminho que `decide_link` permite (ADR-0007); devolve o id do vínculo."""
+    link_id = run(
+        links_repo.propose_link(
+            s,
+            LinkProposal(
+                company_id=cid,
+                domain_id=did,
+                kind=DomainLinkKind.WEBSITE,
+                source=DomainSource.HEURISTIC,
+            ),
+            now=now,
+        )
+    )
+    if by == DecidedBy.LLM:  # o LLM só decide sobre o que a regra pôs em revisão
+        assert _decide(
+            run, s, _decision(cid, did, DomainLinkStatus.REVIEW_REQUIRED, DecidedBy.RULE), now
+        )
+    assert _decide(run, s, _decision(cid, did, status, by), now)
+    return link_id
+
+
 def _status(run: Callable[..., Any], s: AsyncSession, cid: Any, did: Any) -> Any:
     link = run(links_repo.get_link(s, cid, did, DomainLinkKind.WEBSITE))
     assert link is not None
@@ -725,9 +759,10 @@ def test_decide_link_grava_vinculo_novo_e_campos(
     db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
 ) -> None:
     cid, did = _link_setup(run, db_session, make_company)
-    assert _decide(run, db_session, _decision(cid, did, DomainLinkStatus.CONFIRMED, DecidedBy.LLM))
+    assert _decide(run, db_session, _decision(cid, did, DomainLinkStatus.CONFIRMED, DecidedBy.RULE))
     link = run(links_repo.get_link(db_session, cid, did, DomainLinkKind.WEBSITE))
     assert link is not None
+    assert link.evidence_seq_at_decision == 0
     assert link.source == DomainSource.HEURISTIC
     assert link.reasons == ["R1"]
     assert float(link.confidence) == 0.5
@@ -796,7 +831,7 @@ def test_decide_link_autoridade(
     applied: bool,
 ) -> None:
     cid, did = _link_setup(run, db_session, make_company)
-    assert _decide(run, db_session, _decision(cid, did, first[0], first[1]))
+    _state(run, db_session, cid, did, first[0], first[1])
     result = _decide(run, db_session, _decision(cid, did, second[1], second[0]), _LATER)
     assert result is applied
     expected = (second[1], second[0]) if applied else first
@@ -818,9 +853,10 @@ def test_decide_link_source_segue_a_regra_do_propose(
     assert link.source == DomainSource.INFORMED  # HEURISTIC é mais fraca
 
 
-def _confirmed_by_llm(run: Callable[..., Any], s: AsyncSession, cid: Any, did: Any) -> Any:
-    assert _decide(run, s, _decision(cid, did, DomainLinkStatus.CONFIRMED, DecidedBy.LLM))
-    return run(links_repo.get_link(s, cid, did, DomainLinkKind.WEBSITE)).id
+def _confirmed_by_llm(
+    run: Callable[..., Any], s: AsyncSession, cid: Any, did: Any, now: datetime = TEST_NOW
+) -> Any:
+    return _state(run, s, cid, did, DomainLinkStatus.CONFIRMED, DecidedBy.LLM, now)
 
 
 def _evidence_at(did: Any, cid: Any, when: datetime, excerpt: str = "trecho") -> EvidenceCreate:
@@ -843,10 +879,24 @@ def test_decide_link_guarda_do_confirmado_por_ia(
     demote = _decision(cid, did, DomainLinkStatus.REVIEW_REQUIRED, DecidedBy.RULE)
     # sem evidência
     assert not _decide(run, db_session, demote, _LATER)
-    # evidência do mesmo instante da decisão (captured_at == checked_at) não é nova
-    old = run(evidence_repo.add_evidence(db_session, _evidence_at(did, cid, TEST_NOW, "antiga")))
-    run(links_repo.attach_evidence(db_session, link_id, [old]))
-    assert not _decide(run, db_session, demote, _LATER)
+    # evidência ligada ANTES da decisão do LLM (seq <= evidence_seq_at_decision) não é nova
+    cid_b, did_b = _link_setup(run, db_session, make_company, "antes.example")
+    link_b = _state(run, db_session, cid_b, did_b, DomainLinkStatus.REVIEW_REQUIRED, DecidedBy.RULE)
+    old = run(
+        evidence_repo.add_evidence(
+            db_session, _evidence_at(did_b, cid_b, TEST_NOW, "antiga"), now=TEST_NOW
+        )
+    )
+    run(links_repo.attach_evidence(db_session, link_b, [old]))
+    assert _decide(
+        run, db_session, _decision(cid_b, did_b, DomainLinkStatus.CONFIRMED, DecidedBy.LLM)
+    )
+    assert not _decide(
+        run,
+        db_session,
+        _decision(cid_b, did_b, DomainLinkStatus.REVIEW_REQUIRED, DecidedBy.RULE),
+        _LATER,
+    )
     # evidência nova, mas ligada a OUTRO vínculo da mesma empresa, não conta
     other_domain = run(domains_repo.get_or_create_domain(db_session, "outra.example"))
     other_id = run(
@@ -855,14 +905,20 @@ def test_decide_link_guarda_do_confirmado_por_ia(
         )
     )
     foreign = run(
-        evidence_repo.add_evidence(db_session, _evidence_at(other_domain.id, cid, _LATER, "outra"))
+        evidence_repo.add_evidence(
+            db_session, _evidence_at(other_domain.id, cid, TEST_NOW, "outra"), now=TEST_NOW
+        )
     )
     run(links_repo.attach_evidence(db_session, other_id, [foreign]))
     assert not _decide(run, db_session, demote, _LATER)
     assert _status(run, db_session, cid, did) == (DomainLinkStatus.CONFIRMED, DecidedBy.LLM)
     assert _company_state(run, db_session, cid) == CompanyDomainState.CONFIRMED
-    # evidência nova ligada ao vínculo
-    new = run(evidence_repo.add_evidence(db_session, _evidence_at(did, cid, _LATER, "nova")))
+    # evidência nova ligada ao vínculo, depois da decisão: a data de captura não importa
+    new = run(
+        evidence_repo.add_evidence(
+            db_session, _evidence_at(did, cid, TEST_NOW, "nova"), now=TEST_NOW
+        )
+    )
     run(links_repo.attach_evidence(db_session, link_id, [new]))
     assert _decide(run, db_session, demote, _LATER)
     assert _status(run, db_session, cid, did) == (DomainLinkStatus.REVIEW_REQUIRED, DecidedBy.RULE)
@@ -1116,6 +1172,7 @@ def test_upsert_contact_evidencia_so_se_nula(
                         excerpt=excerpt,
                         captured_at=TEST_NOW,
                     ),
+                    now=TEST_NOW,
                 )
             ),
         )
@@ -1326,7 +1383,9 @@ def _site_evidence(
     run: Callable[..., Any], s: AsyncSession, excerpt: str
 ) -> tuple[uuid.UUID, uuid.UUID]:
     did = run(domains_repo.get_or_create_domain(s, "empresa.example")).id
-    ev = run(evidence_repo.add_evidence(s, _evidence_at(did, None, TEST_NOW, excerpt)))
+    ev = run(
+        evidence_repo.add_evidence(s, _evidence_at(did, None, TEST_NOW, excerpt), now=TEST_NOW)
+    )
     return did, ev
 
 
@@ -1376,7 +1435,7 @@ def test_add_suppression_redige_evidencia_usada_por_outro_contato(
     assert row is not None
     assert row.excerpt == "fale com [suprimido] ou vendas@x.example"
     expected = hashlib.sha256(
-        f"{row.kind.value}|{row.source_url}|{row.excerpt}".encode()
+        f"{row.kind.value}\x1f{row.source_url}\x1f{row.excerpt}".encode()
     ).hexdigest()
     assert row.content_hash == expected != old_hash
 
@@ -2098,3 +2157,778 @@ def test_claim_concorrente_nunca_entrega_o_mesmo_item(
     all_ids = [i for batch in batches for i in batch]
     assert len(all_ids) == len(set(all_ids)) == 10
     assert sorted(len(b) for b in batches) == [0, 4, 6]
+
+
+# ---------- ADR-0007: vínculos, concorrência e autoridade (R17, R26, R34) ----------
+# As sondas da revisão adversarial, com a asserção invertida (spec 00 §8).
+
+_W = DomainLinkKind.WEBSITE
+_RR = DomainLinkStatus.REVIEW_REQUIRED
+_CONF = DomainLinkStatus.CONFIRMED
+_REJ = DomainLinkStatus.REJECTED
+
+
+def _dec(
+    cid: Any,
+    did: Any,
+    status: DomainLinkStatus,
+    by: DecidedBy,
+    reasons: tuple[str, ...] = ("R1",),
+    source: DomainSource = DomainSource.HEURISTIC,
+) -> LinkDecision:
+    return LinkDecision(
+        company_id=cid,
+        domain_id=did,
+        kind=_W,
+        source=source,
+        status=status,
+        decided_by=by,
+        reasons=reasons,
+        confidence=0.9,
+    )
+
+
+def _ev7(
+    did: Any,
+    cid: Any,
+    excerpt: str = "trecho",
+    url: str = "https://empresa.example/",
+    kind: EvidenceKind = EvidenceKind.CNPJ_OTHER_ROOT,
+) -> EvidenceCreate:
+    return EvidenceCreate(
+        domain_id=did,
+        company_id=cid,
+        source_type=EvidenceSourceType.PAGE_TEXT,
+        kind=kind,
+        source_url=url,
+        excerpt=excerpt,
+        captured_at=TEST_NOW,
+    )
+
+
+def _add_ev(run: Callable[..., Any], s: AsyncSession, data: EvidenceCreate) -> Any:
+    return run(evidence_repo.add_evidence(s, data, now=TEST_NOW))
+
+
+def _link(run: Callable[..., Any], s: AsyncSession, cid: Any, did: Any) -> CompanyDomainRow:
+    link = run(links_repo.get_link(s, cid, did, _W))
+    assert link is not None
+    return cast(CompanyDomainRow, link)
+
+
+def test_adr7_p3_llm_nao_reconfirma_apos_mark_shared(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    _state(run, s, cid, did, _CONF, DecidedBy.RULE)
+    run(domains_repo.mark_shared(s, did, SharedReason.LINK_ROOT_COUNT, now=_LATER))
+    assert _status(run, s, cid, did) == (_RR, DecidedBy.RULE)
+    ok = _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM, ("LLM",)), _LATER)
+    assert ok is False
+    assert _status(run, s, cid, did) == (_RR, DecidedBy.RULE)
+    assert "DOMAIN_SHARED" in _link(run, s, cid, did).reasons
+    assert _company_state(run, s, cid) == CompanyDomainState.REVIEW_REQUIRED
+
+
+def test_adr7_p3b_dominio_compartilhado_so_humano_confirma(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    run(domains_repo.mark_shared(s, did, SharedReason.MANUAL, now=TEST_NOW))
+    # sem vínculo ainda: o LLM não cria e a regra não confirma
+    assert not _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), _LATER)
+    assert run(links_repo.get_link(s, cid, did, _W)) is None
+    assert not _decide(run, s, _dec(cid, did, _CONF, DecidedBy.RULE), _LATER)
+    assert run(links_repo.get_link(s, cid, did, _W)) is None
+    # D1: REVIEW_REQUIRED por RULE em domínio compartilhado
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE), _LATER)
+    assert not _decide(run, s, _dec(cid, did, _CONF, DecidedBy.RULE), _LATER)
+    assert not _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), _LATER)
+    assert _status(run, s, cid, did) == (_RR, DecidedBy.RULE)
+    assert _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.HUMAN), _LATER)
+    assert _status(run, s, cid, did) == (_CONF, DecidedBy.HUMAN)
+
+
+def test_adr7_p4_llm_nao_cria_nem_decide_candidate(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    informed = _dec(cid, did, _CONF, DecidedBy.LLM, source=DomainSource.INFORMED)
+    assert not _decide(run, s, informed)
+    assert run(links_repo.get_link(s, cid, did, _W)) is None
+    other = run(domains_repo.get_or_create_domain(s, "outra.example"))
+    run(links_repo.propose_link(s, _proposal(cid, other.id, DomainSource.SEARCH), now=TEST_NOW))
+    assert not _decide(run, s, _dec(cid, other.id, _CONF, DecidedBy.LLM))
+    link = _link(run, s, cid, other.id)
+    assert (link.status, link.decided_by) == (DomainLinkStatus.CANDIDATE, None)
+
+
+def test_adr7_d2_llm_so_na_zona_cinzenta(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    # CONFIRMED e REJECTED por RULE: o LLM não mexe
+    for fqdn, status in (("c.example", _CONF), ("r.example", _REJ)):
+        d = run(domains_repo.get_or_create_domain(s, fqdn)).id
+        _state(run, s, cid, d, status, DecidedBy.RULE)
+        assert not _decide(run, s, _dec(cid, d, _REJ, DecidedBy.LLM), _LATER)
+        assert not _decide(run, s, _dec(cid, d, _CONF, DecidedBy.LLM), _LATER)
+        assert _status(run, s, cid, d) == (status, DecidedBy.RULE)
+    # por HUMAN também não
+    h = run(domains_repo.get_or_create_domain(s, "h.example")).id
+    _state(run, s, cid, h, _RR, DecidedBy.HUMAN)
+    assert not _decide(run, s, _dec(cid, h, _REJ, DecidedBy.LLM), _LATER)
+    # REVIEW_REQUIRED por RULE sem DOMAIN_SHARED: zona cinzenta, e depois a condição (b)
+    run(links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW))
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), _LATER)
+    assert _decide(run, s, _dec(cid, did, _REJ, DecidedBy.LLM), _LATER)
+    assert _status(run, s, cid, did) == (_REJ, DecidedBy.LLM)
+
+
+def test_adr7_d2_llm_sem_vinculo_rebaixado_por_compartilhamento(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    _state(run, s, cid, did, _CONF, DecidedBy.RULE)
+    run(domains_repo.mark_shared(s, did, SharedReason.MANUAL, now=TEST_NOW))
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.LLM), _LATER)
+    assert not _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), _LATER)
+    # P6: vínculo do LLM rebaixado por mark_shared aceita decisão do LLM, nunca CONFIRMED
+    c2, d2 = _link_setup(run, s, make_company, "p6.example")
+    _confirmed_by_llm(run, s, c2, d2)
+    run(domains_repo.mark_shared(s, d2, SharedReason.MANUAL, now=_LATER))
+    assert _status(run, s, c2, d2) == (_RR, DecidedBy.LLM)
+    assert not _decide(run, s, _dec(c2, d2, _CONF, DecidedBy.LLM), _LATER)
+    assert _decide(run, s, _dec(c2, d2, _REJ, DecidedBy.LLM), _LATER)
+
+
+def test_adr7_d2_motivos_do_compartilhamento(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    _state(run, s, cid, did, _CONF, DecidedBy.RULE)
+    before = _link(run, s, cid, did)
+    decided_at = before.checked_at
+    run(domains_repo.mark_shared(s, did, SharedReason.MANUAL, now=_LATER))
+    link = _link(run, s, cid, did)
+    assert link.reasons == ["R1", "DOMAIN_SHARED"]
+    assert (link.decided_by, link.checked_at) == (DecidedBy.RULE, decided_at)
+    assert _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE, ("R2",)), _LATER)
+    assert _link(run, s, cid, did).reasons == ["R2", "DOMAIN_SHARED"]
+    assert _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE, ("DOMAIN_SHARED", "R2")), _LATER)
+    assert _link(run, s, cid, did).reasons == ["DOMAIN_SHARED", "R2"]
+    # HUMAN também mantém o motivo
+    assert _decide(run, s, _dec(cid, did, _REJ, DecidedBy.HUMAN, ("manual_review",)), _LATER)
+    assert _link(run, s, cid, did).reasons == ["manual_review", "DOMAIN_SHARED"]
+    # em domínio não compartilhado as reasons são substituídas por inteiro
+    c2, d2 = _link_setup(run, s, make_company, "livre.example")
+    _state(run, s, c2, d2, _CONF, DecidedBy.RULE)
+    assert _decide(run, s, _dec(c2, d2, _REJ, DecidedBy.RULE, ("R9",)), _LATER)
+    assert _link(run, s, c2, d2).reasons == ["R9"]
+
+
+def _evidence_of(run: Callable[..., Any], s: AsyncSession, link_id: Any) -> list[Any]:
+    rows = run(
+        s.execute(
+            select(CompanyDomainEvidenceRow.evidence_id).where(
+                CompanyDomainEvidenceRow.company_domain_id == link_id
+            )
+        )
+    )
+    return list(rows.scalars())
+
+
+def test_adr7_d4_attach_evidence_confere_dominio_e_empresa(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    other_c = make_company(name="Outra SA").id
+    other_d = run(domains_repo.get_or_create_domain(s, "alheio.example")).id
+    link_id = run(
+        links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    good = _add_ev(run, s, _ev7(did, cid, "boa"))
+    no_company = _add_ev(run, s, _ev7(did, None, "sem empresa"))
+    other_domain = _add_ev(run, s, _ev7(other_d, cid, "TRECHO-OUTRO-DOMINIO"))
+    other_company = _add_ev(run, s, _ev7(did, other_c, "TRECHO-OUTRA-EMPRESA"))
+    for bad in (other_domain, other_company, uuid.uuid4()):
+        with pytest.raises(ValueError, match="evidence does not belong to link") as info:
+            run(links_repo.attach_evidence(s, link_id, [good, bad]))
+        text = str(info.value)
+        assert not any(x in text for x in (str(bad), str(link_id), "TRECHO"))
+        assert _evidence_of(run, s, link_id) == []  # nenhuma ligação, nem a válida
+    with pytest.raises(ValueError, match="evidence does not belong to link") as info:
+        run(links_repo.attach_evidence(s, uuid.uuid4(), [good]))
+    run(links_repo.attach_evidence(s, link_id, [no_company]))
+    assert _evidence_of(run, s, link_id) == [no_company]
+    run(links_repo.attach_evidence(s, link_id, []))
+
+
+def _seq(run: Callable[..., Any], s: AsyncSession, link_id: Any, evidence_id: Any) -> int:
+    value = run(
+        s.scalar(
+            select(CompanyDomainEvidenceRow.seq).where(
+                CompanyDomainEvidenceRow.company_domain_id == link_id,
+                CompanyDomainEvidenceRow.evidence_id == evidence_id,
+            )
+        )
+    )
+    return cast(int, value)
+
+
+def test_adr7_d5_seq_na_decisao(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = run(
+        links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    assert _link(run, s, cid, did).evidence_seq_at_decision is None
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    assert _link(run, s, cid, did).evidence_seq_at_decision == 0
+    e1 = _add_ev(run, s, _ev7(did, cid, "um"))
+    e2 = _add_ev(run, s, _ev7(did, cid, "dois"))
+    run(links_repo.attach_evidence(s, link_id, [e1, e2]))
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    top = max(_seq(run, s, link_id, e1), _seq(run, s, link_id, e2))
+    assert _link(run, s, cid, did).evidence_seq_at_decision == top
+
+
+def test_adr7_p6a_evidencia_que_sustentou_a_decisao_nao_e_nova(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = run(
+        links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    e = _add_ev(run, s, _ev7(did, cid, "sustenta"))
+    run(links_repo.attach_evidence(s, link_id, [e]))
+    # o `now` do chamador está atrasado em relação à leitura; a evidência ligou antes de decidir
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), TEST_NOW)
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    assert _status(run, s, cid, did) == (_CONF, DecidedBy.LLM)
+
+
+def test_adr7_p6b_limitacao_aceita_evidencia_ligada_antes_da_gravacao_do_llm(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = run(
+        links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    # a regra lê a página e liga a contradição; o LLM, lento, grava sem tê-la visto
+    e = _add_ev(run, s, _ev7(did, cid, "CNPJ de outra raiz"))
+    run(links_repo.attach_evidence(s, link_id, [e]))
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), TEST_NOW + timedelta(seconds=30))
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    # reler a mesma página não ajuda: `add_evidence` deduplica e `attach_evidence` não cria `seq`
+    assert _add_ev(run, s, _ev7(did, cid, "CNPJ de outra raiz")) == e
+    run(links_repo.attach_evidence(s, link_id, [e]))
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    assert _status(run, s, cid, did) == (_CONF, DecidedBy.LLM)
+    # depois de a regra rebaixar com evidência nova e o LLM reconfirmar, ela não conta mais
+    new = _add_ev(run, s, _ev7(did, cid, "contradição nova"))
+    run(links_repo.attach_evidence(s, link_id, [new]))
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE), _LATER)
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM), _LATER)
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+
+
+def test_adr7_p6c_captured_at_futuro_e_recusado_e_data_nao_conta(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    future = _ev7(did, cid, "futuro")
+    with pytest.raises(ValueError, match="captured_at in the future") as info:
+        run(
+            evidence_repo.add_evidence(
+                s, replace(future, captured_at=TEST_NOW + timedelta(seconds=1)), now=TEST_NOW
+            )
+        )
+    assert "futuro" not in str(info.value)
+    # captured_at == now é aceito, e captured_at antigo não impede a evidência de ser nova
+    ok = run(evidence_repo.add_evidence(s, future, now=TEST_NOW))
+    link_id = _confirmed_by_llm(run, s, cid, did)
+    run(links_repo.attach_evidence(s, link_id, [ok]))
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE), TEST_NOW - timedelta(days=1))
+
+
+def test_adr7_p5_evidencia_de_outro_dominio_ou_empresa_nao_abre_a_guarda(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = _confirmed_by_llm(run, s, cid, did)
+    other_c = make_company(name="Outra SA").id
+    other_d = run(domains_repo.get_or_create_domain(s, "alheio.example")).id
+    foreign = _add_ev(run, s, _ev7(other_d, other_c, "alheia", "https://alheio.example/"))
+    with pytest.raises(ValueError, match="evidence does not belong to link"):
+        run(links_repo.attach_evidence(s, link_id, [foreign]))
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    assert _status(run, s, cid, did) == (_CONF, DecidedBy.LLM)
+
+
+def test_adr7_p8_dois_passos_da_regra_e_aviso_da_t3(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = _confirmed_by_llm(run, s, cid, did)
+    assert not _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    # sem mudança de contrato (ADR-0007, avisos para a T3): a regra confirma sobre o LLM
+    # (R26: RULE >= LLM), vira dona da decisão e a guarda deixa de valer (a T3 trata como um só)
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.RULE), _LATER)
+    assert _decide(run, s, _dec(cid, did, _REJ, DecidedBy.RULE), _LATER)
+    # o que a guarda protege é a decisão do LLM; ela segue exigindo evidência nova
+    c2, d2 = _link_setup(run, s, make_company, "dois.example")
+    l2 = _confirmed_by_llm(run, s, c2, d2)
+    e = _add_ev(run, s, _ev7(d2, c2, "nova"))
+    run(links_repo.attach_evidence(s, l2, [e]))
+    assert _decide(run, s, _dec(c2, d2, _REJ, DecidedBy.RULE), _LATER)
+    assert link_id != l2
+
+
+def test_adr7_p9_d7_reasons_por_rule_e_llm(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    pii = '=HYPERLINK("http://evil") contato: joao.silva@empresa.example 11 99999-0000'
+    run(links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW))
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    for by in (DecidedBy.RULE, DecidedBy.LLM):
+        too_many = tuple(f"R{i}" for i in range(11))
+        ten = tuple(f"R{i}" for i in range(10))
+        with pytest.raises(ValueError, match="invalid reasons"):
+            run(links_repo.decide_link(s, _dec(cid, did, _RR, by, too_many), now=TEST_NOW))
+        assert _decide(run, s, _dec(cid, did, _RR, by, ten))
+        for bad in (
+            "a",
+            "manual_review",
+            "A B",
+            "x y",
+            "A:b c",
+            "A:b=c",
+            "A:b+c",
+            'A:"b"',
+            "A:b\n",
+            "1A",
+            "_A",
+            "",
+            "A" * 41,
+            "A:",
+            pii,
+            "A:" + "b" * 254,
+            "A:b:c",
+            "a@b.example",
+            "=HYPERLINK(1)",
+        ):
+            with pytest.raises(ValueError, match="invalid reasons") as info:
+                run(links_repo.decide_link(s, _dec(cid, did, _RR, by, ("R1", bad)), now=TEST_NOW))
+            assert str(info.value) == "invalid reasons"
+            assert _link(run, s, cid, did).reasons == list(ten)
+        for good in (
+            "A" * 40,
+            "R1",
+            "BLOCKLISTED:news",
+            "BLOCKLISTED:SOCIAL",
+            "CORROBORATION:CITY_STATE",
+            "NAME_SCORE:0.92",
+            "REDIRECTED_FROM:empresa.example",
+            "A:" + "b" * 253,
+        ):
+            assert _decide(run, s, _dec(cid, did, _RR, by, (good,)))
+            assert _link(run, s, cid, did).reasons == [good]
+    with pytest.raises(ValueError, match="invalid reasons"):
+        run(links_repo.decide_link(s, _dec(cid, did, _RR, DecidedBy.RULE, (1,)), now=TEST_NOW))  # type: ignore[arg-type]
+
+
+def test_adr7_d7_reasons_por_human(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    with pytest.raises(ValueError, match="invalid reasons"):
+        run(
+            links_repo.decide_link(
+                s,
+                _dec(cid, did, _RR, DecidedBy.HUMAN, tuple("x" * 3 for _ in range(11))),
+                now=TEST_NOW,
+            )
+        )
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.HUMAN, ("m" * 500,)))
+    for bad in ("m" * 501, "", "a\nb", "a\tb", "a\x00b", "a\x1fb", "a\x7fb", "a\x85b"):
+        with pytest.raises(ValueError, match="invalid reasons") as info:
+            run(
+                links_repo.decide_link(
+                    s, _dec(cid, did, _RR, DecidedBy.HUMAN, (bad,)), now=TEST_NOW
+                )
+            )
+        assert str(info.value) == "invalid reasons"
+    for good in ("manual_review", "manual_note: texto livre com espaço"):
+        assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.HUMAN, (good,)))
+        assert _link(run, s, cid, did).reasons == [good]
+    assert run(links_repo.get_link(s, cid, did, _W)) is not None
+
+
+def test_adr7_p7_add_evidence_recusa_nulo_e_separador_sem_ecoar(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    pii = "fale com maria.souza@empresa.example"
+    for sep in ("\x00", "\x1f"):
+        for data in (
+            _ev7(did, cid, pii + sep),
+            _ev7(did, cid, "ok", url="https://empresa.example/" + sep + "maria.souza"),
+        ):
+            with pytest.raises(ValueError, match="invalid evidence text") as info:
+                run(evidence_repo.add_evidence(s, data, now=TEST_NOW))
+            assert "maria.souza" not in str(info.value)
+    assert run(s.scalar(select(func.count()).select_from(EvidenceRow))) == 0
+
+
+def test_adr7_p7b_fk_invalida_nao_carrega_o_trecho(db_engine: Any, run: Callable[..., Any]) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from app.core.db import create_engine, create_session_factory
+    from tests.conftest import TEST_DATABASE_URL
+
+    async def _go() -> str:
+        engine = create_engine(TEST_DATABASE_URL)
+        try:
+            async with create_session_factory(engine)() as s:
+                data = _ev7(uuid.uuid4(), None, "fale com maria.souza@empresa.example")
+                with pytest.raises(IntegrityError) as info:
+                    await evidence_repo.add_evidence(s, data, now=TEST_NOW)
+                return str(info.value)
+        finally:
+            await engine.dispose()
+
+    assert "maria.souza" not in run(_go())
+
+
+def test_adr7_d8_content_hash_com_separador_de_unidade(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    a = _add_ev(run, s, _ev7(did, cid, "z", "https://a.example/x|y"))
+    b = _add_ev(run, s, _ev7(did, cid, "y|z", "https://a.example/x"))
+    assert a != b
+    row = _evidence_row(run, s, b)
+    assert row is not None
+    expected = hashlib.sha256(
+        "\x1f".join([row.kind.value, "https://a.example/x", "y|z"]).encode()
+    ).hexdigest()
+    assert row.content_hash == expected
+
+
+def _contact_evidence(
+    run: Callable[..., Any], s: AsyncSession, did: Any, excerpt: str, email: str
+) -> Any:
+    ev = _add_ev(
+        run,
+        s,
+        _ev7(did, None, excerpt, "https://empresa.example/contato", EvidenceKind.CONTACT_PUBLISHED),
+    )
+    _upsert(
+        run,
+        s,
+        _contact(normalized_value=email, origin=ContactOrigin.SITE, domain_id=did, evidence_id=ev),
+    )
+    return ev
+
+
+def test_adr7_d9_supressao_funde_evidencias_iguais_apos_redacao(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = _state(run, s, cid, did, _CONF, DecidedBy.RULE)
+    e1 = _contact_evidence(run, s, did, "Fale com vendas@empresa.example", "vendas@empresa.example")
+    e2 = _contact_evidence(
+        run, s, did, "Fale com compras@empresa.example", "compras@empresa.example"
+    )
+    run(links_repo.attach_evidence(s, link_id, [e1, e2]))
+    third = _upsert(
+        run,
+        s,
+        _contact(
+            normalized_value="outro@x.example",
+            origin=ContactOrigin.SITE,
+            domain_id=did,
+            evidence_id=e2,
+        ),
+    )
+    _suppress(run, s, "vendas@empresa.example")
+    out = _suppress(run, s, "compras@empresa.example")
+    assert (out.evidence_deleted, out.evidence_redacted) == (1, 0)
+    rows = run(s.execute(select(EvidenceRow).where(EvidenceRow.domain_id == did))).scalars().all()
+    assert [r.excerpt for r in rows] == ["Fale com [suprimido]"]
+    assert len(_evidence_of(run, s, link_id)) == 1
+    assert _contact_row(run, s, third).evidence_id == rows[0].id
+
+
+def test_adr7_p8_fusao_herda_seq_e_nao_abre_a_guarda(
+    db_session: AsyncSession, run: Callable[..., Any], make_company: Callable[..., CompanyRow]
+) -> None:
+    s = db_session
+    cid, did = _link_setup(run, s, make_company)
+    link_id = run(
+        links_repo.propose_link(s, _proposal(cid, did, DomainSource.SEARCH), now=TEST_NOW)
+    )
+    e1 = _contact_evidence(run, s, did, "Fale com vendas@empresa.example", "vendas@empresa.example")
+    _upsert(  # mantém e1 em uso depois que o primeiro e-mail for suprimido
+        run,
+        s,
+        _contact(
+            normalized_value="outro@x.example",
+            origin=ContactOrigin.SITE,
+            domain_id=did,
+            evidence_id=e1,
+        ),
+    )
+    e2 = _contact_evidence(
+        run, s, did, "Fale com compras@empresa.example", "compras@empresa.example"
+    )
+    run(links_repo.attach_evidence(s, link_id, [e2]))
+    seq2 = _seq(run, s, link_id, e2)
+    assert _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE))
+    assert _decide(run, s, _dec(cid, did, _CONF, DecidedBy.LLM))
+    _suppress(run, s, "vendas@empresa.example")
+    _suppress(run, s, "compras@empresa.example")
+    assert _evidence_of(run, s, link_id) == [e1]
+    assert _seq(run, s, link_id, e1) == seq2  # a ligação movida herda o `seq` da apagada
+    assert not _decide(run, s, _dec(cid, did, _RR, DecidedBy.RULE), _LATER)
+
+
+def test_adr7_d10_finished_at_vale_a_primeira_data(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _job(run, db_session)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.RUNNING, now=TEST_NOW))
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.PAUSED_BUDGET, now=TEST_NOW))
+    assert run(jobs_repo.mark_job_finished(db_session, job_id, now=TEST_NOW))
+    later = TEST_NOW + timedelta(seconds=60)
+    assert run(jobs_repo.set_job_status(db_session, job_id, JobStatus.CANCELLED, now=later))
+    row = _get_job(run, db_session, job_id)
+    assert (row.status, row.finished_at) == (JobStatus.CANCELLED, TEST_NOW)
+    other = _job(run, db_session)
+    run(jobs_repo.set_job_status(db_session, other, JobStatus.RUNNING, now=TEST_NOW))
+    assert run(jobs_repo.set_job_status(db_session, other, JobStatus.COMPLETED, now=TEST_NOW))
+    assert _get_job(run, db_session, other).finished_at == TEST_NOW
+
+
+# ---------- concorrência (D1, D3): duas transações reais ----------
+
+
+async def _seed_links(
+    factory: Any, n_companies: int, n_domains: int, seed: int
+) -> tuple[list[Any], list[Any]]:
+    cnpjs = CnpjFactory(seed)
+    async with factory() as s:
+        import_id, _ = await imports_repo.create_import(
+            s,
+            kind=ImportKind.COMPANIES,
+            filename="x.csv",
+            sha256=uuid.uuid4().hex * 2,
+            now=TEST_NOW,
+        )
+        cids = []
+        for _ in range(n_companies):
+            cid, _ = await companies_repo.upsert_company(
+                s, CompanyUpsert(cnpj=cnpjs.numeric(), import_id=import_id), now=TEST_NOW
+            )
+            cids.append(cid)
+        dids = [
+            (await domains_repo.get_or_create_domain(s, f"d{i}.example")).id
+            for i in range(n_domains)
+        ]
+        await s.commit()
+    return cids, dids
+
+
+async def _blocked(task: asyncio.Task[Any]) -> bool:
+    """Verdadeiro se a tarefa ainda não terminou depois de 0,5 s (esperando uma trava)."""
+    done, _ = await asyncio.wait({task}, timeout=0.5)
+    return not done
+
+
+async def _final(factory: Any, cid: Any) -> tuple[set[DomainLinkStatus], CompanyDomainState]:
+    async with factory() as s:
+        statuses = set(
+            (
+                await s.execute(
+                    select(CompanyDomainRow.status).where(CompanyDomainRow.company_id == cid)
+                )
+            ).scalars()
+        )
+        state = (
+            await s.execute(select(CompanyRow.domain_state).where(CompanyRow.id == cid))
+        ).scalar_one()
+    return statuses, state
+
+
+def test_adr7_p1_dois_rejeitam_vinculos_diferentes_da_mesma_empresa(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+
+    async def go() -> tuple[bool, set[DomainLinkStatus], CompanyDomainState]:
+        (cid,), (d1, d2) = await _seed_links(f, 1, 2, 1)
+        async with f() as s:
+            for d in (d1, d2):
+                assert await links_repo.decide_link(
+                    s, _dec(cid, d, _CONF, DecidedBy.RULE), now=TEST_NOW
+                )
+            await links_repo.recompute_company_domain_state(s, cid, now=TEST_NOW)
+            await s.commit()
+        a, b = f(), f()
+        try:
+            assert await links_repo.decide_link(a, _dec(cid, d1, _REJ, DecidedBy.RULE), now=_LATER)
+            tb = asyncio.create_task(
+                links_repo.decide_link(b, _dec(cid, d2, _REJ, DecidedBy.RULE), now=_LATER)
+            )
+            blocked = await _blocked(tb)
+            await a.commit()
+            assert await tb
+            await b.commit()
+        finally:
+            await a.close()
+            await b.close()
+        return (blocked, *await _final(f, cid))
+
+    blocked, statuses, state = run(go())
+    assert blocked
+    assert statuses == {_REJ}
+    assert state == CompanyDomainState.FREE_EXHAUSTED
+
+
+def test_adr7_p10_estado_da_empresa_nao_fica_para_tras(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+
+    async def go() -> tuple[bool, set[DomainLinkStatus], CompanyDomainState]:
+        (cid,), (d1, d2) = await _seed_links(f, 1, 2, 2)
+        async with f() as s:
+            assert await links_repo.decide_link(
+                s, _dec(cid, d1, _CONF, DecidedBy.RULE), now=TEST_NOW
+            )
+            await links_repo.recompute_company_domain_state(s, cid, now=TEST_NOW)
+            await s.commit()
+        a, b = f(), f()
+        try:
+            assert await links_repo.decide_link(b, _dec(cid, d2, _CONF, DecidedBy.RULE), now=_LATER)
+            await links_repo.recompute_company_domain_state(b, cid, now=_LATER)
+            ta = asyncio.create_task(
+                links_repo.decide_link(a, _dec(cid, d1, _REJ, DecidedBy.RULE), now=_LATER)
+            )
+            blocked = await _blocked(ta)
+            await b.commit()
+            assert await ta
+            await a.commit()
+        finally:
+            await a.close()
+            await b.close()
+        return (blocked, *await _final(f, cid))
+
+    blocked, statuses, state = run(go())
+    assert blocked
+    assert statuses == {_CONF, _REJ}
+    assert state == CompanyDomainState.CONFIRMED
+
+
+def test_adr7_p2_mark_shared_espera_a_decisao_em_andamento(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+
+    async def go() -> tuple[bool, list[Any], Any, Any, bool, CompanyDomainState, Any]:
+        (cid,), (d1,) = await _seed_links(f, 1, 1, 3)
+        async with f() as s:
+            await links_repo.propose_link(s, _proposal(cid, d1, DomainSource.SEARCH), now=TEST_NOW)
+            await s.commit()
+        a, b = f(), f()
+        try:
+            assert await links_repo.decide_link(a, _dec(cid, d1, _CONF, DecidedBy.RULE), now=_LATER)
+            await links_repo.recompute_company_domain_state(a, cid, now=_LATER)
+            tb = asyncio.create_task(
+                domains_repo.mark_shared(b, d1, SharedReason.LINK_ROOT_COUNT, now=_LATER)
+            )
+            blocked = await _blocked(tb)
+            await a.commit()
+            affected = await tb
+            await b.commit()
+        finally:
+            await a.close()
+            await b.close()
+        async with f() as s:
+            link = await links_repo.get_link(s, cid, d1, _W)
+            dom = await s.get(DomainRow, d1)
+            state = (
+                await s.execute(select(CompanyRow.domain_state).where(CompanyRow.id == cid))
+            ).scalar_one()
+        assert link is not None
+        assert dom is not None
+        return blocked, affected, link.status, link.reasons, dom.is_shared, state, cid
+
+    blocked, affected, status, reasons, shared, state, cid = run(go())
+    assert blocked
+    assert affected == [cid]
+    assert (status, shared) == (_RR, True)
+    assert "DOMAIN_SHARED" in reasons
+    assert state != CompanyDomainState.CONFIRMED
+
+
+def test_adr7_d3_mark_shared_concorrente_com_decide_link_da_mesma_empresa(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    """A decide_link (LLM confirmaria) não pode ganhar do mark_shared: o final é sempre coerente."""
+    f = committed_session_factory
+
+    async def go() -> tuple[DomainLinkStatus, bool, CompanyDomainState]:
+        (cid,), (d1,) = await _seed_links(f, 1, 1, 4)
+        async with f() as s:
+            await links_repo.propose_link(s, _proposal(cid, d1, DomainSource.SEARCH), now=TEST_NOW)
+            assert await links_repo.decide_link(s, _dec(cid, d1, _RR, DecidedBy.RULE), now=TEST_NOW)
+            await links_repo.recompute_company_domain_state(s, cid, now=TEST_NOW)
+            await s.commit()
+        a, b = f(), f()
+        try:
+            await domains_repo.mark_shared(a, d1, SharedReason.MANUAL, now=_LATER)
+            tb = asyncio.create_task(
+                links_repo.decide_link(b, _dec(cid, d1, _CONF, DecidedBy.LLM), now=_LATER)
+            )
+            await _blocked(tb)
+            await a.commit()
+            assert await tb is False
+            await b.commit()
+        finally:
+            await a.close()
+            await b.close()
+        statuses, state = await _final(f, cid)
+        async with f() as s:
+            dom = await s.get(DomainRow, d1)
+        assert dom is not None
+        return next(iter(statuses)), dom.is_shared, state
+
+    status, shared, state = run(go())
+    assert (status, shared) == (_RR, True)
+    assert state == CompanyDomainState.REVIEW_REQUIRED

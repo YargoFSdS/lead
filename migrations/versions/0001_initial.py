@@ -263,6 +263,7 @@ def upgrade() -> None:
         sa.Column("confidence", sa.Numeric(4, 3), nullable=True),
         sa.Column("reasons", pg.JSONB(), server_default=sa.text("'[]'"), nullable=False),
         sa.Column("checked_at", TS, nullable=True),
+        sa.Column("evidence_seq_at_decision", sa.BigInteger(), nullable=True),
         sa.Column("created_at", TS, nullable=False),
         sa.Column("updated_at", TS, nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_company_domains")),
@@ -350,6 +351,7 @@ def upgrade() -> None:
         "company_domain_evidence",
         sa.Column("company_domain_id", sa.Uuid(), nullable=False),
         sa.Column("evidence_id", sa.Uuid(), nullable=False),
+        sa.Column("seq", sa.BigInteger(), sa.Identity(always=True), nullable=False),
         sa.PrimaryKeyConstraint(
             "company_domain_id", "evidence_id", name=op.f("pk_company_domain_evidence")
         ),

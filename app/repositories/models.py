@@ -234,6 +234,7 @@ class CompanyDomainRow(Base):
     confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
     reasons: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
     checked_at: Mapped[dt.datetime | None] = mapped_column(_TS)
+    evidence_seq_at_decision: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[dt.datetime] = mapped_column(_TS)
     updated_at: Mapped[dt.datetime] = mapped_column(_TS)
 
@@ -290,6 +291,7 @@ class CompanyDomainEvidenceRow(Base):
     evidence_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("evidence.id", ondelete="CASCADE")
     )
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(always=True), nullable=False)
 
 
 class ContactRow(Base):

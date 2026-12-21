@@ -30,6 +30,10 @@ def test_create_engine_sem_conexao() -> None:
     assert isinstance(create_engine(URL), AsyncEngine)
 
 
+def test_create_engine_esconde_parametros() -> None:
+    assert create_engine(URL).sync_engine.hide_parameters is True
+
+
 def test_session_factory_expire_on_commit_false() -> None:
     factory = create_session_factory(create_engine(URL))
     assert isinstance(factory, async_sessionmaker)

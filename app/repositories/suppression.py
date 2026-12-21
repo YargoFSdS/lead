@@ -10,12 +10,13 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, exists, select, update
+from sqlalchemy import delete, exists, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.hashing import sha256_hex, value_hash
+from app.core.hashing import value_hash
 from app.domain.enums import ContactType, SuppressionReason
+from app.repositories.evidence import evidence_content_hash
 from app.repositories.models import (
     CompanyDomainEvidenceRow,
     ContactCheckRow,
@@ -45,6 +46,29 @@ def redact_excerpt(contact_type: ContactType, normalized_value: str, excerpt: st
     for pattern in _phone_patterns(normalized_value):
         excerpt = pattern.sub(REDACTED, excerpt)
     return excerpt
+
+
+async def _merge_into(session: AsyncSession, redacted_id: UUID, existing_id: UUID) -> None:
+    """Passa ligações e contatos da evidência redigida para a existente e apaga a redigida.
+
+    A ligação movida herda o `seq` da apagada (`OVERRIDING SYSTEM VALUE`): a fusão não conta como
+    evidência nova para a guarda de `decide_link` (ADR-0007, D9 e P8).
+    """
+    await session.execute(
+        text(
+            "INSERT INTO company_domain_evidence (company_domain_id, evidence_id, seq) "
+            "OVERRIDING SYSTEM VALUE "
+            "SELECT company_domain_id, CAST(:existing AS uuid), seq FROM company_domain_evidence "
+            "WHERE evidence_id = :redacted ON CONFLICT DO NOTHING"
+        ),
+        {"existing": existing_id, "redacted": redacted_id},
+    )
+    await session.execute(
+        update(ContactRow)
+        .where(ContactRow.evidence_id == redacted_id)
+        .values(evidence_id=existing_id)
+    )
+    await session.execute(delete(EvidenceRow).where(EvidenceRow.id == redacted_id))
 
 
 async def add_suppression(
@@ -102,13 +126,25 @@ async def add_suppression(
             )
         ).scalar_one()
         excerpt = redact_excerpt(contact_type, normalized_value, evidence.excerpt)
+        new_hash = evidence_content_hash(evidence.kind.value, evidence.source_url, excerpt)
+        existing = await session.scalar(
+            select(EvidenceRow.id).where(
+                EvidenceRow.id != evidence_id,
+                EvidenceRow.domain_id == evidence.domain_id,
+                EvidenceRow.company_id.is_(None)
+                if evidence.company_id is None
+                else EvidenceRow.company_id == evidence.company_id,
+                EvidenceRow.content_hash == new_hash,
+            )
+        )
+        if existing is not None:
+            await _merge_into(session, evidence_id, existing)
+            evidence_deleted += 1
+            continue
         await session.execute(
             update(EvidenceRow)
             .where(EvidenceRow.id == evidence_id)
-            .values(
-                excerpt=excerpt,
-                content_hash=sha256_hex(f"{evidence.kind.value}|{evidence.source_url}|{excerpt}"),
-            )
+            .values(excerpt=excerpt, content_hash=new_hash)
         )
         evidence_redacted += 1
 

@@ -40,8 +40,10 @@ from app.repositories import jobs as jobs_repo
 from app.repositories import provider_usage as usage_repo
 from app.repositories import suppression as suppression_repo
 from app.repositories.models import (
+    CompanyDomainEvidenceRow,
     CompanyRow,
     ContactRow,
+    EvidenceRow,
     ImportRow,
     JobRow,
     ProviderUsageRow,
@@ -50,6 +52,7 @@ from app.repositories.models import (
 from app.repositories.types import (
     CompanyUpsert,
     ContactCheckUpsert,
+    ContactUpsert,
     EvidenceCreate,
     JobCreate,
     ProviderUsageCreate,
@@ -220,6 +223,7 @@ def _given_10(
                 excerpt=f"evidencia {kind}",
                 captured_at=clock.now(),
             ),
+            now=clock.now(),
         )
     )
     run(links_repo.attach_evidence(db_session, link.id, [evidence_id]))
@@ -884,3 +888,139 @@ def _then_66(n: int, db_session: AsyncSession, run: Callable[..., Any]) -> None:
 @then(parsers.parse("a criação devolve a importação original"))
 def _then_67(ctx: ScenarioState) -> None:
     assert ctx.result == (ctx.import_id, False)
+
+
+# ---------- ADR-0007: vínculos e evidências ----------
+
+
+@then(parsers.parse('os motivos do vínculo da empresa "{nome}" com "{fqdn}" incluem "{motivo}"'))
+def _then_adr7_1(
+    nome: str,
+    fqdn: str,
+    motivo: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    assert motivo in website_link(ctx, nome, fqdn, db_session, run).reasons
+
+
+@when(
+    parsers.parse(
+        'uma evidência do domínio "{outro}" é anexada ao vínculo da empresa "{nome}" com "{fqdn}"'
+    )
+)
+def _when_adr7_2(
+    outro: str,
+    nome: str,
+    fqdn: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    link = website_link(ctx, nome, fqdn, db_session, run)
+    other = run(domains_repo.get_or_create_domain(db_session, outro))
+    data = EvidenceCreate(
+        domain_id=other.id,
+        company_id=None,
+        source_type=EvidenceSourceType.PAGE_TEXT,
+        kind=EvidenceKind.CNPJ_EXACT,
+        source_url=f"https://{outro}/",
+        excerpt="trecho de teste",
+        captured_at=clock.now(),
+    )
+    evidence_id = run(evidence_repo.add_evidence(db_session, data, now=clock.now()))
+    try:
+        run(links_repo.attach_evidence(db_session, link.id, [evidence_id]))
+    except ValueError:
+        ctx.extra["attach_refused"] = True
+    else:
+        ctx.extra["attach_refused"] = False
+
+
+@then(parsers.parse("a anexação é recusada"))
+def _then_adr7_3(ctx: ScenarioState) -> None:
+    assert ctx.extra["attach_refused"] is True
+
+
+@then(
+    parsers.parse(
+        'o número de evidências ligadas ao vínculo da empresa "{nome}" com "{fqdn}" é {n:d}'
+    )
+)
+def _then_adr7_4(
+    n: int,
+    nome: str,
+    fqdn: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    link = website_link(ctx, nome, fqdn, db_session, run)
+    count = run(
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompanyDomainEvidenceRow)
+            .where(CompanyDomainEvidenceRow.company_domain_id == link.id)
+        )
+    )
+    assert count == n
+
+
+@given(
+    parsers.parse(
+        'a evidência de trecho "{trecho}" do contato "{valor}" está ligada ao vínculo '
+        'da empresa "{nome}" com "{fqdn}"'
+    )
+)
+def _given_adr7_5(
+    trecho: str,
+    valor: str,
+    nome: str,
+    fqdn: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    link = website_link(ctx, nome, fqdn, db_session, run)
+    data = EvidenceCreate(
+        domain_id=link.domain_id,
+        company_id=None,
+        source_type=EvidenceSourceType.PAGE_TEXT,
+        kind=EvidenceKind.CONTACT_PUBLISHED,
+        source_url=f"https://{fqdn}/contato",
+        excerpt=trecho,
+        captured_at=clock.now(),
+    )
+    evidence_id = run(evidence_repo.add_evidence(db_session, data, now=clock.now()))
+    contact = ContactUpsert(
+        type=contact_type_of(valor),
+        normalized_value=valor,
+        origin=ContactOrigin.SITE,
+        domain_id=link.domain_id,
+        evidence_id=evidence_id,
+    )
+    run(contacts_repo.upsert_contact(db_session, contact, pepper=TEST_PEPPER, now=clock.now()))
+    run(links_repo.attach_evidence(db_session, link.id, [evidence_id]))
+
+
+@then(parsers.parse('o número de evidências do domínio "{fqdn}" é {n:d}'))
+def _then_adr7_6(n: int, fqdn: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    domain = run(domains_repo.get_domain_by_fqdn(db_session, fqdn))
+    count = run(
+        db_session.scalar(
+            select(func.count()).select_from(EvidenceRow).where(EvidenceRow.domain_id == domain.id)
+        )
+    )
+    assert count == n
+
+
+@then(parsers.parse('nenhuma evidência do domínio "{fqdn}" contém "{valor}"'))
+def _then_adr7_7(fqdn: str, valor: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    domain = run(domains_repo.get_domain_by_fqdn(db_session, fqdn))
+    excerpts = run(
+        db_session.scalars(select(EvidenceRow.excerpt).where(EvidenceRow.domain_id == domain.id))
+    ).all()
+    assert all(valor not in e for e in excerpts)

@@ -26,13 +26,13 @@ EXPECTED_COLUMNS: dict[str, set[str]] = {
     "company_domains": {
         "id", "company_id", "domain_id", "kind", "status", "source", "decided_by",
         "inherited", "rule_version", "confidence", "reasons", "checked_at",
-        "created_at", "updated_at",
+        "created_at", "updated_at", "evidence_seq_at_decision",
     },
     "evidence": {
         "id", "domain_id", "company_id", "source_type", "kind", "source_url",
         "captured_at", "excerpt", "content_hash",
     },
-    "company_domain_evidence": {"company_domain_id", "evidence_id"},
+    "company_domain_evidence": {"company_domain_id", "evidence_id", "seq"},
     "contacts": {
         "id", "company_id", "domain_id", "type", "normalized_value", "value_hash",
         "department", "department_confidence", "rule_id", "origin", "looks_personal",
@@ -317,6 +317,17 @@ def test_job_items_seq_identity() -> None:
     assert seq.identity is not None
     assert seq.identity.always is True
     assert seq.nullable is False
+
+
+def test_adr7_colunas_de_sequencia_da_evidencia() -> None:
+    seq = Base.metadata.tables["company_domain_evidence"].c.seq
+    assert isinstance(seq.type, BigInteger)
+    assert seq.identity is not None
+    assert seq.identity.always is True
+    assert seq.nullable is False
+    at_decision = Base.metadata.tables["company_domains"].c.evidence_seq_at_decision
+    assert isinstance(at_decision.type, BigInteger)
+    assert at_decision.nullable is True
 
 
 def test_contacts_flags_default_false() -> None:

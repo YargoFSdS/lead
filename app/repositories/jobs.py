@@ -78,7 +78,7 @@ async def set_job_status(
     if status == JobStatus.RUNNING:
         values["started_at"] = func.coalesce(JobRow.started_at, now)
     if status in TERMINAL_JOB_STATUSES:
-        values["finished_at"] = now
+        values["finished_at"] = func.coalesce(JobRow.finished_at, now)
     stmt = update(JobRow).where(JobRow.id == job_id)
     if expected is not None:
         stmt = stmt.where(JobRow.status.in_(list(expected)))

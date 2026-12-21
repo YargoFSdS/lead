@@ -283,8 +283,14 @@ def _given_11(
     run: Callable[..., Any],
     clock: FrozenClock,
 ) -> None:
-    decide_for(ctx, nome, fqdn, status, decided_by, db_session, run, clock.now())
-    run(links_repo.recompute_company_domain_state(db_session, ctx.companies[nome], now=clock.now()))
+    now = clock.now()
+    propose_candidate(ctx, nome, fqdn, "HEURISTIC", db_session, run)
+    if decided_by == "LLM":  # o LLM só decide sobre o que a regra pôs em revisão (ADR-0007, D2)
+        assert decide_for(ctx, nome, fqdn, "REVIEW_REQUIRED", "RULE", db_session, run, now)
+    assert decide_for(ctx, nome, fqdn, status, decided_by, db_session, run, now), (
+        "preparação inválida"
+    )
+    run(links_repo.recompute_company_domain_state(db_session, ctx.companies[nome], now=now))
 
 
 @given(parsers.parse('o domínio "{fqdn}" é compartilhado'))

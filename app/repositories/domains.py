@@ -77,24 +77,35 @@ async def mark_crawled(session: AsyncSession, domain_id: UUID, *, now: datetime)
 async def mark_shared(
     session: AsyncSession, domain_id: UUID, reason: SharedReason, *, now: datetime
 ) -> list[UUID]:
-    """Marca o domínio como compartilhado e rebaixa vínculos confirmados não humanos (R16)."""
-    domain = (
-        await session.execute(
-            select(DomainRow)
-            .where(DomainRow.id == domain_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
+    """Marca o domínio como compartilhado e rebaixa vínculos confirmados não humanos (R16).
+
+    Travas (ADR-0007, D3), respeitando a ordem de `decide_link` (empresa antes do domínio):
+    empresas ligadas ao domínio em ordem de `id`; `UPDATE` do domínio (espera as decisões em
+    andamento); releitura dos vínculos `CONFIRMED`; empresa nova da releitura travada ao fim.
+    """
+    company_ids = sorted(
+        (
+            await session.execute(
+                select(CompanyDomainRow.company_id)
+                .where(CompanyDomainRow.domain_id == domain_id)
+                .distinct()
+            )
         )
-    ).scalar_one_or_none()
-    if domain is None:
-        raise ValueError("domain not found")
-    if domain.is_shared:
-        return []
-    await session.execute(
-        update(DomainRow)
-        .where(DomainRow.id == domain_id)
-        .values(is_shared=True, shared_reason=reason)
+        .scalars()
+        .all()
     )
+    locked: set[UUID] = set()
+    await _lock_companies(session, company_ids, locked)
+    updated = await session.execute(
+        update(DomainRow)
+        .where(DomainRow.id == domain_id, DomainRow.is_shared.is_(False))
+        .values(is_shared=True, shared_reason=reason)
+        .returning(DomainRow.id)
+    )
+    if updated.first() is None:
+        if await session.scalar(select(DomainRow.id).where(DomainRow.id == domain_id)) is None:
+            raise ValueError("domain not found")
+        return []
     links = (
         (
             await session.execute(
@@ -104,7 +115,7 @@ async def mark_shared(
                     CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
                     CompanyDomainRow.decided_by != DecidedBy.HUMAN,
                 )
-                .order_by(CompanyDomainRow.created_at, CompanyDomainRow.id)
+                .order_by(CompanyDomainRow.company_id, CompanyDomainRow.id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
@@ -112,19 +123,33 @@ async def mark_shared(
         .scalars()
         .all()
     )
-    affected: list[UUID] = []
+    affected = sorted({link.company_id for link in links})
+    await _lock_companies(session, affected, locked)
     for link in links:
-        reasons = [*link.reasons, "DOMAIN_SHARED"]
+        reasons = list(link.reasons)
+        if "DOMAIN_SHARED" not in reasons:
+            reasons.append("DOMAIN_SHARED")
         await session.execute(
             update(CompanyDomainRow)
             .where(CompanyDomainRow.id == link.id)
             .values(status=DomainLinkStatus.REVIEW_REQUIRED, reasons=reasons, updated_at=now)
         )
-        if link.company_id not in affected:
-            affected.append(link.company_id)
     for company_id in affected:
         await recompute_company_domain_state(session, company_id, now=now, force=True)
     return affected
+
+
+async def _lock_companies(session: AsyncSession, ids: list[UUID], locked: set[UUID]) -> None:
+    """Trava, em ordem de `id`, as empresas ainda não travadas nesta chamada."""
+    todo = [i for i in ids if i not in locked]
+    if todo:
+        await session.execute(
+            select(CompanyRow.id)
+            .where(CompanyRow.id.in_(todo))
+            .order_by(CompanyRow.id)
+            .with_for_update()
+        )
+        locked.update(todo)
 
 
 async def count_linked_roots(session: AsyncSession, domain_id: UUID) -> int:
