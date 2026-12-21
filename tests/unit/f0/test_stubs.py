@@ -252,6 +252,7 @@ ASSINATURAS: list[tuple[str, str, bool, str]] = [
     ),
     ("app.worker.limits", "build_rate_limits", False, "settings, *, clock"),
     ("app.worker.estimate", "estimate_job", True, "deps, *, import_id, max_companies, options"),
+    ("app.worker.job_state", "cancel_job", True, "deps, job_id"),
     (
         "app.services.compliance.suppression",
         "build_suppression_checker",
@@ -291,3 +292,29 @@ def test_passagem_sem_deps_nao_toca_banco() -> None:
     assert handler.step is Step.REGISTRY
     resultado = asyncio.run(handler.handle(_ctx(Step.REGISTRY)))
     assert resultado.next_step is DEFAULT_NEXT[Step.REGISTRY]
+
+
+def test_run_worker_com_stop_acionado_retorna_sem_dormir() -> None:
+    from app.worker.runner import run_worker
+
+    deps = _deps()
+    stop = asyncio.Event()
+    stop.set()
+    asyncio.run(run_worker(deps, {}, stop=stop))
+    assert isinstance(deps.clock, FrozenClock)
+    assert deps.clock.slept == []
+
+
+@pytest.mark.parametrize(
+    ("nome", "esperada"),
+    [("run_until_idle", "deps, handlers, *, max_items"), ("run_worker", "deps, handlers, *, stop")],
+)
+def test_assinatura_do_worker_bate_com_a_tabela_da_spec(nome: str, esperada: str) -> None:
+    funcao = getattr(_modulo("app.worker.runner"), nome)
+    assert inspect.iscoroutinefunction(funcao)
+    nomes: list[str] = []
+    for parametro in inspect.signature(funcao).parameters.values():
+        if parametro.kind is inspect.Parameter.KEYWORD_ONLY and "*" not in nomes:
+            nomes.append("*")
+        nomes.append(parametro.name)
+    assert ", ".join(nomes) == esperada

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
 from pytest_bdd import given, parsers, scenarios, then, when
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import BudgetExceededError
+from app.domain.deps import Deps
 from app.domain.enums import Step, StepOutcome
 from app.domain.models import StepResult
 from app.domain.pipeline import DEFAULT_NEXT
+from app.worker.job_state import cancel_job
 from tests.acceptance.conftest import ScenarioState, stub_handler
 
 scenarios("f0/pipeline_stubs.feature")
@@ -50,15 +54,18 @@ def _then_4(ctx: ScenarioState) -> None:
 
 
 @when(parsers.parse("o job é cancelado"))
-def _when_5() -> None:
-    raise NotImplementedError("F0-44: o job é cancelado")
+def _when_5(
+    ctx: ScenarioState, deps: Deps, run: Callable[..., Any], db_session: AsyncSession
+) -> None:
+    run(db_session.flush())
+    ctx.extra["cancel_accepted"] = run(cancel_job(deps, ctx.job_id))
 
 
 @then(parsers.parse("o cancelamento é aceito"))
-def _then_6() -> None:
-    raise NotImplementedError("F0-44: o cancelamento é aceito")
+def _then_6(ctx: ScenarioState) -> None:
+    assert ctx.extra["cancel_accepted"] is True
 
 
 @then(parsers.parse("o cancelamento é recusado"))
-def _then_7() -> None:
-    raise NotImplementedError("F0-44: o cancelamento é recusado")
+def _then_7(ctx: ScenarioState) -> None:
+    assert ctx.extra["cancel_accepted"] is False

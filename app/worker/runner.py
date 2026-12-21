@@ -1,7 +1,8 @@
-"""Worker (spec 00 §5.9). Nesta fase só `run_until_idle`; `run_worker` e `cancel_job` são F0-44."""
+"""Worker (spec 00 §5.9). Versão mínima da Fase 0; a T7 a substitui."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from uuid import UUID
 
@@ -191,3 +192,15 @@ async def run_until_idle(
         executed += 1
     await _finish_jobs(deps)
     return executed
+
+
+async def run_worker(
+    deps: Deps, handlers: Mapping[Step, StepHandler], *, stop: asyncio.Event | None = None
+) -> None:
+    """Laço do worker: `run_until_idle`, dorme 1 s e repete até `stop` (T7 substitui)."""
+    stop = stop if stop is not None else asyncio.Event()
+    while not stop.is_set():
+        await run_until_idle(deps, handlers)
+        if stop.is_set():
+            break
+        await deps.clock.sleep(1.0)

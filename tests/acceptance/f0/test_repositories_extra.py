@@ -3549,3 +3549,48 @@ def test_run_until_idle_etapa_sem_handler_vira_failed(
     assert run(run_until_idle(deps, handlers)) == 1
     (item,) = _items(run, db_session, job_id)
     assert (item.status, item.error_code) == (JobItemStatus.FAILED, "WORKER_HANDLER_NOT_REGISTERED")
+
+
+# ---------- cancel_job (R30) ----------
+
+
+def _cancel_setup(
+    run: Callable[..., Any], s: AsyncSession, status: JobStatus
+) -> tuple[uuid.UUID, uuid.UUID]:
+    job_id, companies = _queue(run, s, 1, status)
+    run(items_repo.enqueue_items(s, job_id, companies, Step.REGISTRY, now=TEST_NOW))
+    run(s.flush())
+    return job_id, companies[0]
+
+
+def test_cancel_job_em_job_running_cancela_itens_pendentes(
+    deps: Deps, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    from app.worker.job_state import cancel_job
+
+    job_id, company_id = _cancel_setup(run, db_session, JobStatus.RUNNING)
+    assert run(cancel_job(deps, job_id)) is True
+    assert _get_job(run, db_session, job_id).status is JobStatus.CANCELLED
+    row = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert row.status is JobItemStatus.CANCELLED
+
+
+def test_cancel_job_em_job_ja_cancelado_devolve_false_e_nao_muda_nada(
+    deps: Deps, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    from app.worker.job_state import cancel_job
+
+    job_id, company_id = _cancel_setup(run, db_session, JobStatus.RUNNING)
+    assert run(cancel_job(deps, job_id)) is True
+    before = _get_job(run, db_session, job_id).finished_at
+    assert run(cancel_job(deps, job_id)) is False
+    assert _get_job(run, db_session, job_id).finished_at == before
+    assert _item(run, db_session, job_id, company_id, Step.REGISTRY).status is (
+        JobItemStatus.CANCELLED
+    )
+
+
+def test_cancel_job_em_job_inexistente_devolve_false(deps: Deps, run: Callable[..., Any]) -> None:
+    from app.worker.job_state import cancel_job
+
+    assert run(cancel_job(deps, uuid.uuid4())) is False
