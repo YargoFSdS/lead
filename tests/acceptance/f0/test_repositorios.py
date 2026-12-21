@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from pytest_bdd import given, parsers, scenarios, then, when
@@ -23,20 +24,23 @@ from app.domain.enums import (
     ImportKind,
     SuppressionReason,
 )
+from app.domain.models import JobOptions
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
+from app.repositories import jobs as jobs_repo
 from app.repositories import suppression as suppression_repo
-from app.repositories.models import CompanyRow, ContactRow, ImportRow, SuppressionRow
-from app.repositories.types import CompanyUpsert, ContactCheckUpsert, EvidenceCreate
+from app.repositories.models import CompanyRow, ContactRow, ImportRow, JobRow, SuppressionRow
+from app.repositories.types import CompanyUpsert, ContactCheckUpsert, EvidenceCreate, JobCreate
 from tests.acceptance.conftest import (
     TEST_PEPPER,
     ScenarioState,
     contact_type_of,
     decide_for,
+    ensure_import,
     propose_candidate,
     save_company_contact,
     save_site_contact,
@@ -585,24 +589,48 @@ def _when_58() -> None:
     raise NotImplementedError("F0-35: a varredura de itens presos roda")
 
 
+def _create_keyed_job(
+    ctx: ScenarioState, chave: str, session: AsyncSession, run: Callable[..., Any], now: datetime
+) -> tuple[Any, bool]:
+    data = JobCreate(
+        import_id=ensure_import(ctx, session, run, now),
+        options=JobOptions(),
+        budget_usd=Decimal("10.000000"),
+        idempotency_key=chave,
+    )
+    return run(jobs_repo.create_job(session, data, now=now))  # type: ignore[no-any-return]
+
+
 @given(parsers.parse('um job criado com a chave de idempotência "{chave}"'))
-def _given_59(chave: str) -> None:
-    raise NotImplementedError('F0-31: um job criado com a chave de idempotência "{chave}"')
+def _given_59(
+    chave: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.job_id, _ = _create_keyed_job(ctx, chave, db_session, run, clock.now())
 
 
 @when(parsers.parse('outro job é criado com a chave de idempotência "{chave}"'))
-def _when_60(chave: str) -> None:
-    raise NotImplementedError('F0-31: outro job é criado com a chave de idempotência "{chave}"')
+def _when_60(
+    chave: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.result = _create_keyed_job(ctx, chave, db_session, run, clock.now())
 
 
 @then(parsers.parse("existe {n:d} job no banco"))
-def _then_61(n: int) -> None:
-    raise NotImplementedError("F0-31: existe {n:d} job no banco")
+def _then_61(n: int, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    assert int(run(db_session.scalar(select(func.count()).select_from(JobRow))) or 0) == n
 
 
 @then(parsers.parse("a criação devolve o job original"))
-def _then_62() -> None:
-    raise NotImplementedError("F0-31: a criação devolve o job original")
+def _then_62(ctx: ScenarioState) -> None:
+    assert ctx.result == (ctx.job_id, False)
 
 
 _FILE_SHA = hashlib.sha256(b"arquivo do cenario").hexdigest()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -24,19 +26,25 @@ from app.domain.enums import (
     DomainSource,
     Eligibility,
     EmailDomainKind,
+    ImportKind,
+    JobStatus,
     RegistryStatus,
     SharedReason,
     SuppressionReason,
 )
+from app.domain.models import JobOptions
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
+from app.repositories import imports as imports_repo
+from app.repositories import jobs as jobs_repo
 from app.repositories import registry as registry_repo
 from app.repositories import suppression as suppression_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow
 from app.repositories.types import (
     ContactUpsert,
+    JobCreate,
     LinkDecision,
     LinkProposal,
     RegistryRecordUpsert,
@@ -361,24 +369,75 @@ def _given_16(valor: str, db_session: AsyncSession, run: Callable[..., Any]) -> 
     )
 
 
+def ensure_import(
+    ctx: ScenarioState, session: AsyncSession, run: Callable[..., Any], now: datetime
+) -> Any:
+    """Importação de `ctx.import_id`; cria uma `COMPANIES` própria do cenário se ainda não há."""
+    if ctx.import_id is None:
+        ctx.import_id, _ = run(
+            imports_repo.create_import(
+                session,
+                kind=ImportKind.COMPANIES,
+                filename="cenario.csv",
+                sha256=uuid.uuid4().hex * 2,
+                now=now,
+            )
+        )
+    return ctx.import_id
+
+
+def create_scenario_job(
+    ctx: ScenarioState,
+    session: AsyncSession,
+    run: Callable[..., Any],
+    now: datetime,
+    *,
+    options: JobOptions,
+    budget: str = "10.000000",
+) -> None:
+    data = JobCreate(
+        import_id=ensure_import(ctx, session, run, now),
+        options=options,
+        budget_usd=Decimal(budget),
+    )
+    ctx.job_id, _ = run(jobs_repo.create_job(session, data, now=now))
+
+
 @given(parsers.parse("um job com as opções pagas desligadas"))
-def _given_17() -> None:
-    raise NotImplementedError("F0-31: um job com as opções pagas desligadas")
+def _given_17(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    create_scenario_job(ctx, db_session, run, clock.now(), options=JobOptions())
 
 
 @given(parsers.parse("um job com busca, IA e verificação de e-mail ligadas"))
-def _given_18() -> None:
-    raise NotImplementedError("F0-31: um job com busca, IA e verificação de e-mail ligadas")
+def _given_18(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    options = JobOptions(search_enabled=True, llm_enabled=True, email_verification_enabled=True)
+    create_scenario_job(ctx, db_session, run, clock.now(), options=options)
 
 
 @given(parsers.parse('um job com orçamento de "{valor}" dólares'))
-def _given_19(valor: str) -> None:
-    raise NotImplementedError('F0-31: um job com orçamento de "{valor}" dólares')
+def _given_19(
+    valor: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    create_scenario_job(ctx, db_session, run, clock.now(), options=JobOptions(), budget=valor)
 
 
 @given(parsers.parse("o job está {status}"))
-def _given_20(status: str) -> None:
-    raise NotImplementedError("F0-31: o job está {status}")
+def _given_20(
+    status: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    run(jobs_repo.set_job_status(db_session, ctx.job_id, JobStatus[status], now=clock.now()))
 
 
 @given(parsers.parse('o item {step} da empresa "{nome}" está pendente'))
@@ -634,18 +693,32 @@ def _then_54(fqdn: str, n: int, db_session: AsyncSession, run: Callable[..., Any
 
 
 @then(parsers.parse("o job fica {status}"))
-def _then_55(status: str) -> None:
-    raise NotImplementedError("F0-31: o job fica {status}")
+def _then_55(
+    status: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    run(db_session.flush())
+    db_session.expire_all()
+    job = run(jobs_repo.get_job(db_session, ctx.job_id))
+    assert job is not None
+    assert job.status == JobStatus[status]
 
 
 @then(parsers.parse("o job tem data de término"))
-def _then_56() -> None:
-    raise NotImplementedError("F0-31: o job tem data de término")
+def _then_56(ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    run(db_session.flush())
+    db_session.expire_all()
+    job = run(jobs_repo.get_job(db_session, ctx.job_id))
+    assert job is not None
+    assert job.finished_at is not None
 
 
 @then(parsers.parse("o job não tem data de término"))
-def _then_57() -> None:
-    raise NotImplementedError("F0-31: o job não tem data de término")
+def _then_57(ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    run(db_session.flush())
+    db_session.expire_all()
+    job = run(jobs_repo.get_job(db_session, ctx.job_id))
+    assert job is not None
+    assert job.finished_at is None
 
 
 @then(parsers.parse("o job tem {n:d} itens no total"))
@@ -654,8 +727,14 @@ def _then_58(n: int) -> None:
 
 
 @then(parsers.parse('o contador "{chave}" do job vale {n:d}'))
-def _then_59(chave: str, n: int) -> None:
-    raise NotImplementedError('F0-31: o contador "{chave}" do job vale {n:d}')
+def _then_59(
+    chave: str, n: int, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    run(db_session.flush())
+    db_session.expire_all()
+    job = run(jobs_repo.get_job(db_session, ctx.job_id))
+    assert job is not None
+    assert job.counters.get(chave, 0) == n
 
 
 @then(parsers.parse('o item {step} da empresa "{nome}" fica {status}'))

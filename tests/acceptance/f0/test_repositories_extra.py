@@ -6,6 +6,7 @@ import hashlib
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, cast
 
 import pytest
@@ -32,6 +33,7 @@ from app.domain.enums import (
     EvidenceSourceType,
     ImportKind,
     ImportStatus,
+    JobStatus,
     MxStatus,
     PhoneCheckStatus,
     PhoneLineType,
@@ -39,12 +41,14 @@ from app.domain.enums import (
     SharedReason,
     SuppressionReason,
 )
+from app.domain.models import JobOptions
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
+from app.repositories import jobs as jobs_repo
 from app.repositories import registry as registry_repo
 from app.repositories import suppression as suppression_repo
 from app.repositories.models import (
@@ -56,6 +60,7 @@ from app.repositories.models import (
     DomainRow,
     EvidenceRow,
     ImportRow,
+    JobRow,
     SuppressionRow,
 )
 from app.repositories.types import (
@@ -63,6 +68,7 @@ from app.repositories.types import (
     ContactCheckUpsert,
     ContactUpsert,
     EvidenceCreate,
+    JobCreate,
     LinkDecision,
     LinkProposal,
     RegistryRecordUpsert,
@@ -1456,3 +1462,141 @@ def test_suppressed_hashes_devolve_so_os_presentes(
         run(suppression_repo.suppressed_hashes(db_session, ContactType.PHONE, [present])) == set()
     )
     assert run(suppression_repo.suppressed_hashes(db_session, ContactType.EMAIL, [])) == set()
+
+
+def _job(
+    run: Callable[..., Any], s: AsyncSession, *, key: str | None = None, **campos: Any
+) -> uuid.UUID:
+    import_id, _ = _create(run, s)
+    data = JobCreate(
+        import_id=import_id,
+        options=JobOptions(),
+        budget_usd=Decimal("10"),
+        idempotency_key=key,
+        **campos,
+    )
+    job_id, created = run(jobs_repo.create_job(s, data, now=TEST_NOW))
+    assert created is True
+    return cast(uuid.UUID, job_id)
+
+
+def _get_job(run: Callable[..., Any], s: AsyncSession, job_id: uuid.UUID) -> JobRow:
+    run(s.flush())
+    s.expire_all()
+    row = run(jobs_repo.get_job(s, job_id))
+    assert row is not None
+    return cast(JobRow, row)
+
+
+def test_create_job_idempotente(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id = _job(run, db_session, key="k1")
+    row = _get_job(run, db_session, job_id)
+    assert row.status == JobStatus.QUEUED
+    assert row.created_at == TEST_NOW
+    data = JobCreate(
+        import_id=row.import_id, options=JobOptions(), budget_usd=Decimal("1"), idempotency_key="k1"
+    )
+    assert run(jobs_repo.create_job(db_session, data, now=TEST_NOW)) == (job_id, False)
+    # sem chave: sempre cria
+    sem_chave = JobCreate(import_id=row.import_id, options=JobOptions(), budget_usd=Decimal("1"))
+    a, created_a = run(jobs_repo.create_job(db_session, sem_chave, now=TEST_NOW))
+    b, created_b = run(jobs_repo.create_job(db_session, sem_chave, now=TEST_NOW))
+    assert (created_a, created_b, a != b) == (True, True, True)
+
+
+def test_set_job_status_expected_e_datas(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id = _job(run, db_session)
+    later = TEST_NOW + timedelta(minutes=5)
+    assert run(
+        jobs_repo.set_job_status(
+            db_session, job_id, JobStatus.RUNNING, now=TEST_NOW, expected={JobStatus.QUEUED}
+        )
+    )
+    assert _get_job(run, db_session, job_id).started_at == TEST_NOW
+    assert not run(
+        jobs_repo.set_job_status(
+            db_session, job_id, JobStatus.RUNNING, now=later, expected={JobStatus.QUEUED}
+        )
+    )
+    # volta à fila e a RUNNING de novo: started_at é o da primeira ida
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.PAUSED_BUDGET, now=later))
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.RUNNING, now=later))
+    row = _get_job(run, db_session, job_id)
+    assert (row.started_at, row.finished_at) == (TEST_NOW, None)
+    assert run(jobs_repo.set_job_status(db_session, job_id, JobStatus.CANCELLED, now=later))
+    row = _get_job(run, db_session, job_id)
+    assert (row.status, row.finished_at) == (JobStatus.CANCELLED, later)
+    assert not run(
+        jobs_repo.set_job_status(
+            db_session, uuid.uuid4(), JobStatus.RUNNING, now=later, expected={JobStatus.QUEUED}
+        )
+    )
+
+
+def test_mark_job_finished_so_em_paused_budget_uma_vez(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _job(run, db_session)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.RUNNING, now=TEST_NOW))
+    assert not run(jobs_repo.mark_job_finished(db_session, job_id, now=TEST_NOW))
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.PAUSED_BUDGET, now=TEST_NOW))
+    later = TEST_NOW + timedelta(hours=1)
+    assert run(jobs_repo.mark_job_finished(db_session, job_id, now=later))
+    assert not run(jobs_repo.mark_job_finished(db_session, job_id, now=later + timedelta(hours=1)))
+    row = _get_job(run, db_session, job_id)
+    assert (row.status, row.finished_at) == (JobStatus.PAUSED_BUDGET, later)
+
+
+def test_increment_counters(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id = _job(run, db_session)
+    run(jobs_repo.increment_counters(db_session, job_id, {}))
+    assert _get_job(run, db_session, job_id).counters == {}
+    run(jobs_repo.increment_counters(db_session, job_id, {"registry.contacts_email": 2}))
+    run(
+        jobs_repo.increment_counters(
+            db_session, job_id, {"registry.contacts_email": 3, "registry.contacts_phone": 1}
+        )
+    )
+    counters = _get_job(run, db_session, job_id).counters
+    assert counters == {"registry.contacts_email": 5, "registry.contacts_phone": 1}
+    with pytest.raises(ValueError, match="unknown counter key"):
+        run(jobs_repo.increment_counters(db_session, job_id, {"registry_active": 1}))
+    with pytest.raises(ValueError, match="invalid counter value"):
+        run(jobs_repo.increment_counters(db_session, job_id, {"registry.contacts_email": -1}))
+    assert _get_job(run, db_session, job_id).counters == counters
+
+
+def test_list_jobs_by_status_ordenado(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    import_id, _ = _create(run, db_session)
+    ids = []
+    for minutes in (2, 0, 1):
+        data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("1"))
+        job_id, _ = run(
+            jobs_repo.create_job(db_session, data, now=TEST_NOW + timedelta(minutes=minutes))
+        )
+        ids.append(job_id)
+    run(jobs_repo.set_job_status(db_session, ids[0], JobStatus.RUNNING, now=TEST_NOW))
+    queued = run(jobs_repo.list_jobs_by_status(db_session, {JobStatus.QUEUED}))
+    assert [r.id for r in queued] == [ids[1], ids[2]]
+    both = run(jobs_repo.list_jobs_by_status(db_session, [JobStatus.QUEUED, JobStatus.RUNNING]))
+    assert [r.id for r in both] == [ids[1], ids[2], ids[0]]
+    assert run(jobs_repo.list_jobs_by_status(db_session, [])) == []
+
+
+def test_set_seed_progress(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id = _job(run, db_session)
+    run(
+        jobs_repo.set_seed_progress(
+            db_session, job_id, cursor="12345678000195", done=False, now=TEST_NOW
+        )
+    )
+    row = _get_job(run, db_session, job_id)
+    assert (row.seed_cursor, row.seeded_at) == ("12345678000195", None)
+    later = TEST_NOW + timedelta(minutes=1)
+    run(
+        jobs_repo.set_seed_progress(
+            db_session, job_id, cursor="99999999000100", done=True, now=later
+        )
+    )
+    row = _get_job(run, db_session, job_id)
+    assert (row.seed_cursor, row.seeded_at) == ("99999999000100", later)
