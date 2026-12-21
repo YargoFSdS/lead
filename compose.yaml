@@ -16,7 +16,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-    networks: [backend, frontend]
+    networks: [db_api, db_worker, frontend]   # (ADR-0006)
 
   postgres_test:
     image: postgres:16-alpine
@@ -36,7 +36,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-    networks: [backend, frontend]
+    networks: [db_api, frontend]              # (ADR-0006)
 
   api:
     build:
@@ -51,7 +51,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/data
-    networks: [backend, frontend]
+    networks: [db_api, frontend]      # (ADR-0006)
     depends_on:
       postgres:
         condition: service_healthy
@@ -65,7 +65,7 @@ services:
     command: ["python", "-m", "app.worker"]
     volumes:
       - ./data:/data
-    networks: [backend, egress]
+    networks: [db_worker, egress]     # (ADR-0006)
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     stop_grace_period: 45s
@@ -74,7 +74,9 @@ services:
         condition: service_healthy
 
 networks:
-  backend:
+  db_api:                             # (ADR-0006) api + postgres
+    internal: true
+  db_worker:                          # (ADR-0006) worker + postgres; a api não está aqui
     internal: true
   frontend: {}
   egress:

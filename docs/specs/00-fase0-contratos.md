@@ -358,34 +358,6 @@ migrate:
 ```yaml
 name: lead-intelligence-br
 
-# (ADR-0006) Variáveis sem segredo de terceiros, iguais nos dois processos (`build_deps` é o mesmo
-# e o validador de `Settings` roda nos dois). Os padrões são os do `.env.example` (§3.5).
-x-app-env: &app-env
-  APP_ENV: ${APP_ENV:-development}
-  APP_NAME: ${APP_NAME:-lead-intelligence-br}
-  DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://app:localdev@postgres:5432/leads}
-  SUPPRESSION_PEPPER: ${SUPPRESSION_PEPPER:-}
-  SEARCH_PROVIDER: ${SEARCH_PROVIDER:-fake}
-  LLM_PROVIDER: ${LLM_PROVIDER:-fake}
-  LLM_MODEL: ${LLM_MODEL:-}
-  EMAIL_VERIFIER_PROVIDER: ${EMAIL_VERIFIER_PROVIDER:-fake}
-  ALLOW_PAID_PROVIDERS: ${ALLOW_PAID_PROVIDERS:-false}
-  JOB_DEFAULT_BUDGET_USD: ${JOB_DEFAULT_BUDGET_USD:-10.00}
-  MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
-  MAX_COMPANY_CONCURRENCY: ${MAX_COMPANY_CONCURRENCY:-10}
-  MAX_SEARCHES_PER_COMPANY: ${MAX_SEARCHES_PER_COMPANY:-1}
-  MAX_HEURISTIC_CANDIDATES: ${MAX_HEURISTIC_CANDIDATES:-6}
-  MAX_PAGES_PER_DOMAIN: ${MAX_PAGES_PER_DOMAIN:-5}
-  CRAWL_TIMEOUT_SECONDS: ${CRAWL_TIMEOUT_SECONDS:-15}
-  CRAWL_MAX_RESPONSE_BYTES: ${CRAWL_MAX_RESPONSE_BYTES:-2097152}
-  CRAWLER_USER_AGENT: ${CRAWLER_USER_AGENT:-}
-  SHARED_DOMAIN_ROOT_THRESHOLD: ${SHARED_DOMAIN_ROOT_THRESHOLD:-5}
-  DOMAIN_TTL_DAYS: ${DOMAIN_TTL_DAYS:-90}
-  EMAIL_CHECK_TTL_DAYS: ${EMAIL_CHECK_TTL_DAYS:-90}
-  SEARCH_RETRY_DAYS: ${SEARCH_RETRY_DAYS:-180}
-  REGISTRY_SNAPSHOT_DIR: ${REGISTRY_SNAPSHOT_DIR:-/data/rfb}
-  LOG_LEVEL: ${LOG_LEVEL:-INFO}
-
 services:
   postgres:
     image: postgres:16-alpine
@@ -402,6 +374,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+    networks: [db_api, db_worker, frontend]   # (ADR-0006)
 
   postgres_test:
     image: postgres:16-alpine
@@ -421,15 +394,15 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+    networks: [db_api, frontend]              # (ADR-0006)
 
   api:
     build:
       context: .
       args:
         INSTALL_DEV: "true"
-    environment:                      # (ADR-0006) sem `env_file`: só os segredos da API
-      <<: *app-env
-      API_KEY: ${API_KEY:-}
+    env_file: .env
+    environment:
       TEST_DATABASE_URL: postgresql+asyncpg://app:localdev@postgres_test:5432/leads_test
     command: ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -446,11 +419,7 @@ services:
       context: .
       args:
         INSTALL_DEV: "true"
-    environment:                      # (ADR-0006) sem `env_file`: só os segredos do worker (não recebe API_KEY)
-      <<: *app-env
-      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      MILLIONVERIFIER_API_KEY: ${MILLIONVERIFIER_API_KEY:-}
+    env_file: .env
     command: ["python", "-m", "app.worker"]
     volumes:
       - ./data:/data
@@ -477,11 +446,9 @@ volumes:
   pgdata:
 ```
 
-**(ADR-0006)** O serviço `postgres` recebe `networks: [db_api, db_worker, frontend]` e o `postgres_test` recebe `networks: [db_api, frontend]` (a rede `frontend` existe só para a porta publicada em `127.0.0.1`; o `postgres_test` fica em `db_api` porque `docker compose exec api pytest` o alcança por nome). A antiga rede `backend` não existe mais: `api` e `worker` não compartilham nenhuma rede, e por isso o `worker` não alcança a API.
+**(ADR-0006, P1 = B)** A antiga rede `backend` foi dividida em `db_api` (api + postgres) e `db_worker` (worker + postgres), ambas internas; `api` e `worker` não compartilham rede, e por isso o `worker` não alcança a API. O `postgres_test` fica em `[db_api, frontend]` porque `docker compose exec api pytest` o alcança por nome; `frontend` existe só para a porta publicada em `127.0.0.1`.
 
-**Segredos por serviço (ADR-0006).** Nenhum serviço usa `env_file`. Cada variável chega por `environment:`, interpolada pelo Compose a partir do `.env` do diretório do projeto (ou do ambiente de quem roda o Compose); variável ausente recebe o padrão do `.env.example`. O bloco `x-app-env` leva aos dois processos o que os dois leem: toda variável do `.env.example` que não é chave de serviço externo nem a chave da API (os dois chamam o mesmo `build_deps` e o mesmo validador de `Settings`, §5.1.1), mais `DATABASE_URL`, `SUPPRESSION_PEPPER` e `CRAWLER_USER_AGENT`. Fora dele: **só a `api`** recebe `API_KEY`; **só o `worker`** recebe `BRAVE_API_KEY`, `OPENAI_API_KEY` e `MILLIONVERIFIER_API_KEY`. `TEST_DATABASE_URL` continua literal e só na `api`. Variável nova em `Settings` entra também neste bloco (a revisão confere `.env.example` × `x-app-env`).
-
-> **Pendência aberta com o dono (ADR-0006, "Pontos em aberto" P1).** O validador de `Settings` (§5.1.1, R9) é o mesmo nos dois processos e não foi alterado por esta rodada. Com a separação acima: (a) em `APP_ENV=production` o `worker` não recebe `API_KEY` e é recusado com `CONFIG_MISSING_SECRET`; (b) com provedor real (`SEARCH_PROVIDER=brave` etc.) a `api` não recebe a chave do provedor e é recusada com `CONFIG_PAID_PROVIDER_NOT_ALLOWED`. As duas falhas acontecem na subida, sem gasto. Em desenvolvimento com fakes nada muda. O agente da Fase 0 **não** contorna isso (nem repassando o segredo, nem mudando o validador): implementa o Compose acima e espera a decisão.
+**Segredos (ADR-0006, P1 = B).** `api` e `worker` recebem o `.env` inteiro (`env_file: .env`); o validador de `Settings` e `build_deps` não mudam.
 
 `docker/postgres-test-init.sql` (uma linha): `CREATE DATABASE leads_test_migrations OWNER app;`
 
