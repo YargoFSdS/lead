@@ -1,7 +1,4 @@
-"""Repositório de domínios (spec 00 §5.7, `domains.py`; R16, R15).
-
-`mark_shared` e `count_linked_roots` chegam na F0-28.
-"""
+"""Repositório de domínios (spec 00 §5.7, `domains.py`; R16, R15)."""
 
 from __future__ import annotations
 
@@ -9,13 +6,14 @@ import uuid
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.normalize import normalize_fqdn, registrable_domain
-from app.domain.enums import DnsStatus, MxStatus
-from app.repositories.models import DomainRow
+from app.domain.enums import DecidedBy, DnsStatus, DomainLinkStatus, MxStatus, SharedReason
+from app.repositories.company_domains import recompute_company_domain_state
+from app.repositories.models import CompanyDomainRow, CompanyRow, DomainRow
 
 
 async def get_or_create_domain(session: AsyncSession, raw: str) -> DomainRow:
@@ -74,3 +72,70 @@ async def mark_needs_js(session: AsyncSession, domain_id: UUID) -> None:
 
 async def mark_crawled(session: AsyncSession, domain_id: UUID, *, now: datetime) -> None:
     await session.execute(update(DomainRow).where(DomainRow.id == domain_id).values(crawled_at=now))
+
+
+async def mark_shared(
+    session: AsyncSession, domain_id: UUID, reason: SharedReason, *, now: datetime
+) -> list[UUID]:
+    """Marca o domínio como compartilhado e rebaixa vínculos confirmados não humanos (R16)."""
+    domain = (
+        await session.execute(
+            select(DomainRow)
+            .where(DomainRow.id == domain_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if domain is None:
+        raise ValueError("domain not found")
+    if domain.is_shared:
+        return []
+    await session.execute(
+        update(DomainRow)
+        .where(DomainRow.id == domain_id)
+        .values(is_shared=True, shared_reason=reason)
+    )
+    links = (
+        (
+            await session.execute(
+                select(CompanyDomainRow)
+                .where(
+                    CompanyDomainRow.domain_id == domain_id,
+                    CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
+                    CompanyDomainRow.decided_by != DecidedBy.HUMAN,
+                )
+                .order_by(CompanyDomainRow.created_at, CompanyDomainRow.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    affected: list[UUID] = []
+    for link in links:
+        reasons = [*link.reasons, "DOMAIN_SHARED"]
+        await session.execute(
+            update(CompanyDomainRow)
+            .where(CompanyDomainRow.id == link.id)
+            .values(status=DomainLinkStatus.REVIEW_REQUIRED, reasons=reasons, updated_at=now)
+        )
+        if link.company_id not in affected:
+            affected.append(link.company_id)
+    for company_id in affected:
+        await recompute_company_domain_state(session, company_id, now=now, force=True)
+    return affected
+
+
+async def count_linked_roots(session: AsyncSession, domain_id: UUID) -> int:
+    """`cnpj_root` distintos entre as empresas com vínculo não `REJECTED` ao domínio."""
+    stmt = (
+        select(func.count(func.distinct(CompanyRow.cnpj_root)))
+        .select_from(CompanyDomainRow)
+        .join(CompanyRow, CompanyRow.id == CompanyDomainRow.company_id)
+        .where(
+            CompanyDomainRow.domain_id == domain_id,
+            CompanyDomainRow.status != DomainLinkStatus.REJECTED,
+        )
+    )
+    return int(await session.scalar(stmt) or 0)

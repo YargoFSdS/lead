@@ -16,19 +16,21 @@ from app.core.clock import FrozenClock
 from app.core.normalize import cnpj_is_head, is_free_email_domain, normalize_cnpj
 from app.domain.enums import (
     CompanyDomainState,
+    DecidedBy,
     DomainLinkKind,
     DomainLinkStatus,
     DomainSource,
     Eligibility,
     EmailDomainKind,
     RegistryStatus,
+    SharedReason,
 )
 from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
 from app.repositories import registry as registry_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow
-from app.repositories.types import LinkProposal, RegistryRecordUpsert
+from app.repositories.types import LinkDecision, LinkProposal, RegistryRecordUpsert
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -188,7 +190,7 @@ def propose_candidate(
     run(links_repo.propose_link(session, proposal, now=TEST_NOW))
 
 
-def _website_link(
+def website_link(
     ctx: ScenarioState, nome: str, fqdn: str, session: AsyncSession, run: Callable[..., Any]
 ) -> CompanyDomainRow:
     domain = run(domains_repo.get_domain_by_fqdn(session, fqdn))
@@ -210,21 +212,64 @@ def _given_9(
     propose_candidate(ctx, nome, fqdn, source, db_session, run)
 
 
+def decide_for(
+    ctx: ScenarioState,
+    nome: str,
+    fqdn: str,
+    status: str,
+    decided_by: str,
+    session: AsyncSession,
+    run: Callable[..., Any],
+    now: datetime,
+) -> bool:
+    """`get_or_create_domain` + `decide_link` (`kind = WEBSITE`, `HEURISTIC`); sem recálculo."""
+    domain = run(domains_repo.get_or_create_domain(session, fqdn))
+    decision = LinkDecision(
+        company_id=ctx.companies[nome],
+        domain_id=domain.id,
+        kind=DomainLinkKind.WEBSITE,
+        source=DomainSource.HEURISTIC,
+        status=DomainLinkStatus(status),
+        decided_by=DecidedBy(decided_by),
+    )
+    return bool(run(links_repo.decide_link(session, decision, now=now)))
+
+
 @given(parsers.parse('o domínio "{fqdn}" confirmado para a empresa "{nome}"'))
-def _given_10(fqdn: str, nome: str) -> None:
-    raise NotImplementedError('F0-28: o domínio "{fqdn}" confirmado para a empresa "{nome}"')
+def _given_10(
+    fqdn: str,
+    nome: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    propose_candidate(ctx, nome, fqdn, "INFORMED", db_session, run)
+    decide_for(ctx, nome, fqdn, "CONFIRMED", "RULE", db_session, run, clock.now())
+    run(links_repo.recompute_company_domain_state(db_session, ctx.companies[nome], now=clock.now()))
 
 
 @given(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}'))
-def _given_11(nome: str, fqdn: str, status: str, decided_by: str) -> None:
-    raise NotImplementedError(
-        'F0-28: o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}'
-    )
+def _given_11(
+    nome: str,
+    fqdn: str,
+    status: str,
+    decided_by: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    decide_for(ctx, nome, fqdn, status, decided_by, db_session, run, clock.now())
+    run(links_repo.recompute_company_domain_state(db_session, ctx.companies[nome], now=clock.now()))
 
 
 @given(parsers.parse('o domínio "{fqdn}" é compartilhado'))
-def _given_12(fqdn: str) -> None:
-    raise NotImplementedError('F0-28: o domínio "{fqdn}" é compartilhado')
+def _given_12(
+    fqdn: str, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    domain = run(domains_repo.get_or_create_domain(db_session, fqdn))
+    run(domains_repo.mark_shared(db_session, domain.id, SharedReason.MANUAL, now=clock.now()))
 
 
 @given(parsers.parse('o contato "{valor}" importado para a empresa "{nome}"'))
@@ -438,7 +483,7 @@ def _then_49(
     db_session: AsyncSession,
     run: Callable[..., Any],
 ) -> None:
-    assert _website_link(ctx, nome, fqdn, db_session, run).status == DomainLinkStatus(status)
+    assert website_link(ctx, nome, fqdn, db_session, run).status == DomainLinkStatus(status)
 
 
 @then(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" não fica {status}'))
@@ -450,7 +495,7 @@ def _then_50(
     db_session: AsyncSession,
     run: Callable[..., Any],
 ) -> None:
-    assert _website_link(ctx, nome, fqdn, db_session, run).status != DomainLinkStatus(status)
+    assert website_link(ctx, nome, fqdn, db_session, run).status != DomainLinkStatus(status)
 
 
 @then(parsers.parse('a empresa "{nome}" tem {n:d} vínculo com "{fqdn}"'))
@@ -487,7 +532,7 @@ def _then_52(
     db_session: AsyncSession,
     run: Callable[..., Any],
 ) -> None:
-    assert _website_link(ctx, nome, fqdn, db_session, run).source == DomainSource(source)
+    assert website_link(ctx, nome, fqdn, db_session, run).source == DomainSource(source)
 
 
 @then(parsers.parse('a empresa "{nome}" tem {n:d} contatos'))

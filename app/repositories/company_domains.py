@@ -1,6 +1,6 @@
 """Repositório de vínculos empresa-domínio (spec 00 §5.7, `company_domains.py`; R16).
 
-`decide_link` chega na F0-28.
+`decide_link` aplica R26 (autoridade) e R34 (estado da empresa).
 """
 
 from __future__ import annotations
@@ -10,15 +10,20 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.constants import DOMAIN_SOURCE_STRENGTH
-from app.domain.enums import CompanyDomainState, DomainLinkKind, DomainLinkStatus
+from app.domain.constants import DECIDED_BY_AUTHORITY, DOMAIN_SOURCE_STRENGTH
+from app.domain.enums import (
+    CompanyDomainState,
+    DecidedBy,
+    DomainLinkKind,
+    DomainLinkStatus,
+)
 from app.repositories.companies import get_company, set_domain_state
-from app.repositories.models import CompanyDomainEvidenceRow, CompanyDomainRow
-from app.repositories.types import LinkProposal
+from app.repositories.models import CompanyDomainEvidenceRow, CompanyDomainRow, EvidenceRow
+from app.repositories.types import LinkDecision, LinkProposal
 
 
 async def propose_link(session: AsyncSession, data: LinkProposal, *, now: datetime) -> UUID:
@@ -48,6 +53,91 @@ async def propose_link(session: AsyncSession, data: LinkProposal, *, now: dateti
             .values(source=data.source, updated_at=now)
         )
     return link.id
+
+
+async def _has_new_evidence(session: AsyncSession, link: CompanyDomainRow) -> bool:
+    """Evidência ligada ao vínculo com `captured_at` posterior ao `checked_at` da decisão atual."""
+    if link.checked_at is None:
+        return False
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    CompanyDomainEvidenceRow.company_domain_id == link.id,
+                    CompanyDomainEvidenceRow.evidence_id == EvidenceRow.id,
+                    EvidenceRow.captured_at > link.checked_at,
+                )
+            )
+        )
+    )
+
+
+def _may_overwrite(link: CompanyDomainRow, data: LinkDecision) -> bool:
+    if (
+        data.decided_by == DecidedBy.LLM
+        and link.decided_by == DecidedBy.RULE
+        and link.status == DomainLinkStatus.REVIEW_REQUIRED
+    ):
+        return True  # exceção da zona cinzenta
+    return DECIDED_BY_AUTHORITY[data.decided_by] >= DECIDED_BY_AUTHORITY[link.decided_by]
+
+
+async def decide_link(session: AsyncSession, data: LinkDecision, *, now: datetime) -> bool:
+    """Grava a decisão se a autoridade permite (R26); devolve se foi aplicada."""
+    if data.status == DomainLinkStatus.CANDIDATE:
+        raise ValueError("decision status cannot be CANDIDATE")
+    await session.execute(
+        insert(CompanyDomainRow)
+        .values(
+            id=uuid.uuid4(),
+            company_id=data.company_id,
+            domain_id=data.domain_id,
+            kind=data.kind,
+            status=DomainLinkStatus.CANDIDATE,
+            source=data.source,
+            decided_by=None,
+            created_at=now,
+            updated_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=["company_id", "domain_id", "kind"])
+    )
+    found = await get_link(session, data.company_id, data.domain_id, data.kind)
+    if found is None:  # pragma: no cover - o INSERT acima garante a linha
+        raise RuntimeError("link row missing after insert")
+    link = await get_link_by_id(session, found.id, for_update=True)
+    if link is None:  # pragma: no cover
+        raise RuntimeError("link row vanished")
+    if (
+        link.status == DomainLinkStatus.CONFIRMED
+        and link.decided_by == DecidedBy.LLM
+        and data.decided_by == DecidedBy.RULE
+        and data.status != DomainLinkStatus.CONFIRMED
+        and not await _has_new_evidence(session, link)
+    ):
+        return False
+    if not _may_overwrite(link, data):
+        return False
+    left_confirmed = (
+        link.status == DomainLinkStatus.CONFIRMED and data.status != DomainLinkStatus.CONFIRMED
+    )
+    values: dict[str, object] = {
+        "status": data.status,
+        "decided_by": data.decided_by,
+        "inherited": data.inherited,
+        "rule_version": data.rule_version,
+        "confidence": data.confidence,
+        "reasons": list(data.reasons),
+        "checked_at": now,
+        "updated_at": now,
+    }
+    if DOMAIN_SOURCE_STRENGTH[data.source] > DOMAIN_SOURCE_STRENGTH[link.source]:
+        values["source"] = data.source
+    await session.execute(
+        update(CompanyDomainRow).where(CompanyDomainRow.id == link.id).values(**values)
+    )
+    if left_confirmed:
+        await recompute_company_domain_state(session, data.company_id, now=now, force=True)
+    return True
 
 
 async def attach_evidence(

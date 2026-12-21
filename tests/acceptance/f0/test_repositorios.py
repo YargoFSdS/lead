@@ -12,12 +12,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.domain.enums import CompanyDomainState, ImportKind
+from app.domain.enums import CompanyDomainState, EvidenceKind, EvidenceSourceType, ImportKind
 from app.repositories import companies as companies_repo
+from app.repositories import company_domains as links_repo
+from app.repositories import evidence as evidence_repo
 from app.repositories import imports as imports_repo
 from app.repositories.models import CompanyRow, ImportRow
-from app.repositories.types import CompanyUpsert
-from tests.acceptance.conftest import ScenarioState, propose_candidate
+from app.repositories.types import CompanyUpsert, EvidenceCreate
+from tests.acceptance.conftest import ScenarioState, decide_for, propose_candidate, website_link
 
 scenarios("f0/repositorios.feature")
 
@@ -124,28 +126,55 @@ def _when_6(
         'vínculo da empresa "{nome}" com "{fqdn}"'
     )
 )
-def _when_7(decision: str, decided_by: str, nome: str, fqdn: str) -> None:
-    raise NotImplementedError(
-        "F0-28: uma decisão {decision} por {decided_by} é gravada para "
-        'o vínculo da empresa "{nome}" com "{fqdn}"'
-    )
+def _when_7(
+    decision: str,
+    decided_by: str,
+    nome: str,
+    fqdn: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.result = decide_for(ctx, nome, fqdn, decision, decided_by, db_session, run, clock.now())
 
 
 @then(parsers.parse("a decisão não é aplicada"))
-def _then_8() -> None:
-    raise NotImplementedError("F0-28: a decisão não é aplicada")
+def _then_8(ctx: ScenarioState) -> None:
+    assert ctx.result is False
 
 
 @then(parsers.parse("a decisão é aplicada"))
-def _then_9() -> None:
-    raise NotImplementedError("F0-28: a decisão é aplicada")
+def _then_9(ctx: ScenarioState) -> None:
+    assert ctx.result is True
 
 
 @given(parsers.parse('a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"'))
-def _given_10(kind: str, nome: str, fqdn: str) -> None:
-    raise NotImplementedError(
-        'F0-28: a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"'
+def _given_10(
+    kind: str,
+    nome: str,
+    fqdn: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    link = website_link(ctx, nome, fqdn, db_session, run)
+    evidence_id = run(
+        evidence_repo.add_evidence(
+            db_session,
+            EvidenceCreate(
+                domain_id=link.domain_id,
+                company_id=link.company_id,
+                source_type=EvidenceSourceType.PAGE_TEXT,
+                kind=EvidenceKind(kind),
+                source_url=f"https://{fqdn}/",
+                excerpt=f"evidencia {kind}",
+                captured_at=clock.now(),
+            ),
+        )
     )
+    run(links_repo.attach_evidence(db_session, link.id, [evidence_id]))
 
 
 @given(
