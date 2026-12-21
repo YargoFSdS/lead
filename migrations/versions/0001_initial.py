@@ -1,4 +1,4 @@
-"""Esquema inicial: tipos enum e tabelas (parte I: 7 tabelas).
+"""Esquema inicial: tipos enum e tabelas (13 tabelas).
 
 Escrita à mão (spec 00 §5.6). Os valores dos enums são literais de propósito: a
 migração não pode mudar quando o código muda.
@@ -109,6 +109,7 @@ ENUMS: dict[str, tuple[str, ...]] = {
 }
 
 TS = sa.DateTime(timezone=True)
+HASH_RE = "{c} ~ '^[0-9a-f]{{64}}$'"
 CNPJ_RE = "cnpj ~ '^[0-9A-Z]{12}[0-9]{2}$'"
 
 
@@ -369,8 +370,227 @@ def upgrade() -> None:
         op.f("ix_company_domain_evidence_evidence_id"), "company_domain_evidence", ["evidence_id"]
     )
 
+    op.create_table(
+        "contacts",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("company_id", sa.Uuid(), nullable=True),
+        sa.Column("domain_id", sa.Uuid(), nullable=True),
+        sa.Column("type", enum("contact_type"), nullable=False),
+        sa.Column("normalized_value", sa.Text(), nullable=False),
+        sa.Column("value_hash", sa.CHAR(64), nullable=False),
+        sa.Column("department", enum("department"), server_default="UNKNOWN", nullable=False),
+        sa.Column("department_confidence", sa.Numeric(4, 3), nullable=True),
+        sa.Column("rule_id", sa.Text(), nullable=True),
+        sa.Column("origin", enum("contact_origin"), nullable=False),
+        sa.Column("looks_personal", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("deobfuscated", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("evidence_id", sa.Uuid(), nullable=True),
+        sa.Column("first_seen_at", TS, nullable=False),
+        sa.Column("last_seen_at", TS, nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_contacts")),
+        sa.ForeignKeyConstraint(
+            ["company_id"],
+            ["companies.id"],
+            name=op.f("fk_contacts_company_id_companies"),
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["domain_id"],
+            ["domains.id"],
+            name=op.f("fk_contacts_domain_id_domains"),
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["evidence_id"],
+            ["evidence.id"],
+            name=op.f("fk_contacts_evidence_id_evidence"),
+            ondelete="SET NULL",
+        ),
+        sa.CheckConstraint("num_nonnulls(company_id, domain_id) = 1", name=op.f("ck_contacts_one_owner")),
+        sa.CheckConstraint(
+            "(origin IN ('IMPORT', 'REGISTRY')) = (company_id IS NOT NULL)",
+            name=op.f("ck_contacts_origin_owner"),
+        ),
+        sa.CheckConstraint(HASH_RE.format(c="value_hash"), name=op.f("ck_contacts_value_hash")),
+        sa.CheckConstraint(
+            "department_confidence IS NULL OR "
+            "(department_confidence >= 0 AND department_confidence <= 1)",
+            name=op.f("ck_contacts_dept_confidence"),
+        ),
+    )
+    op.create_index(
+        "uq_contacts_company_value",
+        "contacts",
+        ["company_id", "type", "normalized_value"],
+        unique=True,
+        postgresql_where=sa.text("company_id IS NOT NULL"),
+    )
+    op.create_index(
+        "uq_contacts_domain_value",
+        "contacts",
+        ["domain_id", "type", "normalized_value"],
+        unique=True,
+        postgresql_where=sa.text("domain_id IS NOT NULL"),
+    )
+    op.create_index(op.f("ix_contacts_type_value_hash"), "contacts", ["type", "value_hash"])
+
+    op.create_table(
+        "contact_checks",
+        sa.Column("type", enum("contact_type"), nullable=False),
+        sa.Column("value_hash", sa.CHAR(64), nullable=False),
+        sa.Column("status", sa.String(20), nullable=False),
+        sa.Column("line_type", enum("phone_line_type"), nullable=True),
+        sa.Column("provider", sa.Text(), nullable=False),
+        sa.Column("checked_at", TS, nullable=False),
+        sa.Column("expires_at", TS, nullable=True),
+        sa.Column(
+            "metadata_minimized", pg.JSONB(), server_default=sa.text("'{}'"), nullable=False
+        ),
+        sa.PrimaryKeyConstraint("type", "value_hash", name=op.f("pk_contact_checks")),
+        sa.CheckConstraint(
+            "(type = 'EMAIL' AND status IN ('NOT_CHECKED','SYNTAX_INVALID','DOMAIN_INVALID',"
+            "'DELIVERABLE','UNDELIVERABLE','CATCH_ALL','UNKNOWN','TEMPORARY_ERROR')) "
+            "OR (type = 'PHONE' AND status IN ('INVALID','FORMAT_VALID','UNKNOWN'))",
+            name=op.f("ck_contact_checks_status_by_type"),
+        ),
+        sa.CheckConstraint(
+            "type = 'PHONE' OR line_type IS NULL", name=op.f("ck_contact_checks_line_type")
+        ),
+        sa.CheckConstraint(
+            HASH_RE.format(c="value_hash"), name=op.f("ck_contact_checks_value_hash")
+        ),
+    )
+
+    op.create_table(
+        "jobs",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("import_id", sa.Uuid(), nullable=False),
+        sa.Column("status", enum("job_status"), server_default="QUEUED", nullable=False),
+        sa.Column("options", pg.JSONB(), nullable=False),
+        sa.Column("max_companies", sa.Integer(), nullable=True),
+        sa.Column("budget_usd", sa.Numeric(12, 6), nullable=False),
+        sa.Column("reserved_usd", sa.Numeric(12, 6), server_default=sa.text("0"), nullable=False),
+        sa.Column("spent_usd", sa.Numeric(12, 6), server_default=sa.text("0"), nullable=False),
+        sa.Column("counters", pg.JSONB(), server_default=sa.text("'{}'"), nullable=False),
+        sa.Column("idempotency_key", sa.Text(), nullable=True),
+        sa.Column("seed_cursor", sa.String(14), nullable=True),
+        sa.Column("seeded_at", TS, nullable=True),
+        sa.Column("created_at", TS, nullable=False),
+        sa.Column("started_at", TS, nullable=True),
+        sa.Column("finished_at", TS, nullable=True),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_jobs")),
+        sa.UniqueConstraint("idempotency_key", name=op.f("uq_jobs_idempotency_key")),
+        sa.ForeignKeyConstraint(
+            ["import_id"],
+            ["imports.id"],
+            name=op.f("fk_jobs_import_id_imports"),
+            ondelete="RESTRICT",
+        ),
+        sa.CheckConstraint(
+            "budget_usd >= 0 AND reserved_usd >= 0 AND spent_usd >= 0",
+            name=op.f("ck_jobs_money"),
+        ),
+        sa.CheckConstraint(
+            "max_companies IS NULL OR max_companies > 0", name=op.f("ck_jobs_max_companies")
+        ),
+    )
+    op.create_index(op.f("ix_jobs_status"), "jobs", ["status"])
+    op.create_index(op.f("ix_jobs_import_id"), "jobs", ["import_id"])
+
+    op.create_table(
+        "job_items",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("job_id", sa.Uuid(), nullable=False),
+        sa.Column("company_id", sa.Uuid(), nullable=False),
+        sa.Column("step", enum("step"), nullable=False),
+        sa.Column("status", enum("job_item_status"), server_default="PENDING", nullable=False),
+        sa.Column("priority", sa.SmallInteger(), nullable=False),
+        sa.Column("seq", sa.BigInteger(), sa.Identity(always=True), nullable=False),
+        sa.Column("attempt_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("next_retry_at", TS, nullable=True),
+        sa.Column("locked_until", TS, nullable=True),
+        sa.Column("error_code", sa.Text(), nullable=True),
+        sa.Column("created_at", TS, nullable=False),
+        sa.Column("updated_at", TS, nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_job_items")),
+        sa.UniqueConstraint(
+            "job_id", "company_id", "step", name=op.f("uq_job_items_job_id_company_id_step")
+        ),
+        sa.ForeignKeyConstraint(
+            ["job_id"], ["jobs.id"], name=op.f("fk_job_items_job_id_jobs"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(
+            ["company_id"],
+            ["companies.id"],
+            name=op.f("fk_job_items_company_id_companies"),
+            ondelete="CASCADE",
+        ),
+        sa.CheckConstraint("attempt_count >= 0", name=op.f("ck_job_items_attempt")),
+        sa.CheckConstraint("priority BETWEEN 0 AND 5", name=op.f("ck_job_items_priority")),
+    )
+    op.create_index(op.f("ix_job_items_status_next_retry_at"), "job_items", ["status", "next_retry_at"])
+    op.create_index(
+        "ix_job_items_claim",
+        "job_items",
+        ["job_id", "status", sa.text("priority DESC"), "seq"],
+    )
+
+    op.create_table(
+        "provider_usage",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("job_id", sa.Uuid(), nullable=True),
+        sa.Column("provider", sa.Text(), nullable=False),
+        sa.Column("operation", sa.Text(), nullable=False),
+        sa.Column("units", sa.Integer(), nullable=False),
+        sa.Column("estimated_cost_usd", sa.Numeric(12, 6), nullable=False),
+        sa.Column("actual_cost_usd", sa.Numeric(12, 6), nullable=True),
+        sa.Column(
+            "metadata_minimized", pg.JSONB(), server_default=sa.text("'{}'"), nullable=False
+        ),
+        sa.Column("created_at", TS, nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_provider_usage")),
+        sa.ForeignKeyConstraint(
+            ["job_id"],
+            ["jobs.id"],
+            name=op.f("fk_provider_usage_job_id_jobs"),
+            ondelete="SET NULL",
+        ),
+        sa.CheckConstraint("units >= 0", name=op.f("ck_provider_usage_units")),
+        sa.CheckConstraint(
+            "estimated_cost_usd >= 0 AND (actual_cost_usd IS NULL OR actual_cost_usd >= 0)",
+            name=op.f("ck_provider_usage_costs"),
+        ),
+    )
+    op.create_index(
+        op.f("ix_provider_usage_job_id_provider_operation"),
+        "provider_usage",
+        ["job_id", "provider", "operation"],
+    )
+    op.create_index(op.f("ix_provider_usage_created_at"), "provider_usage", ["created_at"])
+
+    op.create_table(
+        "suppression_list",
+        sa.Column("type", enum("contact_type"), nullable=False),
+        sa.Column("value_hash", sa.CHAR(64), nullable=False),
+        sa.Column("reason", enum("suppression_reason"), nullable=False),
+        sa.Column("created_at", TS, nullable=False),
+        sa.PrimaryKeyConstraint("type", "value_hash", name=op.f("pk_suppression_list")),
+        sa.CheckConstraint(
+            HASH_RE.format(c="value_hash"), name=op.f("ck_suppression_list_value_hash")
+        ),
+    )
+
 
 def downgrade() -> None:
+    for table in (
+        "suppression_list",
+        "provider_usage",
+        "job_items",
+        "jobs",
+        "contact_checks",
+        "contacts",
+    ):
+        op.drop_table(table)
     op.drop_table("company_domain_evidence")
     op.drop_table("evidence")
     op.drop_table("company_domains")
