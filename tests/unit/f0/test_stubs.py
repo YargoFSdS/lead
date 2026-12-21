@@ -318,3 +318,11 @@ def test_assinatura_do_worker_bate_com_a_tabela_da_spec(nome: str, esperada: str
             nomes.append("*")
         nomes.append(parametro.name)
     assert ", ".join(nomes) == esperada
+
+
+def test_dockerfile_producao_nao_herda_app_env_aberto() -> None:
+    texto = (Path(__file__).parents[3] / "Dockerfile").read_text()
+    final_producao = texto.split("FROM base AS final-false", 1)[1]
+    assert "ENV APP_ENV=production" in final_producao
+    assert "FROM final-${INSTALL_DEV}" in final_producao
+    assert "ENV APP_ENV" not in texto.split("FROM base AS final-false", 1)[0]

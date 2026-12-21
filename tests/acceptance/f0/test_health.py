@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -70,3 +71,40 @@ def test_create_app_guarda_deps(deps: Deps) -> None:
 @pytest.mark.parametrize("path", ["/health", "/api/health"])
 def test_health_so_sob_prefixo(run: Callable[..., Any], deps: Deps, path: str) -> None:
     assert _get(run, deps, path).status_code == 404
+
+
+def test_health_sem_banco_registra_so_o_tipo_da_excecao(
+    run: Callable[..., Any], deps: Deps, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Quebrada:
+        def __call__(self) -> Any:
+            raise ConnectionError("banco fora joao@exemplo.com.br")
+
+    broken = replace(deps, session_factory=Quebrada())  # type: ignore[arg-type]
+    assert _get(run, broken, "/api/v1/health").status_code == 503
+    out = capsys.readouterr().out
+    assert '"event": "health.db_error"' in out
+    assert '"exc_type": "ConnectionError"' in out
+    assert "joao" not in out
+
+
+def test_health_com_banco_lento_devolve_503_no_prazo(
+    run: Callable[..., Any], deps: Deps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api import router
+
+    class Lenta:
+        async def __aenter__(self) -> Lenta:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def execute(self, *args: object) -> None:
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(router, "HEALTH_TIMEOUT_SECONDS", 0.05)
+    slow = replace(deps, session_factory=lambda: Lenta())  # type: ignore[arg-type,return-value]
+    response = _get(run, slow, "/api/v1/health")
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded", "database": "error"}

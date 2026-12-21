@@ -4,6 +4,7 @@ from collections.abc import Mapping
 
 from app.domain.enums import Department, DomainSource, EmailCheckStatus, PhoneCheckStatus
 
+COUNTER_MAX_VALUE = 2**31 - 1  # teto por soma, para caber no parâmetro inteiro do banco
 COUNTER_KEY_PATTERN = r"^[a-z0-9_]+(\.[a-z0-9_]+)+$"
 
 _LITERAL_KEYS = (
@@ -61,5 +62,5 @@ def validate_counters(counters: Mapping[str, int]) -> None:
     for key, value in counters.items():
         if key not in COUNTER_KEYS:
             raise ValueError(f"unknown counter key: {key}")
-        if type(value) is not int or value < 0:
+        if type(value) is not int or not 0 <= value <= COUNTER_MAX_VALUE:
             raise ValueError(f"invalid counter value: {key}")

@@ -12,6 +12,7 @@ from uuid import UUID
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.usage import validate_metadata
 from app.domain.constants import OPERATIONS
 from app.repositories.models import ProviderUsageRow
 from app.repositories.types import ProviderUsageCreate
@@ -60,6 +61,7 @@ async def settle_usage(
     for value in metadata_minimized.values():
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("metadado numérico deve ser finito")
+    validate_metadata(dict(metadata_minimized))  # type: ignore[arg-type]
     await session.execute(
         update(ProviderUsageRow)
         .where(ProviderUsageRow.id == usage_id)

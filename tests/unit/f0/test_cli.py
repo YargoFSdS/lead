@@ -99,3 +99,84 @@ def test_sucesso_imprime_json_de_uma_linha(
     arq.write_text("x")
     assert cli.main(["eval-domains", "--golden", str(arq)]) == 0
     assert capsys.readouterr().out == '{"ok":true}\n'
+
+
+# --- revisão final, lote B: exceção inesperada sem dado pessoal, LOG_LEVEL ---
+
+
+def _arquivo(tmp_path: Path) -> Path:
+    arq = tmp_path / "empresas.csv"
+    arq.write_bytes(b"cnpj\n")
+    return arq
+
+
+def test_excecao_inesperada_imprime_so_unexpected(
+    cli: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async def falha(*_a: object, **_k: object) -> None:
+        raise ValueError("falha com joao.silva@exemplo.com.br")
+
+    monkeypatch.setattr(cli, "import_companies", falha)
+    assert cli.main(["import-companies", "--file", str(_arquivo(tmp_path))]) == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == "UNEXPECTED"
+    assert "Traceback" not in captured.err
+    assert "@" not in captured.err + captured.out
+
+
+def test_cli_usa_o_log_level_das_settings(
+    cli: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    niveis: list[str] = []
+    monkeypatch.setattr(cli, "configure_logging", niveis.append)
+    monkeypatch.setattr(cli, "get_settings", lambda: SimpleNamespace(log_level="DEBUG"))
+    cli.main(["import-companies", "--file", str(_arquivo(tmp_path))])
+
+    def quebra() -> None:
+        raise RuntimeError("segredo-que-nao-pode-vazar")
+
+    monkeypatch.setattr(cli, "get_settings", quebra)
+    cli.main(["import-companies", "--file", str(_arquivo(tmp_path))])
+    assert niveis == ["DEBUG", "INFO"]
+
+
+def test_worker_main_nao_imprime_traceback_com_dado_pessoal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = importlib.import_module("app.worker.__main__")
+
+    def falha() -> None:
+        raise ValueError("falha com joao.silva@exemplo.com.br")
+
+    monkeypatch.setattr(mod, "build_deps", falha)
+    assert mod.main() == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == "UNEXPECTED"
+    assert "@" not in captured.err + captured.out
+
+
+def test_worker_main_usa_o_log_level_das_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    mod = importlib.import_module("app.worker.__main__")
+    niveis: list[str] = []
+
+    async def vazio() -> None:
+        return None
+
+    monkeypatch.setattr(mod, "configure_logging", niveis.append)
+    monkeypatch.setattr(mod, "_main", vazio)
+    monkeypatch.setattr(mod, "get_settings", lambda: SimpleNamespace(log_level="DEBUG"))
+    assert mod.main() == 0
+
+    def quebra() -> None:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(mod, "get_settings", quebra)
+    assert mod.main() == 0
+    assert niveis == ["DEBUG", "INFO"]

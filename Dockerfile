@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim
-
 ARG INSTALL_DEV=false
+
+FROM python:3.12-slim AS base
+
+ARG INSTALL_DEV
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
@@ -36,3 +38,11 @@ RUN --mount=type=bind,source=tests,target=/mnt/tests \
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+
+# Estágio final escolhido por INSTALL_DEV: a imagem de produção não herda o APP_ENV aberto do Settings.
+FROM base AS final-true
+
+FROM base AS final-false
+ENV APP_ENV=production
+
+FROM final-${INSTALL_DEV}

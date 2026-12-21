@@ -10,11 +10,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from app.core.errors import AppError
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, get_logger
+from app.core.settings import get_settings
 from app.services.domain_discovery.evaluation import evaluate_domains
 from app.services.ingestion.importer import import_companies
 from app.services.registry.loader import load_registry
 from app.wiring import build_deps
+
+logger = get_logger(__name__)
 
 _SNAPSHOT = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
@@ -55,6 +58,13 @@ async def _run(args: argparse.Namespace) -> str:
     return report.model_dump_json()
 
 
+def _log_level() -> str:
+    try:
+        return str(get_settings().log_level)
+    except Exception:  # configuração inválida: o erro aparece depois, com o código certo
+        return "INFO"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -67,7 +77,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         print("error: arquivo ou diretório inexistente", file=sys.stderr)
         return 2
-    configure_logging()
+    configure_logging(_log_level())
     try:
         saida = asyncio.run(_run(args))
     except AppError as exc:
@@ -75,6 +85,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except NotImplementedError as exc:
         print(f"not implemented: {exc}", file=sys.stderr)
+        return 1
+    except Exception:  # o traceback pode carregar dado pessoal: só o tipo vai ao log
+        logger.error("cli.unexpected_error", exc_info=True)
+        print("UNEXPECTED", file=sys.stderr)
         return 1
     print(saida)
     return 0

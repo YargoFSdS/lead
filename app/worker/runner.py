@@ -6,9 +6,11 @@ import asyncio
 from collections.abc import Mapping
 from uuid import UUID
 
+from sqlalchemy import select
+
 from app.core.errors import AppError, BudgetExceededError
 from app.core.logging import get_logger
-from app.domain.constants import SEED_PAGE_SIZE
+from app.domain.constants import PAID_STEPS, SEED_PAGE_SIZE
 from app.domain.deps import Deps
 from app.domain.enums import JobItemStatus, JobStatus, Step, StepOutcome
 from app.domain.models import StepContext, StepResult
@@ -42,7 +44,13 @@ async def _seed_job(deps: Deps, job_id: UUID) -> None:
     """Semeia a primeira etapa das empresas do job, uma transação por página (R32)."""
     while True:
         async with deps.session_factory() as session:
-            job = await jobs_repo.get_job(session, job_id)
+            # FOR UPDATE: duas semeaduras do mesmo job se serializam e a segunda relê o cursor
+            job = await session.scalar(
+                select(JobRow)
+                .where(JobRow.id == job_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
             if job is None or job.seeded_at is not None or job.status not in _OPEN_JOB_STATUSES:
                 return
             now = deps.clock.now()
@@ -63,11 +71,11 @@ async def _seed_job(deps: Deps, job_id: UUID) -> None:
                 )
                 await session.commit()
                 return
-            await items_repo.enqueue_items(
+            created = await items_repo.enqueue_items(
                 session, job_id, [c.company_id for c in page], FIRST_STEP, now=now
             )
             await jobs_repo.increment_counters(
-                session, job_id, {"worker.companies_seeded": len(page)}
+                session, job_id, {"worker.companies_seeded": created}
             )
             await jobs_repo.set_seed_progress(
                 session, job_id, cursor=page[-1].cnpj, done=False, now=now
@@ -88,6 +96,31 @@ async def _claim_one(deps: Deps) -> ClaimedItem | None:
         claimed = await items_repo.claim_items(session, now=deps.clock.now(), limit=1)
         await session.commit()
     return claimed[0] if claimed else None
+
+
+async def _return_if_stale(deps: Deps, item: ClaimedItem) -> bool:
+    """Devolve o item (sem chamar o handler) se o job mudou depois do commit da reserva.
+
+    Job fora de {RUNNING, PAUSED_BUDGET}, ou etapa paga em job pausado: `schedule_retry` com
+    `refund_attempt` aplica a tabela de três saídas (`CANCELLED`/`WAITING_BUDGET`/`PENDING`).
+    """
+    async with deps.session_factory() as session:
+        job = await jobs_repo.get_job(session, item.job_id)
+        status = job.status if job is not None else None
+        stale = status not in _OPEN_JOB_STATUSES or (
+            status is JobStatus.PAUSED_BUDGET and item.step in PAID_STEPS
+        )
+        if stale:
+            await items_repo.schedule_retry(
+                session,
+                item,
+                next_retry_at=None,
+                error_code=None,
+                now=deps.clock.now(),
+                refund_attempt=True,
+            )
+            await session.commit()
+    return stale
 
 
 async def _execute(
@@ -111,6 +144,17 @@ async def _execute(
 
 
 async def _record_outcome(deps: Deps, item: ClaimedItem, outcome: StepResult | Exception) -> None:
+    try:
+        await _write_outcome(deps, item, outcome)
+    except Exception:
+        # a transação do desfecho foi desfeita; o item não pode ficar RUNNING e ser reexecutado
+        logger.error("worker.record_failed", exc_info=True)
+        async with deps.session_factory() as session:
+            await items_repo.fail_item(session, item, error_code="UNEXPECTED", now=deps.clock.now())
+            await session.commit()
+
+
+async def _write_outcome(deps: Deps, item: ClaimedItem, outcome: StepResult | Exception) -> None:
     now = deps.clock.now()
     async with deps.session_factory() as session:
         if isinstance(outcome, StepResult):
@@ -139,9 +183,16 @@ async def _record_outcome(deps: Deps, item: ClaimedItem, outcome: StepResult | E
                     now=now,
                     expected={JobStatus.RUNNING},
                 )
-                await items_repo.park_paid_items(session, item.job_id, now=now)
+                job = await jobs_repo.get_job(session, item.job_id)
+                if job is not None and job.status is JobStatus.PAUSED_BUDGET:
+                    await items_repo.park_paid_items(session, item.job_id, now=now)
         elif isinstance(outcome, AppError):
-            kept = await items_repo.fail_item(session, item, error_code=outcome.code, now=now)
+            code = (
+                outcome.code
+                if items_repo.ERROR_CODE_RE.fullmatch(outcome.code)
+                else "WORKER_INVALID_ERROR_CODE"
+            )
+            kept = await items_repo.fail_item(session, item, error_code=code, now=now)
         else:
             logger.error("worker.item_unexpected_error", exc_info=outcome)
             kept = await items_repo.fail_item(session, item, error_code="UNEXPECTED", now=now)
@@ -157,6 +208,7 @@ async def _finish_jobs(deps: Deps) -> None:
     async with deps.session_factory() as session:
         await items_repo.park_paid_items(session, None, now=now)
         await items_repo.cancel_open_items(session, None, now=now)
+        await items_repo.fail_exhausted_leases(session, now=now)
         for job in await jobs_repo.list_jobs_by_status(session, _OPEN_JOB_STATUSES):
             if job.seeded_at is None:
                 continue
@@ -188,6 +240,8 @@ async def run_until_idle(
         item = await _claim_one(deps)
         if item is None:
             break
+        if await _return_if_stale(deps, item):
+            continue
         await _record_outcome(deps, item, await _execute(handlers, item))
         executed += 1
     await _finish_jobs(deps)
@@ -200,7 +254,10 @@ async def run_worker(
     """Laço do worker: `run_until_idle`, dorme 1 s e repete até `stop` (T7 substitui)."""
     stop = stop if stop is not None else asyncio.Event()
     while not stop.is_set():
-        await run_until_idle(deps, handlers)
+        try:
+            await run_until_idle(deps, handlers)
+        except Exception:
+            logger.error("worker.cycle_error", exc_info=True)  # o laço sobrevive; tenta de novo
         if stop.is_set():
             break
         await deps.clock.sleep(1.0)

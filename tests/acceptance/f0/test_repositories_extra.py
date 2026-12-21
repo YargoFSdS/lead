@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -12,11 +14,11 @@ from decimal import Decimal
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import PermanentError, RetryableError
+from app.core.errors import AppError, PermanentError, RetryableError
 from app.core.hashing import value_hash
 from app.domain.constants import (
     JOB_ITEM_LEASE_SECONDS,
@@ -89,6 +91,8 @@ from app.repositories.types import (
     ProviderUsageCreate,
     RegistryRecordUpsert,
 )
+from app.worker import runner as runner_mod
+from app.worker.job_state import cancel_job
 from app.worker.runner import run_until_idle
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
@@ -3858,3 +3862,338 @@ def test_check_recusa_valor_de_metadata_invalido(
             _put_check(run, db_session, _check(metadata_minimized={"reason": bad}), TEST_NOW)
     ok = _check(metadata_minimized={"reason": "ok", "http_status": 200, "credits": Decimal("1")})
     assert _put_check(run, db_session, ok, TEST_NOW) is True
+
+
+# ---------- revisão final, lote B: fila, worker e custo ----------
+
+
+def _seeded_job(
+    run: Callable[..., Any], s: AsyncSession, step: Step = Step.REGISTRY
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """Job `RUNNING` já semeado, com um item `PENDING` da etapa dada."""
+    job_id, (company_id,) = _queue(run, s, 1)
+    run(jobs_repo.set_seed_progress(s, job_id, cursor=None, done=True, now=TEST_NOW))
+    run(items_repo.enqueue_items(s, job_id, [company_id], step, now=TEST_NOW))
+    run(s.flush())
+    return job_id, company_id
+
+
+def test_item_venenoso_com_codigo_invalido_nao_derruba_o_worker(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    stub = FakeStepHandler(Step.REGISTRY)
+    stub.set_error(AppError("", error_code="http_404"))
+    handlers[Step.REGISTRY] = stub
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, "WORKER_INVALID_ERROR_CODE")
+    assert _get_job(run, db_session, job_id).status == JobStatus.COMPLETED_WITH_ERRORS
+    assert len(stub.calls) == 1
+
+
+def test_falha_ao_gravar_o_desfecho_marca_o_item_como_failed(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+
+    async def quebrada(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("banco caiu")
+
+    monkeypatch.setattr(items_repo, "complete_item", quebrada)
+    assert run(run_until_idle(deps, handlers)) == 1
+    (item,) = _items(run, db_session, job_id)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, "UNEXPECTED")
+
+
+def test_run_worker_sobrevive_a_erro_de_ciclo_e_espera_antes_de_repetir(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    clock: Any,
+    run: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stop = asyncio.Event()
+    calls: list[int] = []
+
+    async def ciclo(*args: Any, **kwargs: Any) -> int:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("falha no ciclo")
+        stop.set()
+        return 0
+
+    monkeypatch.setattr(runner_mod, "run_until_idle", ciclo)
+    with caplog.at_level(logging.ERROR):
+        run(runner_mod.run_worker(deps, handlers, stop=stop))
+    assert len(calls) == 2
+    assert clock.slept == [1.0]
+    assert any(r.exc_info for r in caplog.records)
+
+
+def test_run_until_idle_encerra_item_com_posse_vencida_e_tentativas_esgotadas(
+    deps: Deps, handlers: dict[Step, Any], db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id = _seeded_job(run, db_session)
+    run(
+        db_session.execute(
+            update(JobItemRow)
+            .where(JobItemRow.job_id == job_id)
+            .values(
+                status=JobItemStatus.RUNNING,
+                attempt_count=3,
+                locked_until=TEST_NOW - timedelta(seconds=1),
+            )
+        )
+    )
+    assert run(run_until_idle(deps, handlers)) == 0
+    item = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (item.status, item.error_code) == (JobItemStatus.FAILED, "WORKER_MAX_ATTEMPTS_EXCEEDED")
+    assert _get_job(run, db_session, job_id).status == JobStatus.COMPLETED_WITH_ERRORS
+
+
+def test_contador_acima_do_teto_do_inteiro_e_recusado(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _running_job(run, db_session)
+    with pytest.raises(ValueError, match="invalid counter value"):
+        run(jobs_repo.increment_counters(db_session, job_id, {"worker.retries": 2**31}))
+    teto = 2**31 - 1
+    run(jobs_repo.increment_counters(db_session, job_id, {"worker.retries": teto}))
+    run(jobs_repo.increment_counters(db_session, job_id, {"worker.retries": teto}))
+    assert _get_job(run, db_session, job_id).counters["worker.retries"] == 2 * teto
+
+
+def _after_claim(monkeypatch: pytest.MonkeyPatch, action: Callable[[Deps], Any]) -> None:
+    """Executa `action` entre o commit da reserva e a chamada do handler."""
+    original = runner_mod._claim_one
+
+    async def claim_then_act(d: Deps) -> Any:
+        item = await original(d)
+        if item is not None:
+            await action(d)
+        return item
+
+    monkeypatch.setattr(runner_mod, "_claim_one", claim_then_act)
+
+
+def test_item_reservado_antes_do_cancelamento_nao_chega_ao_handler(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id, company_id = _seeded_job(run, db_session)
+    stub = FakeStepHandler(Step.REGISTRY)
+    handlers[Step.REGISTRY] = stub
+    _after_claim(monkeypatch, lambda d: cancel_job(d, job_id))
+    run(run_until_idle(deps, handlers))
+    assert stub.calls == []
+    item = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (item.status, item.attempt_count) == (JobItemStatus.CANCELLED, 0)
+
+
+def test_etapa_paga_reservada_antes_da_pausa_nao_chega_ao_handler(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id, company_id = _seeded_job(run, db_session, Step.DOMAIN_PAID)
+    stub = FakeStepHandler(Step.DOMAIN_PAID)
+    handlers[Step.DOMAIN_PAID] = stub
+
+    async def pausa(d: Deps) -> None:
+        async with d.session_factory() as s:
+            await jobs_repo.set_job_status(s, job_id, JobStatus.PAUSED_BUDGET, now=TEST_NOW)
+            await s.commit()
+
+    _after_claim(monkeypatch, pausa)
+    run(run_until_idle(deps, handlers))
+    assert stub.calls == []
+    item = _item(run, db_session, job_id, company_id, Step.DOMAIN_PAID)
+    assert (item.status, item.attempt_count) == (JobItemStatus.WAITING_BUDGET, 0)
+
+
+def test_mark_waiting_budget_em_job_cancelado_cancela_sem_somar_contador(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id = _seeded_job(run, db_session)
+    (claimed,) = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=1))
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.CANCELLED, now=TEST_NOW))
+    kept = run(
+        items_repo.mark_waiting_budget(
+            db_session, claimed, now=TEST_NOW, counters={"worker.budget_denied": 1}
+        )
+    )
+    assert kept is True
+    assert _item(run, db_session, job_id, company_id, Step.REGISTRY).status is (
+        JobItemStatus.CANCELLED
+    )
+    assert "worker.budget_denied" not in _get_job(run, db_session, job_id).counters
+
+
+def test_settle_usage_recusa_metadata_fora_da_lista(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id = _running_job(run, db_session)
+    usage_id = run(usage_repo.record_usage(db_session, _usage(job_id), now=TEST_NOW))
+    with pytest.raises(ValueError, match="fora da lista") as info:
+        run(
+            usage_repo.settle_usage(
+                db_session,
+                usage_id,
+                units=1,
+                actual_cost_usd=Decimal("0.1"),
+                metadata_minimized={"email": "joao@exemplo.com.br"},
+            )
+        )
+    assert "joao" not in str(info.value)
+    assert _usage_row(run, db_session, usage_id).actual_cost_usd is None
+
+
+def test_varredura_cancela_item_de_job_cancelado_sem_cancel_job(
+    deps: Deps, handlers: dict[Step, Any], db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id = _seeded_job(run, db_session)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.CANCELLED, now=TEST_NOW))
+    run(
+        db_session.execute(
+            update(JobItemRow)
+            .where(JobItemRow.job_id == job_id)
+            .values(
+                status=JobItemStatus.RUNNING,
+                attempt_count=1,
+                locked_until=TEST_NOW - timedelta(seconds=1),
+            )
+        )
+    )
+    run(run_until_idle(deps, handlers))
+    assert _item(run, db_session, job_id, company_id, Step.REGISTRY).status is (
+        JobItemStatus.CANCELLED
+    )
+
+
+def test_perda_de_posse_soma_o_contador_worker_lease_lost(
+    deps: Deps, handlers: dict[Step, Any], db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id = _seeded_job(run, db_session)
+
+    class PerdePosse(FakeStepHandler):
+        async def handle(self, ctx: Any) -> Any:
+            await db_session.execute(
+                update(JobItemRow)
+                .where(JobItemRow.id == ctx.job_item_id)
+                .values(locked_until=TEST_NOW + timedelta(days=1))
+            )
+            return await super().handle(ctx)
+
+    handlers[Step.REGISTRY] = PerdePosse(Step.REGISTRY)
+    run(run_until_idle(deps, handlers))
+    assert _get_job(run, db_session, job_id).counters["worker.lease_lost"] == 1
+    item = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert item.status is JobItemStatus.RUNNING
+
+
+def test_claim_pula_itens_travados_por_outra_transacao(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+
+    async def go() -> tuple[int, int]:
+        async with f() as s:
+            import_id, _ = await imports_repo.create_import(
+                s, kind=ImportKind.COMPANIES, filename="a.csv", sha256=SHA, now=TEST_NOW
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("1"))
+            job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+            await jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW)
+            factory = CnpjFactory(21)
+            ids = [
+                (
+                    await companies_repo.upsert_company(
+                        s, CompanyUpsert(cnpj=factory.numeric(), import_id=import_id), now=TEST_NOW
+                    )
+                )[0]
+                for _ in range(3)
+            ]
+            await items_repo.enqueue_items(s, job_id, ids, Step.REGISTRY, now=TEST_NOW)
+            await s.commit()
+        async with f() as a, f() as b:
+            first = await items_repo.claim_items(a, now=TEST_NOW, limit=2)  # sem commit
+            await b.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            second = await items_repo.claim_items(b, now=TEST_NOW, limit=3)
+            await b.commit()
+            await a.commit()
+        return len(first), len(second)
+
+    assert run(go()) == (2, 1)
+
+
+def test_semeadura_concorrente_nao_conta_empresas_em_dobro(
+    deps: Deps,
+    committed_session_factory: Any,
+    run: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    f = committed_session_factory
+    deps_c = replace(deps, session_factory=f)
+
+    async def setup() -> uuid.UUID:
+        async with f() as s:
+            import_id, _ = await imports_repo.create_import(
+                s, kind=ImportKind.COMPANIES, filename="a.csv", sha256=SHA, now=TEST_NOW
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("1"))
+            job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+            await jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW)
+            factory = CnpjFactory(33)
+            for _ in range(3):
+                await companies_repo.upsert_company(
+                    s, CompanyUpsert(cnpj=factory.numeric(), import_id=import_id), now=TEST_NOW
+                )
+            await s.commit()
+            return cast(uuid.UUID, job_id)
+
+    job_id = run(setup())
+    barrier = asyncio.Barrier(2)
+    original = companies_repo.list_companies_for_seeding
+
+    async def listing(*args: Any, **kwargs: Any) -> Any:
+        page = await original(*args, **kwargs)
+        # sem a trava do job, os dois chegam aqui antes de qualquer commit
+        with contextlib.suppress(TimeoutError, asyncio.BrokenBarrierError):
+            await asyncio.wait_for(barrier.wait(), 0.5)
+        return page
+
+    monkeypatch.setattr(companies_repo, "list_companies_for_seeding", listing)
+
+    async def both() -> None:
+        await asyncio.gather(
+            runner_mod._seed_job(deps_c, job_id), runner_mod._seed_job(deps_c, job_id)
+        )
+
+    run(both())
+
+    async def read() -> tuple[dict[str, int], int]:
+        async with f() as s:
+            job = await jobs_repo.get_job(s, job_id)
+            assert job is not None
+            n = await s.scalar(select(func.count()).select_from(JobItemRow))
+            return dict(job.counters), n or 0
+
+    counters, n_items = run(read())
+    assert n_items == 3
+    assert counters["worker.companies_seeded"] == 3

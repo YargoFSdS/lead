@@ -262,7 +262,7 @@ async def count_pending(session: AsyncSession, job_id: UUID, step: Step) -> int:
     return count or 0
 
 
-_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")  # spec §5.1.3
+ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")  # spec §5.1.3
 _BUDGET_ERROR_CODE = "BUDGET_EXCEEDED"
 
 
@@ -333,7 +333,7 @@ async def fail_item(
     counters: Mapping[str, int] | None = None,
 ) -> bool:
     """Item vira `FAILED` com o código; soma contadores (R29)."""
-    if not _ERROR_CODE_RE.fullmatch(error_code):
+    if not ERROR_CODE_RE.fullmatch(error_code):
         raise ValueError("error_code fora do padrão ^[A-Z][A-Z0-9_]{0,63}$")
     if not await _finish_owned(
         session, item, status=JobItemStatus.FAILED, error_code=error_code, updated_at=now
@@ -351,7 +351,16 @@ async def mark_waiting_budget(
     now: datetime,
     counters: Mapping[str, int] | None = None,
 ) -> bool:
-    """Item vira `WAITING_BUDGET` (terminal; a tentativa não é devolvida)."""
+    """Item vira `WAITING_BUDGET` (terminal; a tentativa não é devolvida).
+
+    Com o job fora de {RUNNING, PAUSED_BUDGET} (cancelado no meio da etapa) o item vira
+    `CANCELLED` e `counters` não é somado: a negação não aconteceu num job vivo.
+    """
+    job_status = await _lock_job_status(session, item.job_id)  # primeiro o job, depois o item
+    if job_status not in (JobStatus.RUNNING, JobStatus.PAUSED_BUDGET):
+        return await _finish_owned(
+            session, item, status=JobItemStatus.CANCELLED, error_code=None, updated_at=now
+        )
     if not await _finish_owned(
         session,
         item,

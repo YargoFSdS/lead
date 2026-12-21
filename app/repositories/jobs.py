@@ -8,7 +8,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import Integer, Text, cast, func, select, update
+from sqlalchemy import BigInteger, Text, cast, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -110,7 +110,7 @@ async def increment_counters(
         return
     pairs: list[object] = []
     for key, value in counters.items():
-        current = func.coalesce(cast(JobRow.counters[key].astext, Integer), 0)
+        current = func.coalesce(cast(JobRow.counters[key].astext, BigInteger), 0)
         pairs.extend([cast(key, Text), current + value])
     await session.execute(
         update(JobRow)
