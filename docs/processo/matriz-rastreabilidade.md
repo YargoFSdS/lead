@@ -37,7 +37,7 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | f0 | `tests/acceptance/f0/normalizadores.feature` | 11 |
 | f0 | `tests/acceptance/f0/pipeline_stubs.feature` | 13 |
 | f0 | `tests/acceptance/f0/privacidade_logs.feature` | 7 |
-| f0 | `tests/acceptance/f0/repositorios.feature` | 42 |
+| f0 | `tests/acceptance/f0/repositorios.feature` | 47 |
 | f0 | `tests/acceptance/f0/steps_compartilhados.feature` | 5 |
 | t1 | `tests/acceptance/t1/decisoes_revisao.feature` | 12 |
 | t1 | `tests/acceptance/t1/importacao_empresas.feature` | 23 |
@@ -80,7 +80,19 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | features | `tests/integration/features/metricas_piloto.feature` | 5 |
 | features | `tests/integration/features/provedores_pagos.feature` | 6 |
 
-**Total:** 716 cenários (706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem).
+**Total:** 721 cenários (706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo).
+
+### Cenários do ADR-0007 (`repositorios.feature`, novos em 2026-12-21, aguardando aprovação do dono)
+
+| Decisão | Regra | Cenário | Estado |
+|---|---|---|---|
+| D1 | `@R26` | em domínio compartilhado só a decisão humana confirma o vínculo (Esquema, 3 exemplos) | especificado |
+| D2 | `@R26` | IA não decide sobre vínculo rebaixado por domínio compartilhado | especificado |
+| D4 | `@R26` | evidência de outro domínio não é aceita no vínculo | especificado |
+| D5 | `@R26 @R34` | evidência anexada depois da decisão da IA conta como nova mesmo sem o relógio avançar | especificado |
+| D9 | `@R17 @privacidade` | suprimir o segundo valor funde as evidências que ficaram com o mesmo trecho | especificado |
+
+D3, D6, D7, D8, D10 e as corridas de D1 não têm cenário: são cobertos pelos testes `[db]` da spec 00 §8 (`test_repositories_extra.py`). O cenário de D1 reforça, no repositório, o critério AC08 ("nunca confirmar agregador ou domínio compartilhado"), que continua provado pela T3.
 
 ```bash
 # regerar a contagem

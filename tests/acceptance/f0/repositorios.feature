@@ -110,6 +110,50 @@ Funcionalidade: Escritas compartilhadas dos repositórios
     E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REJECTED
     E o estado de domínio da empresa "Exemplo Ltda" é FREE_EXHAUSTED
 
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Esquema do Cenário: em domínio compartilhado só a decisão humana confirma o vínculo
+    Dado o vínculo da empresa "Exemplo Ltda" com "empresa.example" foi REVIEW_REQUIRED por RULE
+    E o domínio "empresa.example" é compartilhado
+    Quando uma decisão CONFIRMED por <autor> é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão <resultado>
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica <status>
+
+    Exemplos:
+      | autor | resultado      | status          |
+      | RULE  | não é aplicada | REVIEW_REQUIRED |
+      | LLM   | não é aplicada | REVIEW_REQUIRED |
+      | HUMAN | é aplicada     | CONFIRMED       |
+
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Cenário: IA não decide sobre vínculo rebaixado por domínio compartilhado
+    Dado o domínio "empresa.example" confirmado para a empresa "Exemplo Ltda"
+    E o domínio "empresa.example" é compartilhado
+    Quando uma decisão REJECTED por LLM é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão não é aplicada
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REVIEW_REQUIRED
+    E os motivos do vínculo da empresa "Exemplo Ltda" com "empresa.example" incluem "DOMAIN_SHARED"
+
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Cenário: evidência de outro domínio não é aceita no vínculo
+    Dado o candidato "empresa.example" de origem SEARCH para a empresa "Exemplo Ltda"
+    E o domínio "alheio.example" cadastrado
+    Quando uma evidência do domínio "alheio.example" é anexada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a anexação é recusada
+    E o número de evidências ligadas ao vínculo da empresa "Exemplo Ltda" com "empresa.example" é 0
+
+  # novo 2026-12-21 ADR-0007
+  @R26 @R34
+  Cenário: evidência anexada depois da decisão da IA conta como nova mesmo sem o relógio avançar
+    Dado o vínculo da empresa "Exemplo Ltda" com "empresa.example" foi CONFIRMED por LLM
+    E a evidência CNPJ_OTHER_ROOT foi anexada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Quando uma decisão REVIEW_REQUIRED por RULE é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão é aplicada
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REVIEW_REQUIRED
+    E o estado de domínio da empresa "Exemplo Ltda" é REVIEW_REQUIRED
+
   @R16
   Cenário: resultado pago de verificação não é rebaixado por resultado local dentro da validade
     Dado a verificação DELIVERABLE do provedor "fake" para o e-mail "contato@empresa.example" válida por 90 dias
@@ -130,6 +174,18 @@ Funcionalidade: Escritas compartilhadas dos repositórios
     Então a empresa "Exemplo Ltda" tem 0 contatos
     E a lista de supressão tem 1 registro
     E nenhuma coluna da lista de supressão contém "contato@empresa.example"
+
+  # novo 2026-12-21 ADR-0007
+  @R17 @privacidade
+  Cenário: suprimir o segundo valor funde as evidências que ficaram com o mesmo trecho
+    Dado o domínio "empresa.example" confirmado para a empresa "Exemplo Ltda"
+    E a evidência de trecho "Fale com vendas@empresa.example" do contato "vendas@empresa.example" está ligada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    E a evidência de trecho "Fale com compras@empresa.example" do contato "compras@empresa.example" está ligada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Quando o valor "vendas@empresa.example" é suprimido por OPPOSITION
+    E o valor "compras@empresa.example" é suprimido por OPPOSITION
+    Então o número de evidências do domínio "empresa.example" é 1
+    E o número de evidências ligadas ao vínculo da empresa "Exemplo Ltda" com "empresa.example" é 1
+    E nenhuma evidência do domínio "empresa.example" contém "compras@empresa.example"
 
   # novo 2026-12-21 ADR-0005
   @R16
