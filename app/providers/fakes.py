@@ -2,27 +2,45 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import (
+    ContactType,
+    Department,
     DnsStatus,
     EmailCheckStatus,
     FetchStatus,
     MatchDecision,
     MxStatus,
+    Step,
+    StepOutcome,
 )
 from app.domain.models import (
     CandidateDossier,
     CompanyIdentity,
+    ContactClassification,
     EmailVerificationResult,
+    ExtractedContact,
     FetchedPage,
     HostResolution,
     MatchResult,
     MxHost,
     MxResolution,
+    ReviewDecisionReport,
+    ReviewDecisionRow,
+    ReviewRowOutcome,
     SearchResult,
+    StepContext,
+    StepResult,
 )
+from app.domain.pipeline import DEFAULT_NEXT
 
 _EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
@@ -280,3 +298,169 @@ class FakeDnsResolver:
     async def resolve_mx(self, fqdn: str) -> MxResolution:
         self.mx_calls.append(fqdn)
         return self._mx.get(fqdn) or MxResolution(fqdn=fqdn, status=MxStatus.NO_MX)
+
+
+class FakeContactClassifier:
+    def __init__(self) -> None:
+        self._init_state()
+
+    def _init_state(self) -> None:
+        self.calls: list[ExtractedContact] = []
+        self._by_value: dict[str, ContactClassification] = {}
+
+    def set_classification(
+        self, normalized_value: str, classification: ContactClassification
+    ) -> None:
+        self._by_value[normalized_value] = classification
+
+    def reset(self) -> None:
+        self._init_state()
+
+    def classify(self, contact: ExtractedContact) -> ContactClassification:
+        self.calls.append(contact)
+        return self._by_value.get(
+            contact.normalized_value,
+            ContactClassification(department=Department.UNKNOWN, confidence=0.0, rule_id=None),
+        )
+
+
+class FakeSuppressionChecker:
+    def __init__(self) -> None:
+        self._init_state()
+
+    def _init_state(self) -> None:
+        self.calls: list[tuple[ContactType, str]] = []
+        self._suppressed: set[tuple[ContactType, str]] = set()
+
+    def suppress(self, contact_type: ContactType, normalized_value: str) -> None:
+        self._suppressed.add((contact_type, normalized_value))
+
+    def reset(self) -> None:
+        self._init_state()
+
+    async def is_suppressed(self, contact_type: ContactType, normalized_value: str) -> bool:
+        self.calls.append((contact_type, normalized_value))
+        return (contact_type, normalized_value) in self._suppressed
+
+    async def filter_suppressed(
+        self, items: Sequence[tuple[ContactType, str]]
+    ) -> set[tuple[ContactType, str]]:
+        self.calls.extend(items)
+        return {item for item in items if item in self._suppressed}
+
+
+class FakeRateLimits:
+    def __init__(self) -> None:
+        self._init_state()
+
+    def _init_state(self) -> None:
+        self.events: list[tuple[str, str]] = []
+        self.max_concurrent: dict[tuple[str, str], int] = {}
+        self.deferred: list[tuple[str, float]] = []
+        self._open: Counter[tuple[str, str]] = Counter()
+
+    def reset(self) -> None:
+        self._init_state()
+
+    @asynccontextmanager
+    async def _block(self, kind: str, key: str) -> AsyncIterator[None]:
+        entry = (kind, key)
+        self.events.append(entry)
+        self._open[entry] += 1
+        self.max_concurrent[entry] = max(self.max_concurrent.get(entry, 0), self._open[entry])
+        try:
+            yield
+        finally:
+            self._open[entry] -= 1
+
+    def host(self, host: str) -> AbstractAsyncContextManager[None]:
+        return self._block("host", host)
+
+    def provider(self, provider: str) -> AbstractAsyncContextManager[None]:
+        return self._block("provider", provider)
+
+    def exclusive(self, key: str) -> AbstractAsyncContextManager[None]:
+        return self._block("exclusive", key)
+
+    def defer_provider(self, provider: str, seconds: float) -> None:
+        self.deferred.append((provider, seconds))
+
+
+_Outcome = Literal["applied", "unchanged", "skipped", "rejected"]
+
+
+class FakeReviewApplier:
+    def __init__(self) -> None:
+        self._init_state()
+
+    def _init_state(self) -> None:
+        self.calls: list[tuple[ReviewDecisionRow, ...]] = []
+        self._outcomes: dict[int, tuple[_Outcome, str | None]] = {}
+        self._failures: list[Exception] = []
+
+    def set_outcome(self, line: int, result: _Outcome, *, reason: str | None = None) -> None:
+        if result == "rejected" and reason is None:
+            raise ValueError("reason é obrigatório quando result == 'rejected'")
+        self._outcomes[line] = (result, reason)
+
+    def fail_next(self, error: Exception) -> None:
+        self._failures.append(error)
+
+    def reset(self) -> None:
+        self._init_state()
+
+    async def __call__(
+        self, session: AsyncSession, rows: Sequence[ReviewDecisionRow], *, now: datetime
+    ) -> ReviewDecisionReport:
+        self.calls.append(tuple(rows))
+        if self._failures:
+            raise self._failures.pop(0)
+        outcomes: list[ReviewRowOutcome] = []
+        for row in rows:
+            result, reason = self._outcomes.get(row.line, ("skipped", None))
+            outcomes.append(ReviewRowOutcome(line=row.line, result=result, reason=reason))
+        count = Counter(o.result for o in outcomes)
+        return ReviewDecisionReport(
+            applied=count["applied"],
+            unchanged=count["unchanged"],
+            skipped=count["skipped"],
+            rejected=count["rejected"],
+            outcomes=tuple(outcomes),
+        )
+
+
+class FakeStepHandler:
+    def __init__(self, step: Step, *, result: StepResult | None = None) -> None:
+        self.step = step
+        self.calls: list[StepContext] = []
+        self._default = result or StepResult(outcome=StepOutcome.DONE, next_step=DEFAULT_NEXT[step])
+        self._results: dict[UUID, StepResult] = {}
+        self._errors: dict[UUID, Exception] = {}
+        self._global_result: StepResult | None = None
+        self._global_error: Exception | None = None
+
+    def set_result(self, result: StepResult, *, company_id: UUID | None = None) -> None:
+        if company_id is None:
+            self._global_result = result
+            self._global_error = None
+        else:
+            self._results[company_id] = result
+            self._errors.pop(company_id, None)
+
+    def set_error(self, error: Exception, *, company_id: UUID | None = None) -> None:
+        if company_id is None:
+            self._global_error = error
+            self._global_result = None
+        else:
+            self._errors[company_id] = error
+            self._results.pop(company_id, None)
+
+    async def handle(self, ctx: StepContext) -> StepResult:
+        self.calls.append(ctx)
+        if self._global_error is not None:
+            raise self._global_error
+        if ctx.company_id in self._errors:
+            raise self._errors[ctx.company_id]
+        if ctx.company_id in self._results:
+            return self._results[ctx.company_id]
+        return self._global_result or self._default

@@ -3,27 +3,49 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from uuid import uuid4
+from typing import cast
+from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ProviderTemporaryError
 from app.domain.enums import (
+    ContactType,
+    Department,
     DnsStatus,
     DomainLinkKind,
     DomainSource,
     EmailCheckStatus,
+    EvidenceSourceType,
     FetchStatus,
     MatchDecision,
     MxStatus,
+    Step,
+    StepOutcome,
 )
-from app.domain.models import CandidateDossier, CompanyIdentity, SearchResult
+from app.domain.models import (
+    CandidateDossier,
+    CompanyIdentity,
+    ContactClassification,
+    ExtractedContact,
+    JobOptions,
+    ReviewDecisionRow,
+    SearchResult,
+    StepContext,
+    StepResult,
+)
 from app.providers.fakes import (
     FakeCompanyMatcher,
+    FakeContactClassifier,
     FakeDnsResolver,
     FakeEmailVerifier,
     FakePageFetcher,
+    FakeRateLimits,
+    FakeReviewApplier,
     FakeSearchProvider,
+    FakeStepHandler,
+    FakeSuppressionChecker,
 )
 
 EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
@@ -250,3 +272,164 @@ async def test_dns_host_sequence_repeats_last_and_reset() -> None:
     fake.reset()
     assert fake.host_calls == []
     assert (await fake.resolve_host("a.example")).status is DnsStatus.NXDOMAIN
+
+
+# ---------- Fakes II: classificador, supressão, limites, revisão, handler ----------
+
+
+def _extracted(value: str = "a@x.example") -> ExtractedContact:
+    return ExtractedContact(
+        type=ContactType.EMAIL,
+        normalized_value=value,
+        page_url="https://x.example/",
+        source_type=EvidenceSourceType.PAGE_TEXT,
+    )
+
+
+def test_classifier_default_unknown_and_configured() -> None:
+    fake = FakeContactClassifier()
+    c = _extracted()
+    assert fake.classify(c) == ContactClassification(
+        department=Department.UNKNOWN, confidence=0.0, rule_id=None
+    )
+    forced = ContactClassification(department=Department.SALES, confidence=0.8, rule_id="r")
+    fake.set_classification("a@x.example", forced)
+    assert fake.classify(c) == forced
+    assert fake.classify(_extracted("b@x.example")).department is Department.UNKNOWN
+    assert len(fake.calls) == 3
+    fake.reset()
+    assert fake.calls == []
+    assert fake.classify(c).department is Department.UNKNOWN
+
+
+async def test_suppression_default_and_suppress() -> None:
+    fake = FakeSuppressionChecker()
+    key = (ContactType.EMAIL, "a@x.example")
+    other = (ContactType.PHONE, "11999999999")
+    assert await fake.is_suppressed(*key) is False
+    assert await fake.filter_suppressed([key, other]) == set()
+    fake.suppress(*key)
+    assert await fake.is_suppressed(*key) is True
+    assert await fake.filter_suppressed([key, other]) == {key}
+    assert fake.calls[0] == key
+    fake.reset()
+    assert fake.calls == []
+    assert await fake.is_suppressed(*key) is False
+
+
+async def test_rate_limits_records_events_and_concurrency() -> None:
+    fake = FakeRateLimits()
+
+    async with fake.host("a"), fake.host("a"):
+        pass
+    async with fake.provider("brave"):
+        pass
+    async with fake.exclusive("k"):
+        pass
+    async with fake.host("a"):
+        pass
+    assert fake.events == [
+        ("host", "a"),
+        ("host", "a"),
+        ("provider", "brave"),
+        ("exclusive", "k"),
+        ("host", "a"),
+    ]
+    assert fake.max_concurrent[("host", "a")] == 2
+    assert fake.max_concurrent[("provider", "brave")] == 1
+    fake.defer_provider("brave", 5)
+    assert fake.deferred == [("brave", 5)]
+    fake.reset()
+    assert fake.events == []
+    assert fake.max_concurrent == {}
+    assert fake.deferred == []
+
+
+def _rows(*lines: int) -> list[ReviewDecisionRow]:
+    return [ReviewDecisionRow(line=n, company_domain_id="x", decision_raw="") for n in lines]
+
+
+async def test_review_applier_default_skips_all() -> None:
+    fake = FakeReviewApplier()
+    rows = _rows(2, 3)
+    report = await fake(cast(AsyncSession, None), rows, now=EPOCH)
+    assert (report.applied, report.unchanged, report.skipped, report.rejected) == (0, 0, 2, 0)
+    assert [(o.line, o.result) for o in report.outcomes] == [(2, "skipped"), (3, "skipped")]
+    assert fake.calls == [tuple(rows)]
+
+
+async def test_review_applier_set_outcome_and_totals() -> None:
+    fake = FakeReviewApplier()
+    fake.set_outcome(2, "applied")
+    fake.set_outcome(3, "rejected", reason="REVIEW_X")
+    fake.set_outcome(4, "unchanged")
+    report = await fake(cast(AsyncSession, None), _rows(2, 3, 4, 5), now=EPOCH)
+    assert (report.applied, report.unchanged, report.skipped, report.rejected) == (1, 1, 1, 1)
+    assert report.outcomes[1].reason == "REVIEW_X"
+
+
+def test_review_applier_rejected_requires_reason() -> None:
+    with pytest.raises(ValueError, match="reason"):
+        FakeReviewApplier().set_outcome(3, "rejected")
+
+
+async def test_review_applier_fail_next_and_reset() -> None:
+    fake = FakeReviewApplier()
+    fake.fail_next(ProviderTemporaryError("x"))
+    with pytest.raises(ProviderTemporaryError):
+        await fake(cast(AsyncSession, None), _rows(2), now=EPOCH)
+    assert len(fake.calls) == 1
+    await fake(cast(AsyncSession, None), _rows(2), now=EPOCH)
+    fake.reset()
+    assert fake.calls == []
+
+
+def _ctx(company_id: UUID | None = None, step: Step = Step.REGISTRY) -> StepContext:
+    return StepContext(
+        job_id=uuid4(),
+        job_item_id=uuid4(),
+        company_id=company_id or uuid4(),
+        step=step,
+        options=JobOptions(),
+        attempt=1,
+    )
+
+
+async def test_step_handler_default_done_with_default_next() -> None:
+    fake = FakeStepHandler(Step.REGISTRY)
+    ctx = _ctx()
+    result = await fake.handle(ctx)
+    assert result == StepResult(outcome=StepOutcome.DONE, next_step=Step.DOMAIN_FREE)
+    assert fake.calls == [ctx]
+    assert fake.step is Step.REGISTRY
+
+
+async def test_step_handler_constructor_result() -> None:
+    res = StepResult(outcome=StepOutcome.SKIPPED, next_step=Step.CONTACTS)
+    assert await FakeStepHandler(Step.REGISTRY, result=res).handle(_ctx()) == res
+
+
+async def test_step_handler_per_company_result_and_error() -> None:
+    fake = FakeStepHandler(Step.REGISTRY)
+    mine, other = uuid4(), uuid4()
+    res = StepResult(outcome=StepOutcome.SKIPPED, next_step=None)
+    fake.set_result(res, company_id=mine)
+    assert await fake.handle(_ctx(mine)) == res
+    assert (await fake.handle(_ctx(other))).outcome is StepOutcome.DONE
+    fake.set_error(ProviderTemporaryError("x"), company_id=other)
+    with pytest.raises(ProviderTemporaryError):
+        await fake.handle(_ctx(other))
+    assert (await fake.handle(_ctx(mine))) == res
+    fake.set_error(ProviderTemporaryError("y"))
+    with pytest.raises(ProviderTemporaryError):
+        await fake.handle(_ctx(mine))
+    with pytest.raises(ProviderTemporaryError):
+        await fake.handle(_ctx())
+    assert len(fake.calls) == 6
+
+
+async def test_step_handler_global_result_overrides_default() -> None:
+    fake = FakeStepHandler(Step.CONTACTS)
+    res = StepResult(outcome=StepOutcome.SKIPPED, next_step=Step.VALIDATE_FREE)
+    fake.set_result(res)
+    assert await fake.handle(_ctx(step=Step.CONTACTS)) == res
