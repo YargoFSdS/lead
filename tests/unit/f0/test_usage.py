@@ -98,11 +98,83 @@ def test_invalid_cost_rejected(bad: Decimal) -> None:
     assert charge.actual_cost_usd is None
 
 
-def test_long_metadata_string_rejected() -> None:
+def test_report_sums_units_and_cost_and_merges_metadata() -> None:
     charge = _charge()
-    secret = "x" * 257
-    with pytest.raises(ValueError, match="metadata") as exc:
-        charge.report(metadata={"model": secret})
-    assert secret not in str(exc.value)
+    charge.report(units=0, actual_cost_usd=Decimal("0.01"), metadata={"http_status": 503})
+    charge.report(units=1, actual_cost_usd=Decimal("0.02"), metadata={"http_status": 200})
+    assert charge.actual_units == 1
+    assert charge.actual_cost_usd == Decimal("0.03")
+    assert charge.metadata == {"http_status": 200}
+    charge.report(units=2)
+    assert charge.actual_units == 3
+
+
+def test_report_none_keeps_sums_unset() -> None:
+    charge = _charge()
+    charge.report(metadata={"model": "m"})
+    assert charge.actual_units is None
+    assert charge.actual_cost_usd is None
+
+
+def test_report_after_settled_raises_without_data() -> None:
+    charge = _charge()
+    charge.settled = True
+    with pytest.raises(RuntimeError) as exc:
+        charge.report(units=7, actual_cost_usd=Decimal("9.99"), metadata={"model": "segredo"})
+    assert "7" not in str(exc.value)
+    assert "9.99" not in str(exc.value)
+    assert "segredo" not in str(exc.value)
+    assert charge.actual_units is None
+    assert charge.reported is False
+
+
+def test_settled_defaults_false() -> None:
+    assert _charge().settled is False
+
+
+def test_rejected_call_leaves_no_partial_effect() -> None:
+    charge = _charge()
+    with pytest.raises(ValueError, match="metadata"):
+        charge.report(units=5, metadata={"model": "ok", "query": "x"})
+    assert charge.actual_units is None
     assert charge.metadata == {}
-    charge.report(metadata={"model": "x" * 256})
+    assert charge.reported is False
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        {"model": "m", "prompt_version": "v1", "reason": "r", "outcome": "ok"},
+        {"input_tokens": 10, "output_tokens": 0, "http_status": 200},
+        {"credits": Decimal("1.5")},
+        {"model": "x" * 64},
+    ],
+)
+def test_metadata_accepts_allowed(good: dict[str, str | int | Decimal]) -> None:
+    charge = _charge()
+    charge.report(metadata=good)
+    assert charge.metadata == good
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"query": "x"},
+        {"email": "a@b.example"},
+        {"model": "x" * 65},
+        {"model": True},
+        {"input_tokens": 1.5},
+        {"model": b"x"},
+        {"model": None},
+        {"credits": Decimal("NaN")},
+        {"credits": Decimal("Infinity")},
+    ],
+)
+def test_metadata_rejects_others(bad: dict[str, object]) -> None:
+    charge = _charge()
+    with pytest.raises(ValueError, match="metadata") as exc:
+        charge.report(metadata=bad)  # type: ignore[arg-type]
+    for value in bad.values():
+        if isinstance(value, str) and len(value) > 3:
+            assert value not in str(exc.value)
+    assert charge.metadata == {}

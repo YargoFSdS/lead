@@ -4,7 +4,36 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-_MAX_METADATA_STR = 256
+_MAX_METADATA_STR = 64
+_ALLOWED_METADATA_KEYS = frozenset(
+    {
+        "model",
+        "prompt_version",
+        "input_tokens",
+        "output_tokens",
+        "http_status",
+        "credits",
+        "reason",
+        "outcome",
+    }
+)
+type MetadataValue = str | int | Decimal
+
+
+def _validate_metadata(metadata: dict[str, MetadataValue]) -> None:
+    for key, value in metadata.items():
+        if key not in _ALLOWED_METADATA_KEYS:
+            raise ValueError("chave de metadata fora da lista permitida")
+        if isinstance(value, bool):
+            raise ValueError(f"valor de metadata inválido: {key}")
+        if isinstance(value, str):
+            if len(value) > _MAX_METADATA_STR:
+                raise ValueError(f"valor de metadata excede {_MAX_METADATA_STR} caracteres: {key}")
+        elif isinstance(value, Decimal):
+            if not value.is_finite():
+                raise ValueError(f"valor de metadata não finito: {key}")
+        elif not isinstance(value, int):
+            raise ValueError(f"valor de metadata inválido: {key}")
 
 
 @dataclass
@@ -15,28 +44,29 @@ class Charge:
     estimated_cost_usd: Decimal
     actual_units: int | None = None
     actual_cost_usd: Decimal | None = None
-    metadata: dict[str, str | int | float | bool] = field(default_factory=dict)
+    metadata: dict[str, MetadataValue] = field(default_factory=dict)
     reported: bool = False
+    settled: bool = False
 
     def report(
         self,
         *,
         units: int | None = None,
         actual_cost_usd: Decimal | None = None,
-        metadata: dict[str, str | int | float | bool] | None = None,
+        metadata: dict[str, MetadataValue] | None = None,
     ) -> None:
+        if self.settled:
+            raise RuntimeError("report após a liquidação do bloco de cobrança")
         if units is not None and units < 0:
             raise ValueError("units não pode ser negativo")
         if actual_cost_usd is not None and (not actual_cost_usd.is_finite() or actual_cost_usd < 0):
             raise ValueError("actual_cost_usd deve ser finito e não negativo")
-        if metadata and any(
-            isinstance(v, str) and len(v) > _MAX_METADATA_STR for v in metadata.values()
-        ):
-            raise ValueError(f"valor de metadata excede {_MAX_METADATA_STR} caracteres")
+        if metadata:
+            _validate_metadata(metadata)
         if units is not None:
-            self.actual_units = units
+            self.actual_units = (self.actual_units or 0) + units
         if actual_cost_usd is not None:
-            self.actual_cost_usd = actual_cost_usd
+            self.actual_cost_usd = (self.actual_cost_usd or Decimal(0)) + actual_cost_usd
         if metadata:
             self.metadata.update(metadata)
         self.reported = True
@@ -49,7 +79,7 @@ def report_usage(
     *,
     units: int | None = None,
     actual_cost_usd: Decimal | None = None,
-    metadata: dict[str, str | int | float | bool] | None = None,
+    metadata: dict[str, MetadataValue] | None = None,
 ) -> None:
     charge = current_charge.get()
     if charge is None:

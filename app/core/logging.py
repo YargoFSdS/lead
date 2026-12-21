@@ -14,6 +14,7 @@ from app.core.errors import AppError
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _CPF_FORMATTED = re.compile(r"(?<![0-9A-Za-z])\d{3}\.\d{3}\.\d{3}-\d{2}(?![0-9A-Za-z])")
 _ELEVEN_DIGITS = re.compile(r"(?<![0-9A-Za-z])\d{11}(?![0-9A-Za-z])")
+_SEP = r"[\s./\u2013-]"
 _PHONE_PATTERNS = (
     re.compile(
         r"(?<![0-9A-Za-z-])(?:\+?55[\s.-]?)?(?:\(\d{2}\)|\d{2})[\s.-]?9?\d{4}[\s.-]?\d{4}"
@@ -22,6 +23,24 @@ _PHONE_PATTERNS = (
     re.compile(r"(?<![0-9A-Za-z-])0?800[\s.-]?\d{3}[\s.-]?\d{4}(?![0-9A-Za-z-])"),
     re.compile(r"\+\d{10,15}(?![0-9A-Za-z])"),
 )
+
+
+# Padrões adicionais só para log (ADR-0006), aplicados depois dos normativos da spec.
+_PHONE_EXTRA = (
+    # sem DDD, com hífen: 98765-4321, 3456-7890
+    re.compile(r"(?<![0-9A-Za-z./\u2013-])9?\d{4}[-\u2013]\d{4}(?![0-9A-Za-z./\u2013-])"),
+    # 0 ou 0xx antes do DDD, 9 separado, separadores variados
+    re.compile(
+        rf"(?<![0-9A-Za-z./\u2013-])(?:\+?55{_SEP}{{0,2}})?(?:0(?:\d{{2}})?{_SEP}{{0,2}})?"
+        rf"(?:\(\d{{2}}\)|\d{{2}}){_SEP}{{0,2}}9?{_SEP}{{0,2}}\d{{4}}{_SEP}{{0,2}}\d{{4}}"
+        r"(?![0-9A-Za-z./\u2013-])"
+    ),
+)
+_CPF_EXTRA = re.compile(
+    rf"(?<![0-9A-Za-z./\u2013-])\d{{3}}{_SEP}?\d{{3}}{_SEP}?\d{{3}}{_SEP}?\d{{2}}"
+    r"(?![0-9A-Za-z./\u2013-])"
+)
+_EMAIL_ENCODED = re.compile(r"[A-Za-z0-9._%+\-]+%40[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE)
 
 
 def _mask_email(value: str) -> str:
@@ -59,6 +78,12 @@ def mask_text(text: str) -> str:
     text = _ELEVEN_DIGITS.sub("***********", text)
     for pattern in _PHONE_PATTERNS:
         text = pattern.sub(lambda m: _mask_digits(m.group(0)), text)
+    text = _EMAIL_ENCODED.sub(
+        lambda m: _mask_email(re.sub("%40", "@", m.group(0), flags=re.IGNORECASE)), text
+    )
+    text = _CPF_EXTRA.sub("***.***.***-**", text)
+    for pattern in _PHONE_EXTRA:
+        text = pattern.sub(lambda m: _mask_digits(m.group(0)), text)
     return text
 
 
@@ -83,16 +108,23 @@ def _redact(value: Any) -> Any:
     return value
 
 
+def _safe_message(record: logging.LogRecord) -> str:
+    try:
+        return record.getMessage()
+    except Exception:  # formatação inválida não pode derrubar quem loga
+        return mask_text(str(record.msg))
+
+
 class RedactingFilter(logging.Filter):
     """Mascara mensagem e campos extras do registro (R8)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = mask_text(record.getMessage())
+        record.msg = mask_text(_safe_message(record))
         record.args = None
         for key in set(record.__dict__) - _STANDARD_ATTRS:
             value = record.__dict__[key]
-            if key in _CONTACT_FIELDS and isinstance(value, str):
-                record.__dict__[key] = mask(value)
+            if key.lower() in _CONTACT_FIELDS and isinstance(value, (str, int)):
+                record.__dict__[key] = mask(str(value))
             else:
                 record.__dict__[key] = _redact(value)
         return True
@@ -106,7 +138,7 @@ class JsonFormatter(logging.Formatter):
             "ts": datetime.fromtimestamp(record.created, UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "event": record.getMessage(),
+            "event": _safe_message(record),
         }
         for key, value in record.__dict__.items():
             if key not in _STANDARD_ATTRS and key not in _FIXED_KEYS:
@@ -116,7 +148,14 @@ class JsonFormatter(logging.Formatter):
             data["exc_type"] = type(exc).__name__
             if isinstance(exc, AppError):
                 data["error_code"] = exc.code
-        return json.dumps(data, ensure_ascii=False, default=str)
+        line = mask_text(json.dumps(data, ensure_ascii=False, default=str))
+        try:
+            json.loads(line)
+        except ValueError:
+            # a máscara atingiu um número solto e quebrou o JSON: grava só os campos fixos
+            fixed = {k: data[k] for k in _FIXED_KEYS if k in data}
+            line = mask_text(json.dumps({**fixed, "redacted": True}, ensure_ascii=False))
+        return line
 
 
 def configure_logging(level: str = "INFO") -> None:

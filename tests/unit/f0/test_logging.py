@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 
 import pytest
 
@@ -43,8 +44,13 @@ def test_mask(value: str, expected: str) -> None:
         "12.ABC.345/01DE-35",
         "3f2b8c1e-5521-4999-9888-551199998888",
         "2026-12-21T12:00:00+00:00",
+        "2026-12-21T12:00:00.123456+00:00",
+        "2026-12-21",
         "0.005000",
         "54321",
+        "cnpj 11.222.333/0001-81 e 11222333000181 e 12.ABC.345/01DE-35 fim",
+        "id 3f2b8c1e-5521-4999-9888-551199998888 ok",
+        "custo 0.005000 usd, 54321 itens",
     ],
 )
 def test_mask_text_keeps(text: str) -> None:
@@ -61,6 +67,21 @@ def test_mask_text_keeps(text: str) -> None:
         ("escreva para contato@empresa.example hoje", "contato@"),
         ("cpf 123.456.789-09 fim", "123.456.789-09"),
         ("cpf 12345678909 fim", "12345678909"),
+        ("tel 98765-4321 ok", "98765-4321"),
+        ("tel 3456-7890 ok", "3456-7890"),
+        ("tel (11) 9 8765-4321 ok", "8765-4321"),
+        ("tel 11 9 8765 4321 ok", "8765 4321"),
+        ("tel 011 98765-4321 ok", "98765-4321"),
+        ("tel 0 11 98765-4321 ok", "98765-4321"),
+        ("tel 021 11 3456-7890 ok", "3456-7890"),
+        ("tel 11.98765.4321 ok", "98765.4321"),
+        ("tel 11/98765/4321 ok", "98765/4321"),
+        ("tel 11\u201398765\u20134321 ok", "98765\u20134321"),
+        ("cpf 123 456 789 09 fim", "123 456 789"),
+        ("cpf 123/456/789/09 fim", "123/456/789"),
+        ("cpf 123-456-789-09 fim", "123-456-789"),
+        ("cpf 123\u2013456\u2013789\u201309 fim", "123\u2013456"),
+        ("mail contato%40empresa.example fim", "contato%40"),
     ],
 )
 def test_mask_text_masks(text: str, forbidden: str) -> None:
@@ -72,6 +93,11 @@ def test_mask_text_masks(text: str, forbidden: str) -> None:
 def test_mask_text_email_in_sentence() -> None:
     out = mask_text("falha em contato@empresa.example agora")
     assert out == "falha em c***@empresa.example agora"
+
+
+@dataclass
+class _Dc:
+    email: str
 
 
 def _record(msg: str = "x", *args: object, exc: BaseException | None = None, **extra: object):
@@ -147,3 +173,89 @@ def test_configure_logging_idempotent_and_quiets_http() -> None:
     finally:
         root.handlers[:] = saved[0]
         root.setLevel(saved[1])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"info": {"contato@empresa.example": 1}},
+        {"info": {"contato@empresa.example"}},
+        {"info": b"contato@empresa.example"},
+        {"info": _Dc("contato@empresa.example")},
+        {"info": ValueError("contato@empresa.example")},
+        {"info": ["a", {"k": ValueError("contato@empresa.example")}]},
+        {"Email": "contato@empresa.example"},
+        {"phone": 5511987654321},
+        {"PHONE": 5511987654321},
+        {"Telefone": "+5521999998888"},
+    ],
+)
+def test_filter_and_formatter_redact_non_str_carriers(extra: dict[str, object]) -> None:
+    rec = _record(**extra)
+    assert RedactingFilter().filter(rec)
+    line = JsonFormatter().format(rec)
+    json.loads(line)
+    for secret in ("contato@", "5511987654321", "999998888"):
+        assert secret not in line
+
+
+def test_formatter_masks_final_line_even_without_filter() -> None:
+    line = JsonFormatter().format(_record(info={"contato@empresa.example": {"x"}}))
+    assert "contato@" not in line
+    json.loads(line)
+
+
+def test_contact_int_in_contact_field_becomes_masked_string() -> None:
+    data = _emit(_record(phone=5511987654321))
+    assert data["phone"] == "***********21"
+
+
+def test_formatter_keeps_json_valid_when_number_would_be_masked() -> None:
+    line = JsonFormatter().format(_record(count=12345678909))
+    assert isinstance(json.loads(line), dict)
+    assert "12345678909" not in line
+
+
+def test_message_format_error_does_not_raise() -> None:
+    rec = _record("x %d", "a@b.example")
+    assert RedactingFilter().filter(rec)
+    line = JsonFormatter().format(rec)
+    assert "a@b.example" not in line
+    json.loads(line)
+
+
+def test_message_format_error_through_logger() -> None:
+    lg = logging.getLogger("t.fmt_error")
+    handler = logging.Handler()
+    handler.addFilter(RedactingFilter())
+    seen: list[str] = []
+    handler.emit = lambda r: seen.append(JsonFormatter().format(r))  # type: ignore[method-assign]
+    lg.addHandler(handler)
+    lg.propagate = False
+    lg.setLevel(logging.INFO)
+    try:
+        lg.info("x %d", "a@b.example")
+    finally:
+        lg.removeHandler(handler)
+    assert len(seen) == 1
+    assert "a@b.example" not in seen[0]
+
+
+def test_configure_logging_redacts_end_to_end(capsys: pytest.CaptureFixture[str]) -> None:
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level)
+    try:
+        configure_logging("INFO")
+        get_logger("t.e2e").info("x contato@empresa.example", extra={"telefone": "+5521999998888"})
+        out = capsys.readouterr().out
+    finally:
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        root.handlers[:] = saved[0]
+        root.setLevel(saved[1])
+    lines = out.strip().splitlines()
+    assert len(lines) == 1
+    data = json.loads(lines[0])
+    assert data["event"] == "x c***@empresa.example"
+    assert "contato@" not in out
+    assert "999998888" not in out
