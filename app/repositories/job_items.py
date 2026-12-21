@@ -363,3 +363,112 @@ async def mark_waiting_budget(
     if counters:
         await increment_counters(session, item.job_id, counters)
     return True
+
+
+async def schedule_retry(
+    session: AsyncSession,
+    item: ClaimedItem,
+    *,
+    next_retry_at: datetime | None,
+    error_code: str | None,
+    now: datetime,
+    refund_attempt: bool = False,
+    counters: Mapping[str, int] | None = None,
+) -> bool:
+    """Devolve o item à fila segundo o estado do job (R33, V07); posse perdida → `False`.
+
+    A primeira linha que casa: job fora de {RUNNING, PAUSED_BUDGET} → `CANCELLED`; etapa paga
+    em job pausado → `WAITING_BUDGET`; senão `PENDING` com `next_retry_at`. Nunca cria etapa.
+    """
+    job_status = await _lock_job_status(session, item.job_id)  # primeiro o job, depois o item
+    status: JobItemStatus
+    retry_at: datetime | None
+    if job_status not in (JobStatus.RUNNING, JobStatus.PAUSED_BUDGET):
+        status, retry_at = JobItemStatus.CANCELLED, None
+    elif job_status == JobStatus.PAUSED_BUDGET and item.step in PAID_STEPS:
+        status, retry_at = JobItemStatus.WAITING_BUDGET, None
+    else:
+        status, retry_at = JobItemStatus.PENDING, next_retry_at
+    values: dict[str, Any] = {
+        "status": status,
+        "next_retry_at": retry_at,
+        "error_code": error_code,
+        "updated_at": now,
+    }
+    if refund_attempt:
+        values["attempt_count"] = JobItemRow.attempt_count - 1
+    if not await _finish_owned(session, item, **values):
+        return False
+    if counters:
+        await increment_counters(session, item.job_id, counters)
+    return True
+
+
+def _open_items(now: datetime) -> Any:
+    """Item aberto (V06): `PENDING` ou `RUNNING` com a posse vencida."""
+    return or_(
+        JobItemRow.status == JobItemStatus.PENDING,
+        and_(JobItemRow.status == JobItemStatus.RUNNING, JobItemRow.locked_until < now),
+    )
+
+
+async def _close_open_items(
+    session: AsyncSession,
+    job_id: UUID | None,
+    *,
+    now: datetime,
+    status: JobItemStatus,
+    job_filter: Any,
+    paid_only: bool,
+) -> int:
+    stmt = (
+        update(JobItemRow)
+        .where(_open_items(now))
+        .values(status=status, locked_until=None, next_retry_at=None, updated_at=now)
+        .returning(JobItemRow.id)
+    )
+    if paid_only:
+        stmt = stmt.where(JobItemRow.step.in_(PAID_STEPS))
+    if job_id is not None:
+        stmt = stmt.where(JobItemRow.job_id == job_id)
+    else:
+        stmt = stmt.where(JobItemRow.job_id == JobRow.id, job_filter)
+    return len((await session.execute(stmt)).all())
+
+
+async def park_paid_items(session: AsyncSession, job_id: UUID | None, *, now: datetime) -> int:
+    """Itens pagos abertos → `WAITING_BUDGET`; `job_id=None` varre todo job `PAUSED_BUDGET`."""
+    return await _close_open_items(
+        session,
+        job_id,
+        now=now,
+        status=JobItemStatus.WAITING_BUDGET,
+        job_filter=JobRow.status == JobStatus.PAUSED_BUDGET,
+        paid_only=True,
+    )
+
+
+async def cancel_open_items(session: AsyncSession, job_id: UUID | None, *, now: datetime) -> int:
+    """Itens abertos → `CANCELLED`; `job_id=None` varre todo job fora de RUNNING/PAUSED_BUDGET."""
+    return await _close_open_items(
+        session,
+        job_id,
+        now=now,
+        status=JobItemStatus.CANCELLED,
+        job_filter=JobRow.status.not_in([JobStatus.RUNNING, JobStatus.PAUSED_BUDGET]),
+        paid_only=False,
+    )
+
+
+async def has_open_free_items(session: AsyncSession, job_id: UUID) -> bool:
+    """Existe item `PENDING` ou `RUNNING` de etapa gratuita (leitura auxiliar)."""
+    found = await session.scalar(
+        select(JobItemRow.id)
+        .where(
+            JobItemRow.job_id == job_id,
+            JobItemRow.status.in_([JobItemStatus.PENDING, JobItemStatus.RUNNING]),
+            JobItemRow.step.not_in(PAID_STEPS),
+        )
+        .limit(1)
+    )
+    return found is not None

@@ -2332,6 +2332,306 @@ def test_claim_concorrente_nunca_entrega_o_mesmo_item(
     assert sorted(len(b) for b in batches) == [0, 4, 6]
 
 
+# ---------- fila III: devolução, estacionamento, cancelamento, varreduras (R30, R33) ----------
+
+_EXPIRED = TEST_NOW + timedelta(seconds=JOB_ITEM_LEASE_SECONDS + 1)
+_FUTURE = TEST_NOW + timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    ("job_status", "step", "expected", "retry_at"),
+    [
+        (JobStatus.RUNNING, Step.DOMAIN_PAID, JobItemStatus.PENDING, _FUTURE),
+        (JobStatus.PAUSED_BUDGET, Step.DOMAIN_PAID, JobItemStatus.WAITING_BUDGET, None),
+        (JobStatus.PAUSED_BUDGET, Step.VALIDATE_FREE, JobItemStatus.PENDING, _FUTURE),
+        (JobStatus.CANCELLED, Step.DOMAIN_PAID, JobItemStatus.CANCELLED, None),
+        (JobStatus.FAILED, Step.REGISTRY, JobItemStatus.CANCELLED, None),
+    ],
+)
+def test_schedule_retry_tres_saidas_devolve_tentativa_e_soma_contadores(
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    job_status: JobStatus,
+    step: Step,
+    expected: JobItemStatus,
+    retry_at: datetime | None,
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session, step)
+    run(jobs_repo.set_job_status(db_session, job_id, job_status, now=TEST_NOW))
+    assert run(
+        items_repo.schedule_retry(
+            db_session,
+            item,
+            next_retry_at=_FUTURE,
+            error_code="PROVIDER_TEMPORARY",
+            now=TEST_NOW,
+            refund_attempt=True,
+            counters={"registry.active": 2},
+        )
+    )
+    row = _item(run, db_session, job_id, company_id, step)
+    assert (row.status, row.next_retry_at, row.locked_until) == (expected, retry_at, None)
+    assert row.error_code == "PROVIDER_TEMPORARY"
+    assert row.attempt_count == 0
+    assert _counters(run, db_session, job_id) == {"registry.active": 2}
+    assert run(items_repo.count_items_by_step_status(db_session, job_id)) == {(step, expected): 1}
+
+
+def test_schedule_retry_sem_devolucao_mantem_tentativa(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    assert run(
+        items_repo.schedule_retry(
+            db_session, item, next_retry_at=None, error_code=None, now=TEST_NOW
+        )
+    )
+    row = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (row.status, row.attempt_count, row.error_code) == (JobItemStatus.PENDING, 1, None)
+
+
+def test_schedule_retry_posse_perdida_em_job_cancelado_devolve_false(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, item = _claim_one(run, db_session)
+    run(jobs_repo.set_job_status(db_session, job_id, JobStatus.CANCELLED, now=TEST_NOW))
+    stale = replace(item, locked_until=item.locked_until - timedelta(seconds=1))
+    assert not run(
+        items_repo.schedule_retry(
+            db_session,
+            stale,
+            next_retry_at=None,
+            error_code="X_Y",
+            now=TEST_NOW,
+            refund_attempt=True,
+            counters={"registry.active": 1},
+        )
+    )
+    row = _item(run, db_session, job_id, company_id, Step.REGISTRY)
+    assert (row.status, row.locked_until, row.attempt_count) == (
+        JobItemStatus.RUNNING,
+        item.locked_until,
+        1,
+    )
+    assert _counters(run, db_session, job_id) == {}
+
+
+def _rows(
+    run: Callable[..., Any], s: AsyncSession, job_id: uuid.UUID
+) -> dict[tuple[uuid.UUID, Step], JobItemRow]:
+    """Todos os itens do job, relidos de uma vez (as linhas valem juntas)."""
+    run(s.flush())
+    s.expire_all()
+    found = run(s.scalars(select(JobItemRow).where(JobItemRow.job_id == job_id)))
+    return {(r.company_id, r.step): r for r in found}
+
+
+def test_park_paid_items_por_job(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, cs = _queue(run, db_session, 5)
+    run(items_repo.enqueue_items(db_session, job_id, cs[:4], Step.DOMAIN_PAID, now=TEST_NOW))
+    run(items_repo.enqueue_items(db_session, job_id, cs[4:], Step.DOMAIN_FREE, now=TEST_NOW))
+    claimed = {
+        c.company_id: c
+        for c in run(items_repo.claim_items(db_session, now=TEST_NOW, limit=10, job_id=job_id))
+    }
+    assert len(claimed) == 5
+    assert run(
+        items_repo.complete_item(
+            db_session, claimed[cs[0]], status=JobItemStatus.DONE, now=TEST_NOW
+        )
+    )
+    assert run(
+        items_repo.fail_item(db_session, claimed[cs[1]], error_code="DOMAIN_X", now=TEST_NOW)
+    )
+    assert run(
+        items_repo.schedule_retry(
+            db_session,
+            claimed[cs[2]],
+            next_retry_at=_FUTURE,
+            error_code="PROVIDER_TEMPORARY",
+            now=TEST_NOW,
+        )
+    )
+    # cs[3]: DOMAIN_PAID RUNNING vencido; cs[4]: DOMAIN_FREE RUNNING vencido
+    assert run(items_repo.park_paid_items(db_session, job_id, now=_EXPIRED)) == 2
+    found = _rows(run, db_session, job_id)
+    rows = [found[(c, Step.DOMAIN_PAID if i < 4 else Step.DOMAIN_FREE)] for i, c in enumerate(cs)]
+    assert rows[0].status == JobItemStatus.DONE
+    assert rows[1].status == JobItemStatus.FAILED
+    assert (rows[4].status, rows[4].locked_until is not None) == (JobItemStatus.RUNNING, True)
+    pending = rows[2]
+    assert (pending.status, pending.next_retry_at) == (JobItemStatus.WAITING_BUDGET, None)
+    assert (pending.error_code, pending.attempt_count) == ("PROVIDER_TEMPORARY", 1)
+    stuck = rows[3]
+    assert (stuck.status, stuck.locked_until) == (JobItemStatus.WAITING_BUDGET, None)
+    assert (stuck.attempt_count, stuck.updated_at) == (1, _EXPIRED)
+    assert _counters(run, db_session, job_id) == {}
+    assert run(items_repo.park_paid_items(db_session, job_id, now=_EXPIRED)) == 0
+
+
+def test_park_paid_items_posse_valida_nao_e_tocada(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, company_id, _ = _claim_one(run, db_session, Step.DOMAIN_PAID)
+    assert run(items_repo.park_paid_items(db_session, job_id, now=TEST_NOW)) == 0
+    row = _item(run, db_session, job_id, company_id, Step.DOMAIN_PAID)
+    assert row.status == JobItemStatus.RUNNING
+
+
+def test_park_paid_items_varredura_so_em_job_pausado(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    jobs = [_claim_one(run, db_session, Step.DOMAIN_PAID) for _ in range(3)]
+    for (job_id, _, _), status in zip(
+        jobs, (JobStatus.RUNNING, JobStatus.CANCELLED, JobStatus.PAUSED_BUDGET), strict=True
+    ):
+        run(jobs_repo.set_job_status(db_session, job_id, status, now=TEST_NOW))
+    assert run(items_repo.park_paid_items(db_session, None, now=_EXPIRED)) == 1
+    states = [_item(run, db_session, j, c, Step.DOMAIN_PAID).status for j, c, _ in jobs]
+    assert states == [JobItemStatus.RUNNING, JobItemStatus.RUNNING, JobItemStatus.WAITING_BUDGET]
+    assert run(items_repo.park_paid_items(db_session, None, now=_EXPIRED)) == 0
+
+
+def test_cancel_open_items_por_job_preserva_terminais_e_posse_valida(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    job_id, cs = _queue(run, db_session, 4)
+    run(items_repo.enqueue_items(db_session, job_id, cs, Step.REGISTRY, now=TEST_NOW))
+    done, failed, running = run(
+        items_repo.claim_items(db_session, now=TEST_NOW, limit=3, job_id=job_id)
+    )
+    assert run(items_repo.complete_item(db_session, done, status=JobItemStatus.DONE, now=TEST_NOW))
+    assert run(items_repo.fail_item(db_session, failed, error_code="X_Y", now=TEST_NOW))
+    # `running` ainda tem posse válida; a quarta empresa segue PENDING
+    assert run(items_repo.cancel_open_items(db_session, job_id, now=TEST_NOW)) == 1
+    assert run(items_repo.cancel_open_items(db_session, job_id, now=_EXPIRED)) == 1
+    found = _rows(run, db_session, job_id)
+    by = {c: found[(c, Step.REGISTRY)] for c in cs}
+    assert by[done.company_id].status == JobItemStatus.DONE
+    assert by[failed.company_id].status == JobItemStatus.FAILED
+    row = by[running.company_id]
+    assert (row.status, row.locked_until, row.next_retry_at) == (
+        JobItemStatus.CANCELLED,
+        None,
+        None,
+    )
+    assert row.updated_at == _EXPIRED
+    assert run(items_repo.cancel_open_items(db_session, job_id, now=_EXPIRED)) == 0
+
+
+def test_cancel_open_items_varredura_so_em_job_fora_de_running_e_paused(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    jobs = [_claim_one(run, db_session) for _ in range(4)]
+    statuses = (JobStatus.RUNNING, JobStatus.PAUSED_BUDGET, JobStatus.CANCELLED, JobStatus.FAILED)
+    for (job_id, _, _), status in zip(jobs, statuses, strict=True):
+        run(jobs_repo.set_job_status(db_session, job_id, status, now=TEST_NOW))
+    assert run(items_repo.cancel_open_items(db_session, None, now=_EXPIRED)) == 2
+    states = [_item(run, db_session, j, c, Step.REGISTRY).status for j, c, _ in jobs]
+    assert states == [
+        JobItemStatus.RUNNING,
+        JobItemStatus.RUNNING,
+        JobItemStatus.CANCELLED,
+        JobItemStatus.CANCELLED,
+    ]
+    assert run(items_repo.cancel_open_items(db_session, None, now=_EXPIRED)) == 0
+
+
+def test_has_open_free_items(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    job_id, companies = _queue(run, db_session, 2)
+    assert not run(items_repo.has_open_free_items(db_session, job_id))
+    run(items_repo.enqueue_items(db_session, job_id, companies, Step.DOMAIN_PAID, now=TEST_NOW))
+    assert not run(items_repo.has_open_free_items(db_session, job_id))  # só etapa paga
+    run(items_repo.enqueue_items(db_session, job_id, companies[:1], Step.DOMAIN_FREE, now=TEST_NOW))
+    assert run(items_repo.has_open_free_items(db_session, job_id))  # PENDING
+    claimed = run(items_repo.claim_items(db_session, now=TEST_NOW, limit=3, job_id=job_id))
+    (item,) = [c for c in claimed if c.step == Step.DOMAIN_FREE]
+    assert run(items_repo.has_open_free_items(db_session, job_id))  # RUNNING
+    run(items_repo.complete_item(db_session, item, status=JobItemStatus.DONE, now=TEST_NOW))
+    assert not run(items_repo.has_open_free_items(db_session, job_id))  # DONE
+
+
+def _committed_claimed(
+    f: Any, run: Callable[..., Any], step: Step
+) -> tuple[uuid.UUID, uuid.UUID, Any]:
+    async def _setup() -> tuple[uuid.UUID, uuid.UUID, Any]:
+        async with f() as s:
+            import_id, _ = await imports_repo.create_import(
+                s, kind=ImportKind.COMPANIES, filename="a.csv", sha256=SHA, now=TEST_NOW
+            )
+            data = JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("1"))
+            job_id, _ = await jobs_repo.create_job(s, data, now=TEST_NOW)
+            await jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW)
+            company_id, _ = await companies_repo.upsert_company(
+                s, CompanyUpsert(cnpj=CnpjFactory(5).numeric(), import_id=import_id), now=TEST_NOW
+            )
+            await items_repo.enqueue_items(s, job_id, [company_id], step, now=TEST_NOW)
+            (item,) = await items_repo.claim_items(s, now=TEST_NOW, limit=1)
+            await s.commit()
+            return cast(uuid.UUID, job_id), cast(uuid.UUID, company_id), item
+
+    return run(_setup())  # type: ignore[no-any-return]
+
+
+async def _blocked_until_commit(
+    f: Any, job_id: uuid.UUID, work: Callable[[AsyncSession], Any]
+) -> Any:
+    """A cancela sem confirmar; B (`work`) deve bloquear; A confirma; devolve o resultado de B."""
+    async with f() as a, f() as b:
+        await jobs_repo.set_job_status(a, job_id, JobStatus.CANCELLED, now=TEST_NOW)
+        task = asyncio.ensure_future(work(b))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), 0.5)
+        await a.commit()
+        result = await asyncio.wait_for(task, 10)
+        await b.commit()
+        return result
+
+
+def _committed_items(f: Any, run: Callable[..., Any], job_id: uuid.UUID) -> list[JobItemRow]:
+    async def _read() -> list[JobItemRow]:
+        async with f() as s:
+            return list(await s.scalars(select(JobItemRow).where(JobItemRow.job_id == job_id)))
+
+    return run(_read())  # type: ignore[no-any-return]
+
+
+def test_corrida_v07_schedule_retry_espera_o_cancelamento(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+    job_id, _, item = _committed_claimed(f, run, Step.REGISTRY)
+
+    async def _retry(s: AsyncSession) -> bool:
+        return await items_repo.schedule_retry(
+            s, item, next_retry_at=_FUTURE, error_code="PROVIDER_TEMPORARY", now=TEST_NOW
+        )
+
+    assert run(_blocked_until_commit(f, job_id, _retry)) is True
+    (row,) = _committed_items(f, run, job_id)
+    assert (row.status, row.next_retry_at, row.locked_until) == (
+        JobItemStatus.CANCELLED,
+        None,
+        None,
+    )
+
+
+def test_corrida_v07_complete_item_nao_cria_etapa_em_job_cancelado(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+    job_id, _, item = _committed_claimed(f, run, Step.REGISTRY)
+
+    async def _complete(s: AsyncSession) -> bool:
+        return await items_repo.complete_item(
+            s, item, status=JobItemStatus.DONE, now=TEST_NOW, next_step=Step.DOMAIN_FREE
+        )
+
+    assert run(_blocked_until_commit(f, job_id, _complete)) is True
+    (row,) = _committed_items(f, run, job_id)
+    assert (row.step, row.status) == (Step.REGISTRY, JobItemStatus.DONE)
+
+
 # ---------- ADR-0007: vínculos, concorrência e autoridade (R17, R26, R34) ----------
 # As sondas da revisão adversarial, com a asserção invertida (spec 00 §8).
 

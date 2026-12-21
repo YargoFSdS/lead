@@ -807,28 +807,50 @@ def _then_53(ctx: ScenarioState) -> None:
 
 
 @when(parsers.parse('o item reservado é devolvido à fila com o erro "{codigo}"'))
-def _when_54(codigo: str) -> None:
-    raise NotImplementedError('F0-35: o item reservado é devolvido à fila com o erro "{codigo}"')
+def _when_54(
+    codigo: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.result = run(
+        items_repo.schedule_retry(
+            db_session,
+            ctx.extra["claimed"],
+            next_retry_at=clock.now() + timedelta(seconds=30),
+            error_code=codigo,
+            now=clock.now(),
+        )
+    )
 
 
 @then(parsers.parse("a devolução é aceita"))
-def _then_55() -> None:
-    raise NotImplementedError("F0-35: a devolução é aceita")
+def _then_55(ctx: ScenarioState) -> None:
+    assert ctx.result is True
 
 
 @when(parsers.parse("os itens pagos do job são estacionados"))
-def _when_56() -> None:
-    raise NotImplementedError("F0-35: os itens pagos do job são estacionados")
+def _when_56(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    ctx.result = run(items_repo.park_paid_items(db_session, ctx.job_id, now=clock.now()))
 
 
 @when(parsers.parse("os itens abertos do job são cancelados"))
-def _when_57() -> None:
-    raise NotImplementedError("F0-35: os itens abertos do job são cancelados")
+def _when_57(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    ctx.result = run(items_repo.cancel_open_items(db_session, ctx.job_id, now=clock.now()))
 
 
 @when(parsers.parse("a varredura de itens presos roda"))
-def _when_58() -> None:
-    raise NotImplementedError("F0-35: a varredura de itens presos roda")
+def _when_58(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], clock: FrozenClock
+) -> None:
+    parked = run(items_repo.park_paid_items(db_session, None, now=clock.now()))
+    cancelled = run(items_repo.cancel_open_items(db_session, None, now=clock.now()))
+    ctx.result = (parked, cancelled)
 
 
 def _create_keyed_job(
