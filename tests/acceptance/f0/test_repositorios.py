@@ -1,0 +1,438 @@
+"""Escritas compartilhadas dos repositórios (R16 a R20, R26, R29 a R31, R33, R34): steps locais."""
+
+from __future__ import annotations
+
+from pytest_bdd import given, parsers, scenarios, then, when
+
+scenarios("f0/repositorios.feature")
+
+
+@given(parsers.parse('a empresa "{nome}" tem a cidade "{cidade}" e o estado de domínio {estado}'))
+def _given_1(nome: str, cidade: str, estado: str) -> None:
+    raise NotImplementedError(
+        'F0-24: a empresa "{nome}" tem a cidade "{cidade}" e o estado de domínio {estado}'
+    )
+
+
+@when(
+    parsers.parse(
+        'a empresa de CNPJ "{cnpj}" é gravada de novo sem cidade e com o nome fantasia "{fantasia}"'
+    )
+)
+def _when_2(cnpj: str, fantasia: str) -> None:
+    raise NotImplementedError(
+        'F0-24: a empresa de CNPJ "{cnpj}" é gravada de novo sem '
+        'cidade e com o nome fantasia "{fantasia}"'
+    )
+
+
+@then(parsers.parse('existe {n:d} empresa com o CNPJ "{cnpj}"'))
+def _then_3(n: int, cnpj: str) -> None:
+    raise NotImplementedError('F0-24: existe {n:d} empresa com o CNPJ "{cnpj}"')
+
+
+@then(parsers.parse('a cidade da empresa "{nome}" é "{cidade}"'))
+def _then_4(nome: str, cidade: str) -> None:
+    raise NotImplementedError('F0-24: a cidade da empresa "{nome}" é "{cidade}"')
+
+
+@then(parsers.parse('o nome fantasia da empresa "{nome}" é "{fantasia}"'))
+def _then_5(nome: str, fantasia: str) -> None:
+    raise NotImplementedError('F0-24: o nome fantasia da empresa "{nome}" é "{fantasia}"')
+
+
+@when(
+    parsers.parse(
+        'o candidato "{fqdn}" é proposto de novo com origem {source} para a empresa "{nome}"'
+    )
+)
+def _when_6(fqdn: str, source: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-27: o candidato "{fqdn}" é proposto de novo com origem {source} para a empresa "{nome}"'
+    )
+
+
+@when(
+    parsers.parse(
+        "uma decisão {decision} por {decided_by} é gravada para o "
+        'vínculo da empresa "{nome}" com "{fqdn}"'
+    )
+)
+def _when_7(decision: str, decided_by: str, nome: str, fqdn: str) -> None:
+    raise NotImplementedError(
+        "F0-28: uma decisão {decision} por {decided_by} é gravada para "
+        'o vínculo da empresa "{nome}" com "{fqdn}"'
+    )
+
+
+@then(parsers.parse("a decisão não é aplicada"))
+def _then_8() -> None:
+    raise NotImplementedError("F0-28: a decisão não é aplicada")
+
+
+@then(parsers.parse("a decisão é aplicada"))
+def _then_9() -> None:
+    raise NotImplementedError("F0-28: a decisão é aplicada")
+
+
+@given(parsers.parse('a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"'))
+def _given_10(kind: str, nome: str, fqdn: str) -> None:
+    raise NotImplementedError(
+        'F0-28: a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"'
+    )
+
+
+@given(
+    parsers.parse(
+        'a verificação {status} do provedor "{provedor}" para o e-mail '
+        '"{email}" válida por {n:d} dias'
+    )
+)
+def _given_11(status: str, provedor: str, email: str, n: int) -> None:
+    raise NotImplementedError(
+        'F0-29: a verificação {status} do provedor "{provedor}" para o '
+        'e-mail "{email}" válida por {n:d} dias'
+    )
+
+
+@when(
+    parsers.parse(
+        'a verificação {status} do provedor "{provedor}" é gravada para o e-mail "{email}"'
+    )
+)
+def _when_12(status: str, provedor: str, email: str) -> None:
+    raise NotImplementedError(
+        'F0-29: a verificação {status} do provedor "{provedor}" é gravada para o e-mail "{email}"'
+    )
+
+
+@then(parsers.parse('a verificação do e-mail "{email}" continua {status}'))
+def _then_13(email: str, status: str) -> None:
+    raise NotImplementedError('F0-29: a verificação do e-mail "{email}" continua {status}')
+
+
+@when(parsers.parse('o contato "{valor}" é gravado como importado para a empresa "{nome}"'))
+def _when_14(valor: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-30: o contato "{valor}" é gravado como importado para a empresa "{nome}"'
+    )
+
+
+@then(parsers.parse("a gravação do contato é recusada por supressão"))
+def _then_15() -> None:
+    raise NotImplementedError("F0-30: a gravação do contato é recusada por supressão")
+
+
+@when(parsers.parse('o valor "{valor}" é suprimido por {motivo}'))
+def _when_16(valor: str, motivo: str) -> None:
+    raise NotImplementedError('F0-30: o valor "{valor}" é suprimido por {motivo}')
+
+
+@then(parsers.parse("a lista de supressão tem {n:d} registro"))
+def _then_17(n: int) -> None:
+    raise NotImplementedError("F0-30: a lista de supressão tem {n:d} registro")
+
+
+@then(parsers.parse('nenhuma coluna da lista de supressão contém "{valor}"'))
+def _then_18(valor: str) -> None:
+    raise NotImplementedError('F0-30: nenhuma coluna da lista de supressão contém "{valor}"')
+
+
+@then(parsers.parse("o motivo registrado para o valor suprimido é {motivo}"))
+def _then_19(motivo: str) -> None:
+    raise NotImplementedError("F0-30: o motivo registrado para o valor suprimido é {motivo}")
+
+
+@when(parsers.parse('o contato "{valor}" é gravado como do cadastro para a empresa "{nome}"'))
+def _when_20(valor: str, nome: str) -> None:
+    raise NotImplementedError(
+        'F0-29: o contato "{valor}" é gravado como do cadastro para a empresa "{nome}"'
+    )
+
+
+@then(parsers.parse('a origem do contato "{valor}" da empresa "{nome}" é {source}'))
+def _then_21(valor: str, nome: str, source: str) -> None:
+    raise NotImplementedError('F0-29: a origem do contato "{valor}" da empresa "{nome}" é {source}')
+
+
+@given(
+    parsers.parse(
+        'o contato "{valor}" publicado no domínio "{fqdn}" com pessoa '
+        "física {pf} e desofuscado {des}"
+    )
+)
+def _given_22(valor: str, fqdn: str, pf: str, des: str) -> None:
+    raise NotImplementedError(
+        'F0-29: o contato "{valor}" publicado no domínio "{fqdn}" com '
+        "pessoa física {pf} e desofuscado {des}"
+    )
+
+
+@when(
+    parsers.parse(
+        'o contato "{valor}" é publicado de novo no domínio "{fqdn}" '
+        "com pessoa física {pf} e desofuscado {des}"
+    )
+)
+def _when_23(valor: str, fqdn: str, pf: str, des: str) -> None:
+    raise NotImplementedError(
+        'F0-29: o contato "{valor}" é publicado de novo no domínio '
+        '"{fqdn}" com pessoa física {pf} e desofuscado {des}'
+    )
+
+
+@then(
+    parsers.parse(
+        'o contato "{valor}" do domínio "{fqdn}" está com pessoa física {pf} e desofuscado {des}'
+    )
+)
+def _then_24(valor: str, fqdn: str, pf: str, des: str) -> None:
+    raise NotImplementedError(
+        'F0-29: o contato "{valor}" do domínio "{fqdn}" está com '
+        "pessoa física {pf} e desofuscado {des}"
+    )
+
+
+@given(parsers.parse('um job em execução confirmado no banco com orçamento de "{valor}" dólares'))
+def _given_25(valor: str) -> None:
+    raise NotImplementedError(
+        'F0-32: um job em execução confirmado no banco com orçamento de "{valor}" dólares'
+    )
+
+
+@when(parsers.parse('{n:d} reservas de "{valor}" dólares são tentadas ao mesmo tempo'))
+def _when_26(n: int, valor: str) -> None:
+    raise NotImplementedError(
+        'F0-32: {n:d} reservas de "{valor}" dólares são tentadas ao mesmo tempo'
+    )
+
+
+@then(parsers.parse("exatamente {n:d} reservas são aceitas"))
+def _then_27(n: int) -> None:
+    raise NotImplementedError("F0-32: exatamente {n:d} reservas são aceitas")
+
+
+@then(parsers.parse('o valor reservado do job é "{valor}"'))
+def _then_28(valor: str) -> None:
+    raise NotImplementedError('F0-32: o valor reservado do job é "{valor}"')
+
+
+@given(parsers.parse('uma reserva aceita de "{valor}" dólares'))
+def _given_29(valor: str) -> None:
+    raise NotImplementedError('F0-32: uma reserva aceita de "{valor}" dólares')
+
+
+@when(parsers.parse('a reserva é liquidada com custo real de "{valor}" dólares'))
+def _when_30(valor: str) -> None:
+    raise NotImplementedError('F0-32: a reserva é liquidada com custo real de "{valor}" dólares')
+
+
+@then(parsers.parse('o valor gasto do job é "{valor}"'))
+def _then_31(valor: str) -> None:
+    raise NotImplementedError('F0-32: o valor gasto do job é "{valor}"')
+
+
+@when(parsers.parse('uma reserva de "{valor}" dólares é tentada'))
+def _when_32(valor: str) -> None:
+    raise NotImplementedError('F0-32: uma reserva de "{valor}" dólares é tentada')
+
+
+@then(parsers.parse("a reserva é recusada"))
+def _then_33() -> None:
+    raise NotImplementedError("F0-32: a reserva é recusada")
+
+
+@given(parsers.parse('uma cobrança de "{valor}" dólares que ficou sem liquidar'))
+def _given_34(valor: str) -> None:
+    raise NotImplementedError('F0-32: uma cobrança de "{valor}" dólares que ficou sem liquidar')
+
+
+@when(parsers.parse("as reservas órfãs são liquidadas"))
+def _when_35() -> None:
+    raise NotImplementedError("F0-32: as reservas órfãs são liquidadas")
+
+
+@then(parsers.parse('o registro de uso da cobrança tem custo real de "{valor}" dólares'))
+def _then_36(valor: str) -> None:
+    raise NotImplementedError(
+        'F0-32: o registro de uso da cobrança tem custo real de "{valor}" dólares'
+    )
+
+
+@then(parsers.parse("existe {n:d} registro de uso para o job"))
+def _then_37(n: int) -> None:
+    raise NotImplementedError("F0-32: existe {n:d} registro de uso para o job")
+
+
+@given(parsers.parse("um job em execução confirmado no banco com {n:d} itens {step} pendentes"))
+def _given_38(n: int, step: str) -> None:
+    raise NotImplementedError(
+        "F0-33: um job em execução confirmado no banco com {n:d} itens {step} pendentes"
+    )
+
+
+@when(parsers.parse("dois workers reservam até {n:d} itens cada ao mesmo tempo"))
+def _when_39(n: int) -> None:
+    raise NotImplementedError("F0-33: dois workers reservam até {n:d} itens cada ao mesmo tempo")
+
+
+@then(parsers.parse("os dois workers juntos reservaram {n:d} itens distintos"))
+def _then_40(n: int) -> None:
+    raise NotImplementedError("F0-33: os dois workers juntos reservaram {n:d} itens distintos")
+
+
+@then(parsers.parse("nenhum item foi reservado pelos dois"))
+def _then_41() -> None:
+    raise NotImplementedError("F0-33: nenhum item foi reservado pelos dois")
+
+
+@when(parsers.parse("um worker reserva até {n:d} itens"))
+def _when_42(n: int) -> None:
+    raise NotImplementedError("F0-33: um worker reserva até {n:d} itens")
+
+
+@then(parsers.parse('o item {step} da empresa "{nome}" foi reservado de novo'))
+def _then_43(step: str, nome: str) -> None:
+    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" foi reservado de novo')
+
+
+@then(parsers.parse('o item {step} da empresa "{nome}" tem {n:d} tentativas'))
+def _then_44(step: str, nome: str, n: int) -> None:
+    raise NotImplementedError('F0-33: o item {step} da empresa "{nome}" tem {n:d} tentativas')
+
+
+@then(parsers.parse("nenhum item foi reservado"))
+def _then_45() -> None:
+    raise NotImplementedError("F0-33: nenhum item foi reservado")
+
+
+@given(
+    parsers.parse('o item {step} da empresa "{nome}" já foi reservado {n:d} vezes e a posse venceu')
+)
+def _given_46(step: str, nome: str, n: int) -> None:
+    raise NotImplementedError(
+        'F0-33: o item {step} da empresa "{nome}" já foi reservado {n:d} vezes e a posse venceu'
+    )
+
+
+@when(parsers.parse("as posses esgotadas são encerradas"))
+def _when_47() -> None:
+    raise NotImplementedError("F0-33: as posses esgotadas são encerradas")
+
+
+@then(parsers.parse("o worker reservou {n:d} item"))
+def _then_48(n: int) -> None:
+    raise NotImplementedError("F0-33: o worker reservou {n:d} item")
+
+
+@when(
+    parsers.re(
+        r"o item reservado é concluído como (?P<outcome>[A-Z_]+) "
+        r"propondo (?P<proximo>[A-Z_]+) e somando (?P<n>\\d+) em "
+        r'"(?P<chave>[^"]+)"'
+    )
+)
+def _when_49(outcome: str, proximo: str, n: str, chave: str) -> None:
+    raise NotImplementedError(
+        "F0-34: o item reservado é concluído como {outcome} propondo "
+        '{proximo} e somando {n} em "{chave}"'
+    )
+
+
+@then(parsers.parse("a conclusão é aceita"))
+def _then_50() -> None:
+    raise NotImplementedError("F0-34: a conclusão é aceita")
+
+
+@given(parsers.parse("outro worker reservou o item de novo"))
+def _given_51() -> None:
+    raise NotImplementedError("F0-34: outro worker reservou o item de novo")
+
+
+@when(
+    parsers.re(
+        r"o primeiro worker conclui o item como (?P<outcome>[A-Z_]+) "
+        r"propondo (?P<proximo>[A-Z_]+) e somando (?P<n>\\d+) em "
+        r'"(?P<chave>[^"]+)"'
+    )
+)
+def _when_52(outcome: str, proximo: str, n: str, chave: str) -> None:
+    raise NotImplementedError(
+        "F0-34: o primeiro worker conclui o item como {outcome} "
+        'propondo {proximo} e somando {n} em "{chave}"'
+    )
+
+
+@then(parsers.parse("a conclusão é recusada"))
+def _then_53() -> None:
+    raise NotImplementedError("F0-34: a conclusão é recusada")
+
+
+@when(parsers.parse('o item reservado é devolvido à fila com o erro "{codigo}"'))
+def _when_54(codigo: str) -> None:
+    raise NotImplementedError('F0-35: o item reservado é devolvido à fila com o erro "{codigo}"')
+
+
+@then(parsers.parse("a devolução é aceita"))
+def _then_55() -> None:
+    raise NotImplementedError("F0-35: a devolução é aceita")
+
+
+@when(parsers.parse("os itens pagos do job são estacionados"))
+def _when_56() -> None:
+    raise NotImplementedError("F0-35: os itens pagos do job são estacionados")
+
+
+@when(parsers.parse("os itens abertos do job são cancelados"))
+def _when_57() -> None:
+    raise NotImplementedError("F0-35: os itens abertos do job são cancelados")
+
+
+@when(parsers.parse("a varredura de itens presos roda"))
+def _when_58() -> None:
+    raise NotImplementedError("F0-35: a varredura de itens presos roda")
+
+
+@given(parsers.parse('um job criado com a chave de idempotência "{chave}"'))
+def _given_59(chave: str) -> None:
+    raise NotImplementedError('F0-31: um job criado com a chave de idempotência "{chave}"')
+
+
+@when(parsers.parse('outro job é criado com a chave de idempotência "{chave}"'))
+def _when_60(chave: str) -> None:
+    raise NotImplementedError('F0-31: outro job é criado com a chave de idempotência "{chave}"')
+
+
+@then(parsers.parse("existe {n:d} job no banco"))
+def _then_61(n: int) -> None:
+    raise NotImplementedError("F0-31: existe {n:d} job no banco")
+
+
+@then(parsers.parse("a criação devolve o job original"))
+def _then_62() -> None:
+    raise NotImplementedError("F0-31: a criação devolve o job original")
+
+
+@given(parsers.parse("uma importação {kind} criada para um arquivo"))
+def _given_63(kind: str) -> None:
+    raise NotImplementedError("F0-23: uma importação {kind} criada para um arquivo")
+
+
+@when(parsers.parse("outra importação {kind} é criada para o mesmo arquivo"))
+def _when_64(kind: str) -> None:
+    raise NotImplementedError("F0-23: outra importação {kind} é criada para o mesmo arquivo")
+
+
+@then(parsers.parse("existe {n:d} importação para esse arquivo"))
+def _then_65(n: int) -> None:
+    raise NotImplementedError("F0-23: existe {n:d} importação para esse arquivo")
+
+
+@then(parsers.parse("existem {n:d} importações para esse arquivo"))
+def _then_66(n: int) -> None:
+    raise NotImplementedError("F0-23: existem {n:d} importações para esse arquivo")
+
+
+@then(parsers.parse("a criação devolve a importação original"))
+def _then_67() -> None:
+    raise NotImplementedError("F0-23: a criação devolve a importação original")
