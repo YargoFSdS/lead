@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Iterator
 
 import pytest
 from sqlalchemy.engine import make_url
 
+from app.core.logging import JsonFormatter, RedactingFilter
 from tests.fixtures.cnpj import CnpjFactory
 
 TEST_DATABASE_URL = os.environ.get(  # o .env NÃO é lido nos testes
@@ -32,3 +35,31 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 @pytest.fixture
 def cnpj_factory() -> CnpjFactory:
     return CnpjFactory(20261221)
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__(logging.DEBUG)
+        self.lines = lines
+        # o pytest-bdd loga em DEBUG o texto dos steps, que citaria o valor sob teste
+        self.addFilter(lambda r: not r.name.startswith("pytest_bdd"))
+        self.addFilter(RedactingFilter())
+        self.setFormatter(JsonFormatter())
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(self.format(record))
+
+
+@pytest.fixture
+def log_lines() -> Iterator[list[str]]:
+    lines: list[str] = []
+    root = logging.getLogger()
+    handler = _ListHandler(lines)
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield lines
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)

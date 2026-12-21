@@ -362,13 +362,13 @@ def _then_63(n: int) -> None:
 
 
 @then(parsers.parse('o log contém "{texto}"'))
-def _then_64(texto: str) -> None:
-    raise NotImplementedError('F0-11: o log contém "{texto}"')
+def _then_64(log_lines: list[str], texto: str) -> None:
+    assert any(texto in line for line in log_lines)
 
 
 @then(parsers.parse('o log não contém "{texto}"'))
-def _then_65(texto: str) -> None:
-    raise NotImplementedError('F0-11: o log não contém "{texto}"')
+def _then_65(log_lines: list[str], texto: str) -> None:
+    assert not any(texto in line for line in log_lines)
 
 
 @then(parsers.parse('a página "{url}" foi buscada {n:d} vezes'))

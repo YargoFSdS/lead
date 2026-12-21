@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 
 from pytest_bdd import given, parsers, scenarios, then, when
@@ -27,15 +29,13 @@ def _when_1(ctx: ScenarioState, valor: str) -> None:
 @when(
     parsers.parse('o sistema loga a mensagem "{mensagem}" com o campo "{campo}" igual a "{valor}"')
 )
-def _when_2(mensagem: str, campo: str, valor: str) -> None:
-    raise NotImplementedError(
-        'F0-11: o sistema loga a mensagem "{mensagem}" com o campo "{campo}" igual a "{valor}"'
-    )
+def _when_2(log_lines: list[str], mensagem: str, campo: str, valor: str) -> None:
+    logging.getLogger("acceptance").info(mensagem, extra={campo: valor})
 
 
 @when(parsers.parse('o sistema loga a mensagem "{mensagem}"'))
-def _when_3(mensagem: str) -> None:
-    raise NotImplementedError('F0-11: o sistema loga a mensagem "{mensagem}"')
+def _when_3(log_lines: list[str], mensagem: str) -> None:
+    logging.getLogger("acceptance").info(mensagem)
 
 
 @when(parsers.parse('a razão social "{entrada}" tem o CPF removido'))
@@ -62,8 +62,10 @@ def _then_1(ctx: ScenarioState, mascarado: str) -> None:
 
 
 @then(parsers.parse("o log é uma única linha de JSON válido"))
-def _then_2() -> None:
-    raise NotImplementedError("F0-11: o log é uma única linha de JSON válido")
+def _then_2(log_lines: list[str]) -> None:
+    assert len(log_lines) == 1
+    assert "\n" not in log_lines[0]
+    assert isinstance(json.loads(log_lines[0]), dict)
 
 
 @then(parsers.parse('a razão social resultante é "{saida}"'))

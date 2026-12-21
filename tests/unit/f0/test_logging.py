@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import logging
+
 import pytest
 
-from app.core.logging import mask, mask_text
+from app.core.errors import AppError
+from app.core.logging import (
+    JsonFormatter,
+    RedactingFilter,
+    configure_logging,
+    get_logger,
+    mask,
+    mask_text,
+)
 
 
 @pytest.mark.parametrize(
@@ -61,3 +72,78 @@ def test_mask_text_masks(text: str, forbidden: str) -> None:
 def test_mask_text_email_in_sentence() -> None:
     out = mask_text("falha em contato@empresa.example agora")
     assert out == "falha em c***@empresa.example agora"
+
+
+def _record(msg: str = "x", *args: object, exc: BaseException | None = None, **extra: object):
+    rec = logging.LogRecord("t.log", logging.INFO, __file__, 1, msg, args or None, None)
+    if exc is not None:
+        rec.exc_info = (type(exc), exc, exc.__traceback__)
+    for k, v in extra.items():
+        setattr(rec, k, v)
+    return rec
+
+
+def _emit(rec: logging.LogRecord) -> dict[str, object]:
+    assert RedactingFilter().filter(rec)
+    line = JsonFormatter().format(rec)
+    assert "\n" not in line
+    return json.loads(line)  # type: ignore[no-any-return]
+
+
+def test_json_formatter_fixed_keys_and_extra() -> None:
+    data = _emit(_record("olá %s", "mundo", job_id="abc"))
+    assert data["event"] == "olá mundo"
+    assert data["level"] == "INFO"
+    assert data["logger"] == "t.log"
+    assert str(data["ts"]).endswith("+00:00")
+    assert data["job_id"] == "abc"
+
+
+def test_exc_info_value_error_has_no_message_nor_traceback() -> None:
+    try:
+        raise ValueError("contato@empresa.example")
+    except ValueError as exc:
+        rec = _record("falhou", exc=exc)
+    rec.exc_text = "Traceback ... contato@empresa.example"
+    line = JsonFormatter().format(rec)
+    assert json.loads(line)["exc_type"] == "ValueError"
+    assert "contato@empresa.example" not in line
+    assert "Traceback" not in line
+
+
+def test_exc_info_app_error_has_error_code() -> None:
+    data = _emit(_record("falhou", exc=AppError("x", error_code="BOOM")))
+    assert data["exc_type"] == "AppError"
+    assert data["error_code"] == "BOOM"
+
+
+def test_filter_masks_named_extra_fields() -> None:
+    data = _emit(_record(email="contato@empresa.example", telefone="(21) 99999-8888"))
+    assert data["email"] == "c***@empresa.example"
+    assert data["telefone"] == "(**) *****-**88"
+
+
+def test_filter_masks_nested_extra() -> None:
+    data = _emit(_record(info={"a": ["contato@empresa.example", ("x@y.example",)]}))
+    assert "contato@empresa.example" not in json.dumps(data)
+    assert "x@y.example" not in json.dumps(data)
+
+
+def test_filter_masks_message_args() -> None:
+    data = _emit(_record("x %s", "contato@empresa.example"))
+    assert data["event"] == "x c***@empresa.example"
+
+
+def test_configure_logging_idempotent_and_quiets_http() -> None:
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level)
+    try:
+        configure_logging("DEBUG")
+        configure_logging("INFO")
+        assert len(root.handlers) == 1
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+        assert get_logger("a.b").name == "a.b"
+    finally:
+        root.handlers[:] = saved[0]
+        root.setLevel(saved[1])

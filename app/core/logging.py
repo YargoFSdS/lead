@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
+import sys
+from datetime import UTC, datetime
+from typing import Any
+
+from app.core.errors import AppError
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _CPF_FORMATTED = re.compile(r"(?<![0-9A-Za-z])\d{3}\.\d{3}\.\d{3}-\d{2}(?![0-9A-Za-z])")
@@ -53,3 +60,77 @@ def mask_text(text: str) -> str:
     for pattern in _PHONE_PATTERNS:
         text = pattern.sub(lambda m: _mask_digits(m.group(0)), text)
     return text
+
+
+_STANDARD_ATTRS = frozenset(
+    logging.LogRecord("", 0, "", 0, "", None, None).__dict__.keys() | {"message", "asctime"}
+)
+_CONTACT_FIELDS = frozenset(
+    {"email", "e_mail", "telefone", "phone", "cpf", "value", "normalized_value", "contact"}
+)
+_FIXED_KEYS = frozenset({"ts", "level", "logger", "event", "exc_type", "error_code"})
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, str):
+        return mask_text(value)
+    if isinstance(value, dict):
+        return {k: _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact(v) for v in value)
+    return value
+
+
+class RedactingFilter(logging.Filter):
+    """Mascara mensagem e campos extras do registro (R8)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = mask_text(record.getMessage())
+        record.args = None
+        for key in set(record.__dict__) - _STANDARD_ATTRS:
+            value = record.__dict__[key]
+            if key in _CONTACT_FIELDS and isinstance(value, str):
+                record.__dict__[key] = mask(value)
+            else:
+                record.__dict__[key] = _redact(value)
+        return True
+
+
+class JsonFormatter(logging.Formatter):
+    """Uma linha de JSON por registro; sem traceback nem texto de exceção."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        data: dict[str, Any] = {
+            "ts": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "event": record.getMessage(),
+        }
+        for key, value in record.__dict__.items():
+            if key not in _STANDARD_ATTRS and key not in _FIXED_KEYS:
+                data[key] = value
+        if record.exc_info and record.exc_info[1] is not None:
+            exc = record.exc_info[1]
+            data["exc_type"] = type(exc).__name__
+            if isinstance(exc, AppError):
+                data["error_code"] = exc.code
+        return json.dumps(data, ensure_ascii=False, default=str)
+
+
+def configure_logging(level: str = "INFO") -> None:
+    root = logging.getLogger()
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.addFilter(RedactingFilter())
+    handler.setFormatter(JsonFormatter())
+    root.addHandler(handler)
+    root.setLevel(level.upper())
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def get_logger(name: str) -> logging.Logger:
+    return logging.getLogger(name)
