@@ -3594,3 +3594,267 @@ def test_cancel_job_em_job_inexistente_devolve_false(deps: Deps, run: Callable[.
     from app.worker.job_state import cancel_job
 
     assert run(cancel_job(deps, uuid.uuid4())) is False
+
+
+# ---------- revisão final: supressão atômica e redação que falha fechada (R17) ----------
+
+_SITE_EMAIL = "joao.silva@exemplo.com.br"
+
+
+def _committed_domain(committed_session_factory: Any, run: Callable[..., Any]) -> uuid.UUID:
+    async def _go() -> uuid.UUID:
+        async with committed_session_factory() as s:
+            did = (await domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+            await s.commit()
+            return cast(uuid.UUID, did)
+
+    return cast(uuid.UUID, run(_go()))
+
+
+def _site_contact(did: uuid.UUID, value: str = _SITE_EMAIL, **kw: Any) -> ContactUpsert:
+    return _contact(normalized_value=value, origin=ContactOrigin.SITE, domain_id=did, **kw)
+
+
+async def _count_contacts(factory: Any, value: str) -> int:
+    async with factory() as s:
+        return cast(
+            int,
+            await s.scalar(
+                select(func.count())
+                .select_from(ContactRow)
+                .where(ContactRow.value_hash == value_hash(value, PEPPER))
+            ),
+        )
+
+
+async def _suppress_commit(factory: Any, value: str = _SITE_EMAIL) -> Any:
+    async with factory() as s:
+        out = await suppression_repo.add_suppression(
+            s,
+            contact_type=ContactType.EMAIL,
+            normalized_value=value,
+            reason=SuppressionReason.OPPOSITION,
+            pepper=PEPPER,
+            now=TEST_NOW,
+        )
+        await s.commit()
+        return out
+
+
+def test_corrida_contato_gravado_durante_a_supressao_nao_sobrevive(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    did = _committed_domain(committed_session_factory, run)
+
+    async def _go() -> None:
+        async with committed_session_factory() as b:
+            await contacts_repo.upsert_contact(b, _site_contact(did), pepper=PEPPER, now=TEST_NOW)
+            task = asyncio.create_task(_suppress_commit(committed_session_factory))
+            await asyncio.sleep(0.5)
+            assert not task.done()  # a supressão espera a gravação em curso
+            await b.commit()
+            await task
+
+    run(_go())
+    assert run(_count_contacts(committed_session_factory, _SITE_EMAIL)) == 0
+
+
+def test_corrida_supressao_em_curso_barra_a_gravacao_do_contato(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    did = _committed_domain(committed_session_factory, run)
+
+    async def _go() -> Any:
+        async with committed_session_factory() as a:
+            await suppression_repo.add_suppression(
+                a,
+                contact_type=ContactType.EMAIL,
+                normalized_value=_SITE_EMAIL,
+                reason=SuppressionReason.OPPOSITION,
+                pepper=PEPPER,
+                now=TEST_NOW,
+            )
+
+            async def _write() -> Any:
+                async with committed_session_factory() as b:
+                    got = await contacts_repo.upsert_contact(
+                        b, _site_contact(did), pepper=PEPPER, now=TEST_NOW
+                    )
+                    await b.commit()
+                    return got
+
+            task = asyncio.create_task(_write())
+            await asyncio.sleep(0.5)
+            assert not task.done()
+            await a.commit()
+            return await task
+
+    assert run(_go()) is None
+    assert run(_count_contacts(committed_session_factory, _SITE_EMAIL)) == 0
+
+
+def test_supressao_depois_do_contato_confirmado_apaga_o_contato(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    did = _committed_domain(committed_session_factory, run)
+
+    async def _put() -> None:
+        async with committed_session_factory() as s:
+            await contacts_repo.upsert_contact(s, _site_contact(did), pepper=PEPPER, now=TEST_NOW)
+            await s.commit()
+
+    run(_put())
+    assert run(_count_contacts(committed_session_factory, _SITE_EMAIL)) == 1
+    out = run(_suppress_commit(committed_session_factory))
+    assert out.contacts_deleted == 1
+    assert run(_count_contacts(committed_session_factory, _SITE_EMAIL)) == 0
+
+
+def test_check_concorrente_com_supressao_nao_sobrevive(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    async def _go() -> None:
+        async with committed_session_factory() as b:
+            await contacts_repo.upsert_contact_check(
+                b, _check(normalized_value=_SITE_EMAIL), pepper=PEPPER, now=TEST_NOW
+            )
+            task = asyncio.create_task(_suppress_commit(committed_session_factory))
+            await asyncio.sleep(0.5)
+            assert not task.done()
+            await b.commit()
+            await task
+
+    run(_go())
+
+    async def _n() -> int:
+        async with committed_session_factory() as s:
+            return cast(
+                int,
+                await s.scalar(
+                    select(func.count())
+                    .select_from(ContactCheckRow)
+                    .where(ContactCheckRow.value_hash == value_hash(_SITE_EMAIL, PEPPER))
+                ),
+            )
+
+    assert run(_n()) == 0
+
+
+def test_supressao_redige_evidencia_da_mesma_empresa_sem_contato_ligado(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    did, first = _site_evidence(run, db_session, f"fale com {_SITE_EMAIL}")
+    other = run(
+        evidence_repo.add_evidence(
+            db_session,
+            _evidence_at(did, None, TEST_NOW, "ou escreva joao.silva [at] exemplo.com.br hoje"),
+            now=TEST_NOW,
+        )
+    )
+    _upsert(run, db_session, _site_contact(did, evidence_id=first))
+    _upsert(run, db_session, _contact(normalized_value="x@y.example", **_site_ref(did, first)))
+    out = _suppress(run, db_session, _SITE_EMAIL)
+    assert out.evidence_redacted == 2
+    for ev in (first, other):
+        row = _evidence_row(run, db_session, ev)
+        assert row is not None
+        assert "joao" not in row.excerpt
+        assert REDACTED_TEXT in row.excerpt
+
+
+REDACTED_TEXT = "[suprimido]"
+
+
+def _site_ref(did: uuid.UUID, ev: uuid.UUID) -> dict[str, Any]:
+    return {"origin": ContactOrigin.SITE, "domain_id": did, "evidence_id": ev}
+
+
+def test_supressao_falha_fechada_quando_a_redacao_nao_muda_o_trecho(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    did, ev = _site_evidence(run, db_session, "escreva para j o a o . silva @ exemplo.com.br")
+    _upsert(run, db_session, _site_contact(did, evidence_id=ev))
+    _upsert(run, db_session, _contact(normalized_value="x@y.example", **_site_ref(did, ev)))
+    out = _suppress(run, db_session, _SITE_EMAIL)
+    assert out.evidence_redacted == 1
+    row = _evidence_row(run, db_session, ev)
+    assert row is not None
+    assert row.excerpt == REDACTED_TEXT
+
+
+def test_supressoes_concorrentes_na_mesma_evidencia_nao_perdem_atualizacao(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    e1, e2 = "vendas@exemplo.com.br", "compras@exemplo.com.br"
+
+    async def _setup() -> uuid.UUID:
+        async with committed_session_factory() as s:
+            did = (await domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+            ev = await evidence_repo.add_evidence(
+                s, _evidence_at(did, None, TEST_NOW, f"{e1} e {e2}"), now=TEST_NOW
+            )
+            for value in (e1, e2):
+                await contacts_repo.upsert_contact(
+                    s,
+                    _site_contact(did, value, evidence_id=ev),
+                    pepper=PEPPER,
+                    now=TEST_NOW,
+                )
+            await s.commit()
+            return cast(uuid.UUID, did)
+
+    did = run(_setup())
+
+    async def _go() -> None:
+        async with committed_session_factory() as a:
+            await suppression_repo.add_suppression(
+                a,
+                contact_type=ContactType.EMAIL,
+                normalized_value=e1,
+                reason=SuppressionReason.OPPOSITION,
+                pepper=PEPPER,
+                now=TEST_NOW,
+            )
+            task = asyncio.create_task(_suppress_commit(committed_session_factory, e2))
+            await asyncio.sleep(0.5)
+            await a.commit()
+            await task
+
+    run(_go())
+
+    async def _texts() -> list[str]:
+        async with committed_session_factory() as s:
+            rows = await s.scalars(select(EvidenceRow.excerpt).where(EvidenceRow.domain_id == did))
+            return list(rows)
+
+    texts = run(_texts())
+    assert not any("vendas" in t or "compras" in t for t in texts)
+
+
+def test_check_de_valor_suprimido_nao_grava(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    _suppress(run, db_session, _EMAIL)
+    assert _put_check(run, db_session, _check(), TEST_NOW) is False
+    count = run(db_session.scalar(select(func.count()).select_from(ContactCheckRow)))
+    assert count == 0
+
+
+@pytest.mark.parametrize("key", ["raw", "email", "phone", "body"])
+def test_check_recusa_metadata_fora_da_lista(
+    db_session: AsyncSession, run: Callable[..., Any], key: str
+) -> None:
+    data = _check(metadata_minimized={key: "joao@exemplo.com.br"})
+    with pytest.raises(ValueError, match="fora da lista") as info:
+        _put_check(run, db_session, data, TEST_NOW)
+    assert "joao" not in str(info.value)
+
+
+def test_check_recusa_valor_de_metadata_invalido(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    for bad in ("x" * 65, True, 1.5):
+        with pytest.raises(ValueError, match="metadata"):
+            _put_check(run, db_session, _check(metadata_minimized={"reason": bad}), TEST_NOW)
+    ok = _check(metadata_minimized={"reason": "ok", "http_status": 200, "credits": Decimal("1")})
+    assert _put_check(run, db_session, ok, TEST_NOW) is True

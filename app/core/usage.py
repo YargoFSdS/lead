@@ -36,6 +36,9 @@ def _validate_metadata(metadata: dict[str, MetadataValue]) -> None:
             raise ValueError(f"valor de metadata inválido: {key}")
 
 
+validate_metadata = _validate_metadata  # mesma regra do `Charge.report`, para outros chamadores
+
+
 @dataclass
 class Charge:
     provider: str

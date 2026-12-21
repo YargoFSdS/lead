@@ -8,6 +8,8 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
+from decimal import Decimal
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import and_, case, exists, or_, select
@@ -15,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.hashing import value_hash
+from app.core.usage import MetadataValue, validate_metadata
 from app.domain.constants import PROVIDER_LOCAL
 from app.domain.enums import (
     ContactOrigin,
@@ -30,6 +33,7 @@ from app.repositories.models import (
     ContactRow,
     SuppressionRow,
 )
+from app.repositories.suppression import lock_value
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
 
 _COMPANY_OWNED = (ContactOrigin.IMPORT, ContactOrigin.REGISTRY)
@@ -44,18 +48,26 @@ def _validate_owner(data: ContactUpsert) -> None:
         raise ValueError(f"dono inconsistente com a origem {data.origin.value}")
 
 
+async def _is_suppressed(session: AsyncSession, contact_type: ContactType, digest: str) -> bool:
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    SuppressionRow.type == contact_type, SuppressionRow.value_hash == digest
+                )
+            )
+        )
+    )
+
+
 async def upsert_contact(
     session: AsyncSession, data: ContactUpsert, *, pepper: bytes, now: datetime
 ) -> UUID | None:
     """Grava ou atualiza o contato; `None` se o valor está suprimido (R17)."""
     _validate_owner(data)
     digest = value_hash(data.normalized_value, pepper)
-    suppressed = await session.scalar(
-        select(
-            exists().where(SuppressionRow.type == data.type, SuppressionRow.value_hash == digest)
-        )
-    )
-    if suppressed:
+    await lock_value(session, data.type, digest)
+    if await _is_suppressed(session, data.type, digest):
         return None
     stmt = insert(ContactRow).values(
         id=uuid.uuid4(),
@@ -107,28 +119,42 @@ async def upsert_contact(
     return (await session.execute(upsert)).scalar_one()
 
 
+def _metadata(data: ContactCheckUpsert) -> dict[str, MetadataValue]:
+    return cast("dict[str, MetadataValue]", data.metadata_minimized)
+
+
 def _validate_check(data: ContactCheckUpsert) -> None:
     status_type = EmailCheckStatus if data.type == ContactType.EMAIL else PhoneCheckStatus
     if not isinstance(data.status, status_type):
         raise ValueError(f"status incompatível com o tipo {data.type.value}")
     if data.type == ContactType.EMAIL and data.line_type is not None:
         raise ValueError("line_type só vale para telefone")
+    validate_metadata(_metadata(data))
 
 
 async def upsert_contact_check(
     session: AsyncSession, data: ContactCheckUpsert, *, pepper: bytes, now: datetime
 ) -> bool:
-    """Grava a verificação; resultado pago vigente não é rebaixado por `local` (R16)."""
+    """Grava a verificação; resultado pago vigente não é rebaixado por `local` (R16).
+
+    Valor suprimido não grava (`False`); `metadata_minimized` segue as regras de `Charge.report`.
+    """
     _validate_check(data)
+    digest = value_hash(data.normalized_value, pepper)
+    await lock_value(session, data.type, digest)
+    if await _is_suppressed(session, data.type, digest):
+        return False
     stmt = insert(ContactCheckRow).values(
         type=data.type,
-        value_hash=value_hash(data.normalized_value, pepper),
+        value_hash=digest,
         status=data.status.value,
         line_type=data.line_type,
         provider=data.provider,
         checked_at=now,
         expires_at=data.expires_at,
-        metadata_minimized=dict(data.metadata_minimized),
+        metadata_minimized={
+            k: str(v) if isinstance(v, Decimal) else v for k, v in _metadata(data).items()
+        },
     )
     new = stmt.excluded
     guard = None
