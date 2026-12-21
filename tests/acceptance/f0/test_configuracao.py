@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 from pydantic import ValidationError
 from pytest_bdd import given, parsers, scenarios, then, when
@@ -20,6 +22,9 @@ from app.core.errors import AppError
 from app.core.settings import Settings
 from app.core.tariffs import load_tariffs
 from app.core.usage import Charge, MetadataValue, current_charge, report_usage
+from app.domain.enums import DomainLinkKind, DomainSource, EmailCheckStatus, MatchDecision
+from app.domain.models import CandidateDossier, CompanyIdentity
+from app.providers.fakes import FakeCompanyMatcher, FakeEmailVerifier, FakeSearchProvider
 from tests.acceptance.conftest import ScenarioState
 from tests.conftest import allowed_network_hosts
 
@@ -92,8 +97,27 @@ def _when_5(ctx: ScenarioState, nome: str) -> None:
 
 
 @when(parsers.parse("os fakes são consultados sem nenhuma configuração de cenário"))
-def _when_6() -> None:
-    raise NotImplementedError("F0-36: os fakes são consultados sem nenhuma configuração de cenário")
+def _when_6(ctx: ScenarioState) -> None:
+    async def consultar() -> None:
+        busca, matcher, verificador = (
+            FakeSearchProvider(),
+            FakeCompanyMatcher(),
+            FakeEmailVerifier(),
+        )
+        candidato = CandidateDossier(
+            candidate_id="dom_001",
+            fqdn="a.example",
+            registrable_domain="a.example",
+            kind=DomainLinkKind.WEBSITE,
+            source=DomainSource.SEARCH,
+        )
+        empresa = CompanyIdentity(company_id=uuid4(), cnpj="12345678000195", cnpj_root="12345678")
+        ctx.extra["fakes"] = (busca, matcher, verificador)
+        ctx.extra["busca"] = await busca.search("empresa")
+        ctx.extra["match"] = await matcher.match(empresa, [candidato])
+        ctx.extra["verificacao"] = await verificador.verify("a@b.example")
+
+    asyncio.run(consultar())
 
 
 @then(parsers.parse("o provedor de busca é o fake"))
@@ -153,23 +177,25 @@ def _then_10(ctx: ScenarioState) -> None:
 
 
 @then(parsers.parse("a busca fake devolve {n:d} resultados"))
-def _then_11(n: int) -> None:
-    raise NotImplementedError("F0-36: a busca fake devolve {n:d} resultados")
+def _then_11(ctx: ScenarioState, n: int) -> None:
+    assert len(ctx.extra["busca"]) == n
 
 
 @then(parsers.parse("o matcher fake devolve REVIEW_REQUIRED para todo candidato"))
-def _then_12() -> None:
-    raise NotImplementedError("F0-36: o matcher fake devolve REVIEW_REQUIRED para todo candidato")
+def _then_12(ctx: ScenarioState) -> None:
+    assert ctx.extra["match"]
+    assert all(r.decision is MatchDecision.REVIEW_REQUIRED for r in ctx.extra["match"])
 
 
 @then(parsers.parse("o verificador fake devolve UNKNOWN"))
-def _then_13() -> None:
-    raise NotImplementedError("F0-36: o verificador fake devolve UNKNOWN")
+def _then_13(ctx: ScenarioState) -> None:
+    assert ctx.extra["verificacao"].status is EmailCheckStatus.UNKNOWN
 
 
 @then(parsers.parse("cada fake registrou exatamente {n:d} chamada"))
-def _then_14(n: int) -> None:
-    raise NotImplementedError("F0-36: cada fake registrou exatamente {n:d} chamada")
+def _then_14(ctx: ScenarioState, n: int) -> None:
+    busca, matcher, verificador = ctx.extra["fakes"]
+    assert (len(busca.calls), len(matcher.calls), len(verificador.calls)) == (n, n, n)
 
 
 @given(parsers.parse('uma cobrança aberta do provedor "{provedor}" para a operação "{operacao}"'))
