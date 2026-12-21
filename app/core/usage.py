@@ -4,6 +4,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+_MAX_METADATA_STR = 256
+
 
 @dataclass
 class Charge:
@@ -23,6 +25,14 @@ class Charge:
         actual_cost_usd: Decimal | None = None,
         metadata: dict[str, str | int | float | bool] | None = None,
     ) -> None:
+        if units is not None and units < 0:
+            raise ValueError("units não pode ser negativo")
+        if actual_cost_usd is not None and (not actual_cost_usd.is_finite() or actual_cost_usd < 0):
+            raise ValueError("actual_cost_usd deve ser finito e não negativo")
+        if metadata and any(
+            isinstance(v, str) and len(v) > _MAX_METADATA_STR for v in metadata.values()
+        ):
+            raise ValueError(f"valor de metadata excede {_MAX_METADATA_STR} caracteres")
         if units is not None:
             self.actual_units = units
         if actual_cost_usd is not None:

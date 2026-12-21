@@ -29,3 +29,12 @@ def test_sha256_hex_str_and_bytes() -> None:
     digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert sha256_hex("abc") == digest
     assert sha256_hex(b"abc") == digest
+
+
+def test_value_hash_lone_surrogate_hides_value() -> None:
+    value = "ab\ud800cd"
+    with pytest.raises(ValueError, match="UTF-8") as exc:
+        value_hash(value, b"p")
+    assert "ab" not in str(exc.value)
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__ is True

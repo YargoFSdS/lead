@@ -24,7 +24,7 @@ async def test_system_sleep() -> None:
 
 
 def test_frozen_exige_fuso() -> None:
-    with pytest.raises(ValueError, match=r"tzinfo|negativo"):
+    with pytest.raises(ValueError, match="tzinfo"):
         FrozenClock(datetime(2026, 1, 1))  # noqa: DTZ001
 
 
@@ -36,11 +36,17 @@ def test_advance_equivalentes() -> None:
     assert a.monotonic() == b.monotonic() == 60.0
 
 
+def test_set_exige_fuso() -> None:
+    c = FrozenClock(START)
+    with pytest.raises(ValueError, match="tzinfo"):
+        c.set(datetime(2026, 1, 2))  # noqa: DTZ001
+
+
 def test_advance_negativo() -> None:
     c = FrozenClock(START)
-    with pytest.raises(ValueError, match=r"tzinfo|negativo"):
+    with pytest.raises(ValueError, match="negativo"):
         c.advance(-1)
-    with pytest.raises(ValueError, match=r"tzinfo|negativo"):
+    with pytest.raises(ValueError, match="negativo"):
         c.advance(timedelta(seconds=-1))
 
 
