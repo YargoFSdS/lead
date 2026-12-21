@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any
+
 from pytest_bdd import given, parsers, scenarios, then, when
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.clock import FrozenClock
+from app.domain.enums import ImportKind
+from app.repositories import imports as imports_repo
+from app.repositories.models import ImportRow
+from tests.acceptance.conftest import ScenarioState
 
 scenarios("f0/repositorios.feature")
 
@@ -413,26 +426,56 @@ def _then_62() -> None:
     raise NotImplementedError("F0-31: a criação devolve o job original")
 
 
+_FILE_SHA = hashlib.sha256(b"arquivo do cenario").hexdigest()
+
+
+def _create_import(
+    run: Callable[..., Any], session: AsyncSession, kind: str, now: datetime
+) -> tuple[Any, bool]:
+    return run(
+        imports_repo.create_import(
+            session, kind=ImportKind(kind), filename="arquivo.csv", sha256=_FILE_SHA, now=now
+        )
+    )
+
+
 @given(parsers.parse("uma importação {kind} criada para um arquivo"))
-def _given_63(kind: str) -> None:
-    raise NotImplementedError("F0-23: uma importação {kind} criada para um arquivo")
+def _given_63(
+    kind: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.import_id, _ = _create_import(run, db_session, kind, clock.now())
 
 
 @when(parsers.parse("outra importação {kind} é criada para o mesmo arquivo"))
-def _when_64(kind: str) -> None:
-    raise NotImplementedError("F0-23: outra importação {kind} é criada para o mesmo arquivo")
+def _when_64(
+    kind: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    ctx.result = _create_import(run, db_session, kind, clock.now())
+
+
+def _count_imports(run: Callable[..., Any], session: AsyncSession) -> int:
+    stmt = select(func.count()).select_from(ImportRow).where(ImportRow.sha256 == _FILE_SHA)
+    return int(run(session.scalar(stmt)) or 0)
 
 
 @then(parsers.parse("existe {n:d} importação para esse arquivo"))
-def _then_65(n: int) -> None:
-    raise NotImplementedError("F0-23: existe {n:d} importação para esse arquivo")
+def _then_65(n: int, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    assert _count_imports(run, db_session) == n
 
 
 @then(parsers.parse("existem {n:d} importações para esse arquivo"))
-def _then_66(n: int) -> None:
-    raise NotImplementedError("F0-23: existem {n:d} importações para esse arquivo")
+def _then_66(n: int, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    assert _count_imports(run, db_session) == n
 
 
 @then(parsers.parse("a criação devolve a importação original"))
-def _then_67() -> None:
-    raise NotImplementedError("F0-23: a criação devolve a importação original")
+def _then_67(ctx: ScenarioState) -> None:
+    assert ctx.result == (ctx.import_id, False)
