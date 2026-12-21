@@ -10,3 +10,4 @@ htmlcov/
 tests/golden/
 /data/
 *.csv.gz
+data/

@@ -1,0 +1,97 @@
+[project]
+name = "lead-intelligence-br"
+version = "0.1.0"
+description = "Enriquecimento e validação de dados empresariais brasileiros"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "python-multipart>=0.0.20,<0.1",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    "sqlalchemy[asyncio]>=2.0.36,<3",
+    "asyncpg>=0.30,<1",
+    "alembic>=1.14,<2",
+    "httpx>=0.27,<1",
+    "selectolax>=0.3.27,<2",
+    "dnspython>=2.7,<3",
+    "email-validator>=2.2,<3",
+    "phonenumbers>=8.13,<10",
+    "polars>=1.20,<3",
+    "tldextract>=5.3,<6",
+    "idna>=3.7,<4",
+    "openai>=3,<4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=1.0,<2",
+    "pytest-bdd>=8.1,<10",
+    "respx>=0.22,<1",
+    "pytest-socket>=0.8,<1",
+    "pytest-cov>=6,<8",
+    "hypothesis>=6.120,<7",
+    "ruff>=0.9,<1",
+    "mypy>=1.14,<3",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["migrations/versions", "*.md"]  # Ruff recente formata blocos Python de Markdown; docs não são código
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "ASYNC", "S", "PT", "DTZ", "T20", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # textos em português usam caracteres que o Ruff considera ambíguos
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S311"]
+"app/cli.py" = ["T20"]
+"app/providers/fakes.py" = ["S311"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["app"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--strict-markers --strict-config --disable-socket --allow-unix-socket"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+bdd_features_base_dir = "tests/acceptance"
+markers = [
+    "f0: Fase 0",
+    "t1: trilha 1 (ingestão)",
+    "t2: trilha 2 (Receita)",
+    "t3: trilha 3 (domínio)",
+    "t4: trilha 4 (crawler e extração)",
+    "t5: trilha 5 (classificação e score)",
+    "t6: trilha 6 (validação)",
+    "t7: trilha 7 (worker e orçamento)",
+    "t8: trilha 8 (API, exportação e supressão)",
+    "seguranca: cenário de segurança",
+    "privacidade: cenário de privacidade",
+    "custo: cenário de controle de custo",
+    "lento: exige Postgres",
+    "pendente: cenário escrito cuja implementação está em outra trilha",
+    "db: usa o Postgres de teste (aplicado automaticamente)",
+]
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+
+[tool.coverage.report]
+exclude_also = ["raise NotImplementedError", "if TYPE_CHECKING:", "\\.\\.\\."]
