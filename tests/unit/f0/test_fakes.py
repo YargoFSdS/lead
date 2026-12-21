@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import ProviderTemporaryError
+from app.core.clock import FrozenClock
+from app.core.errors import BudgetExceededError, ProviderTemporaryError, TariffNotFoundError
+from app.core.tariffs import load_tariffs
+from app.core.usage import Charge, report_usage
 from app.domain.enums import (
     ContactType,
     Department,
@@ -36,6 +40,7 @@ from app.domain.models import (
     StepResult,
 )
 from app.providers.fakes import (
+    FakeBudgetGate,
     FakeCompanyMatcher,
     FakeContactClassifier,
     FakeDnsResolver,
@@ -433,3 +438,131 @@ async def test_step_handler_global_result_overrides_default() -> None:
     res = StepResult(outcome=StepOutcome.SKIPPED, next_step=Step.VALIDATE_FREE)
     fake.set_result(res)
     assert await fake.handle(_ctx(step=Step.CONTACTS)) == res
+
+
+def _gate(limit: Decimal | None = None) -> FakeBudgetGate:
+    return FakeBudgetGate(
+        load_tariffs(), FrozenClock(datetime(2027, 1, 1, tzinfo=UTC)), limit_usd=limit
+    )
+
+
+async def test_budget_normal_exit_settles() -> None:
+    gate = _gate()
+    async with gate.charge(job_id=uuid4(), provider="brave", operation="search", units=2) as ch:
+        assert not ch.settled
+    assert ch.settled
+    assert gate.spent_usd == Decimal("0.010000")
+    assert gate.charges == [ch]
+    assert ch.actual_units == 2
+    assert ch.actual_cost_usd == Decimal("0.010000")
+
+
+async def test_budget_exception_without_report_releases() -> None:
+    gate = _gate()
+    with pytest.raises(ProviderTemporaryError):
+        async with gate.charge(job_id=None, provider="brave", operation="search") as ch:
+            raise ProviderTemporaryError("x")
+    assert ch.settled
+    assert ch.actual_units == 0
+    assert ch.actual_cost_usd == Decimal(0)
+    assert gate.spent_usd == Decimal(0)
+    assert gate.charges == [ch]
+
+
+async def test_budget_exception_with_report_settles() -> None:
+    gate = _gate()
+
+    async def body() -> Charge:
+        async with gate.charge(job_id=None, provider="brave", operation="search") as c:
+            report_usage(units=1)
+            ch_box.append(c)
+            raise ProviderTemporaryError("x")
+
+    ch_box: list[Charge] = []
+    with pytest.raises(ProviderTemporaryError):
+        await body()
+    ch = ch_box[0]
+    assert gate.spent_usd == Decimal("0.005000")
+    assert ch.settled
+
+
+async def test_budget_limit_denies_before_body() -> None:
+    gate = _gate(Decimal("0.004"))
+    ran = False
+    with pytest.raises(BudgetExceededError):
+        async with gate.charge(job_id=None, provider="brave", operation="search", units=1):
+            ran = True
+    assert not ran
+    assert gate.denied == [("brave", "search", 1)]
+    assert gate.charges == []
+
+
+async def test_budget_limit_accumulates_spent() -> None:
+    gate = _gate(Decimal("0.005"))
+    async with gate.charge(job_id=None, provider="brave", operation="search"):
+        pass
+    with pytest.raises(BudgetExceededError):
+        async with gate.charge(job_id=None, provider="brave", operation="search"):
+            pass
+    assert await gate.remaining(uuid4()) == Decimal("0")
+
+
+async def test_budget_zero_cost_never_denied() -> None:
+    gate = _gate(Decimal(0))
+    async with gate.charge(job_id=None, provider="fake", operation="search", units=5) as ch:
+        pass
+    assert ch.settled
+    assert gate.denied == []
+    assert gate.spent_usd == Decimal(0)
+
+
+async def test_budget_report_usage_reaches_charge() -> None:
+    gate = _gate()
+    async with gate.charge(job_id=None, provider="brave", operation="search") as ch:
+        report_usage(actual_cost_usd=Decimal("0.02"), metadata={"outcome": "ok"})
+    assert ch.reported
+    assert ch.metadata == {"outcome": "ok"}
+    assert gate.spent_usd == Decimal("0.02")
+
+
+async def test_budget_report_usage_zero_units_costs_zero() -> None:
+    gate = _gate()
+    async with gate.charge(job_id=None, provider="brave", operation="search", units=3) as ch:
+        report_usage(units=0)
+    assert ch.actual_cost_usd == Decimal(0)
+    assert gate.spent_usd == Decimal(0)
+
+
+async def test_budget_report_after_exit_raises() -> None:
+    gate = _gate()
+    async with gate.charge(job_id=None, provider="brave", operation="search") as ch:
+        pass
+    with pytest.raises(RuntimeError):
+        ch.report(units=1)
+
+
+async def test_budget_units_zero_is_value_error() -> None:
+    gate = _gate()
+    with pytest.raises(ValueError, match="units"):
+        async with gate.charge(job_id=None, provider="brave", operation="search", units=0):
+            pass
+
+
+async def test_budget_unknown_tariff() -> None:
+    gate = _gate()
+    with pytest.raises(TariffNotFoundError):
+        async with gate.charge(job_id=None, provider="nope", operation="search"):
+            pass
+
+
+async def test_budget_remaining_unlimited_set_limit_and_reset() -> None:
+    gate = _gate()
+    assert await gate.remaining(uuid4()) == Decimal("Infinity")
+    gate.set_limit(Decimal("1"))
+    async with gate.charge(job_id=None, provider="brave", operation="search"):
+        pass
+    assert await gate.remaining(uuid4()) == Decimal("0.995000")
+    gate.reset()
+    assert gate.charges == []
+    assert gate.spent_usd == Decimal(0)
+    assert await gate.remaining(uuid4()) == Decimal("Infinity")

@@ -6,11 +6,16 @@ from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
-from typing import Literal
+from decimal import Decimal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import Clock, SystemClock
+from app.core.errors import BudgetExceededError
+from app.core.tariffs import Tariffs
+from app.core.usage import Charge, current_charge
 from app.domain.enums import (
     ContactType,
     Department,
@@ -41,6 +46,9 @@ from app.domain.models import (
     StepResult,
 )
 from app.domain.pipeline import DEFAULT_NEXT
+
+if TYPE_CHECKING:
+    from app.domain import ports
 
 _EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
@@ -464,3 +472,81 @@ class FakeStepHandler:
         if ctx.company_id in self._results:
             return self._results[ctx.company_id]
         return self._global_result or self._default
+
+
+class FakeBudgetGate:
+    """Segue §5.4.8 em memória: não grava `provider_usage` nem conhece status de job."""
+
+    def __init__(self, tariffs: Tariffs, clock: Clock, *, limit_usd: Decimal | None = None) -> None:
+        self._tariffs = tariffs
+        self._clock = clock
+        self._limit = limit_usd
+        self._init_state()
+
+    def _init_state(self) -> None:
+        self.charges: list[Charge] = []
+        self.denied: list[tuple[str, str, int]] = []
+        self.spent_usd: Decimal = Decimal(0)
+
+    def set_limit(self, limit_usd: Decimal | None) -> None:
+        self._limit = limit_usd
+
+    def reset(self) -> None:
+        self._limit = None
+        self._init_state()
+
+    @asynccontextmanager
+    async def charge(
+        self, *, job_id: UUID | None, provider: str, operation: str, units: int = 1
+    ) -> AsyncIterator[Charge]:
+        if units < 1:
+            raise ValueError("units deve ser >= 1")
+        today = self._clock.now().date()
+        estimated = self._tariffs.cost(provider, operation, units, today)
+        if estimated > 0 and self._limit is not None and self.spent_usd + estimated > self._limit:
+            self.denied.append((provider, operation, units))
+            raise BudgetExceededError("sem saldo no orçamento")
+        charge = Charge(provider, operation, units, estimated)
+        self.charges.append(charge)
+        token = current_charge.set(charge)
+        settle = False
+        try:
+            yield charge
+            settle = True
+        except BaseException:
+            settle = charge.reported
+            raise
+        finally:
+            current_charge.reset(token)
+            charge.settled = True
+            if settle:
+                real_units = charge.actual_units if charge.actual_units is not None else units
+                real_cost = (
+                    charge.actual_cost_usd
+                    if charge.actual_cost_usd is not None
+                    else self._tariffs.cost(provider, operation, real_units, today)
+                )
+            else:
+                real_units, real_cost = 0, Decimal(0)
+            charge.actual_units = real_units
+            charge.actual_cost_usd = real_cost
+            self.spent_usd += real_cost
+
+    async def remaining(self, job_id: UUID) -> Decimal:
+        if self._limit is None:
+            return Decimal("Infinity")
+        return self._limit - self.spent_usd
+
+
+if TYPE_CHECKING:
+    _search: ports.SearchProvider = FakeSearchProvider()
+    _matcher: ports.CompanyMatcher = FakeCompanyMatcher()
+    _email: ports.EmailVerifier = FakeEmailVerifier()
+    _fetcher: ports.PageFetcher = FakePageFetcher()
+    _dns: ports.DnsResolver = FakeDnsResolver()
+    _classifier: ports.ContactClassifier = FakeContactClassifier()
+    _suppression: ports.SuppressionChecker = FakeSuppressionChecker()
+    _budget: ports.BudgetGate = FakeBudgetGate(Tariffs([]), SystemClock())
+    _rate_limits: ports.RateLimits = FakeRateLimits()
+    _review: ports.ReviewApplier = FakeReviewApplier()
+    _handler: ports.StepHandler = FakeStepHandler(Step.REGISTRY)
