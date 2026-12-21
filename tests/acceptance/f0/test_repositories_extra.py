@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -4326,13 +4327,18 @@ def test_a6_html_codificado_com_valor_vira_so_suprimido(
 def test_b2_evidencia_de_outro_valor_parecido_fica_intacta(
     db_session: AsyncSession, run: Callable[..., Any]
 ) -> None:
+    """Detecção larga (revisão final 4, N3): o valor como substring é trocado; o resto, não."""
     s = db_session
     did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
     mine = _add_with_url(run, s, did, "fale com ana@x.com", "https://x.example/a")
-    similar = [
+    superset = [
         _add_with_url(run, s, did, "fale com mariana@x.com", "https://x.example/b"),
         _add_with_url(run, s, did, "fale com ana@x.com.br", "https://x.example/c"),
+    ]
+    similar = [
         _add_with_url(run, s, did, "CEP 01198-765 nº 4321", "https://x.example/d"),
+        _add_with_url(run, s, did, "fale com bia@x.com", "https://x.example/e"),
+        _add_with_url(run, s, did, "fale com ana@y.com", "https://x.example/f"),
     ]
     before = {
         i: (r.excerpt, r.source_url, r.content_hash)
@@ -4346,9 +4352,10 @@ def test_b2_evidencia_de_outro_valor_parecido_fica_intacta(
         r = _evidence_row(run, s, i)
         assert r is not None
         assert (r.excerpt, r.source_url, r.content_hash) == before[i]
-    row = _evidence_row(run, s, mine)
-    assert row is not None
-    assert row.excerpt == REDACTED_TEXT
+    for i in (mine, *superset):
+        row = _evidence_row(run, s, i)
+        assert row is None or row.excerpt == REDACTED_TEXT  # fundida na primeira (D9) ou trocada
+    assert not [r for r in _domain_evidence(run, s, did) if "ana@x.com" in r.excerpt]
 
 
 def test_b2_telefone_nao_casa_cep(db_session: AsyncSession, run: Callable[..., Any]) -> None:
@@ -4361,32 +4368,22 @@ def test_b2_telefone_nao_casa_cep(db_session: AsyncSession, run: Callable[..., A
     assert row.excerpt == "CEP 01198-765 nº 4321"
 
 
-def test_a4_valor_suprimido_nao_volta_a_entrar_em_evidence(
+def test_a4_upsert_de_valor_suprimido_devolve_none_sem_tocar_a_evidencia(
     db_session: AsyncSession, run: Callable[..., Any]
 ) -> None:
+    # revisão final 4: `upsert_contact` não escreve evidência; a reentrada do valor em evidência
+    # é contrato da T4 (consultar a supressão antes de `add_evidence`)
     s = db_session
     did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
     _suppress(run, s, _ANA)
     ev = _add_with_url(run, s, did, f"recrawl: {_ANA}", f"mailto:{_ANA}")
+    before = _evidence_row(run, s, ev)
+    assert before is not None
+    snapshot = (before.excerpt, before.source_url, before.content_hash)
     assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=ev)) is None
     row = _evidence_row(run, s, ev)
     assert row is not None
-    assert (row.excerpt, row.source_url) == (REDACTED_TEXT, _REDACTED_URL)
-    assert row.content_hash == _expected_hash(row)
-
-
-def test_a4_valor_suprimido_funde_na_evidencia_ja_suprimida(
-    db_session: AsyncSession, run: Callable[..., Any]
-) -> None:
-    s = db_session
-    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
-    _suppress(run, s, _ANA)
-    first = _add_with_url(run, s, did, f"um: {_ANA}")
-    assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=first)) is None
-    second = _add_with_url(run, s, did, f"dois: {_ANA}")
-    assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=second)) is None
-    rows = _domain_evidence(run, s, did)
-    assert [r.excerpt for r in rows] == [REDACTED_TEXT]
+    assert (row.excerpt, row.source_url, row.content_hash) == snapshot
 
 
 def test_a3_c1_escritor_com_evidencia_e_supressao_nao_se_travam(
@@ -4754,7 +4751,8 @@ def test_b5_cancelamento_do_worker_devolve_o_item_e_propaga(
 
     assert run(go()) is True
     (item,) = _items(run, db_session, job_id)
-    assert (item.status, item.attempt_count, item.locked_until) == (JobItemStatus.PENDING, 0, None)
+    # o handler já tinha começado: a tentativa não é devolvida (revisão final 4, N7)
+    assert (item.status, item.attempt_count, item.locked_until) == (JobItemStatus.PENDING, 1, None)
 
 
 def test_budget_exceeded_com_job_cancelado_no_meio_nao_estaciona_itens_pagos(
@@ -4782,3 +4780,171 @@ def test_budget_exceeded_com_job_cancelado_no_meio_nao_estaciona_itens_pagos(
     assert run(run_until_idle(deps, handlers)) == 1
     statuses = sorted(i.status.value for i in _items(run, db_session, job_id))
     assert statuses == ["CANCELLED", "CANCELLED"]
+
+
+# ---------- revisão final 4: upsert sem escrita de evidência, custo limitado ----------
+
+
+def test_n1_upsert_suprimido_nao_apaga_a_evidencia_que_o_proximo_contato_usa(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    did = run(domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+    _suppress(run, s, _ANA)
+    page = f"Fale: {_ANA} / {_BIA}"
+    ev = _add_with_url(run, s, did, page)
+    assert _upsert(run, s, _site_contact(did, _ANA, evidence_id=ev)) is None
+    row = _evidence_row(run, s, ev)
+    assert row is not None
+    assert row.excerpt == page  # nada foi escrito: a FK do contato seguinte continua válida
+    bia = _upsert(run, s, _site_contact(did, _BIA, evidence_id=ev))
+    assert bia is not None
+    assert _contact_row(run, s, bia).evidence_id == ev
+
+
+def test_n6_upsert_suprimido_nao_mexe_em_evidencia_de_outro_dominio(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    s = db_session
+    d1 = run(domains_repo.get_or_create_domain(s, "um.example.com.br")).id
+    d2 = run(domains_repo.get_or_create_domain(s, "dois.example.com.br")).id
+    alheia = _add_with_url(run, s, d2, "CNPJ 11.222.333/0001-81 Razão Social X Ltda")
+    before = _evidence_row(run, s, alheia)
+    assert before is not None
+    snapshot = (before.excerpt, before.source_url, before.content_hash)
+    _suppress(run, s, _ANA)
+    assert _upsert(run, s, _site_contact(d1, _ANA, evidence_id=alheia)) is None
+    row = _evidence_row(run, s, alheia)
+    assert row is not None
+    assert (row.excerpt, row.source_url, row.content_hash) == snapshot
+
+
+def test_n2_upsert_suprimido_nao_segura_a_evidencia_que_outra_supressao_precisa(
+    committed_session_factory: Any, run: Callable[..., Any]
+) -> None:
+    f = committed_session_factory
+    page = f"Fale: {_ANA} / {_BIA}"
+
+    async def _setup() -> tuple[uuid.UUID, uuid.UUID]:
+        async with f() as s:
+            did = (await domains_repo.get_or_create_domain(s, "exemplo.com.br")).id
+            ev = await evidence_repo.add_evidence(s, _evidence_with_url(did, page), now=TEST_NOW)
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, _BIA, evidence_id=ev), pepper=PEPPER, now=TEST_NOW
+            )
+            await s.commit()
+        await _suppress_commit(f, _ANA)
+        return did, ev
+
+    did, ev = run(_setup())
+    order: list[str] = []
+
+    async def crawler() -> None:
+        async with f() as s:
+            await contacts_repo.upsert_contact(
+                s, _site_contact(did, _ANA, evidence_id=ev), pepper=PEPPER, now=TEST_NOW
+            )
+            await asyncio.sleep(0.8)  # a transação do crawler segue aberta
+            order.append("crawler")
+            await s.commit()
+
+    async def suppressor() -> None:
+        await asyncio.sleep(0.2)
+        await _suppress_commit(f, _BIA)
+        order.append("supressao")
+
+    async def _go() -> list[Any]:
+        return await asyncio.gather(crawler(), suppressor(), return_exceptions=True)
+
+    assert run(_go()) == [None, None]
+    assert order == ["supressao", "crawler"]  # a supressão não esperou o crawler
+
+
+def test_n4_add_evidence_recusa_source_url_acima_de_2048(run: Callable[..., Any]) -> None:
+    session: Any = None  # a recusa vem antes de qualquer SQL
+    data = replace(
+        _evidence_at(uuid.uuid4(), None, TEST_NOW), source_url="https://x.example/" + "a" * 2031
+    )
+    assert len(data.source_url) == 2049
+    with pytest.raises(ValueError, match="source_url acima de 2048") as exc:
+        run(evidence_repo.add_evidence(session, data, now=TEST_NOW))
+    assert "aaaa" not in str(exc.value)
+
+
+def test_n4_add_evidence_aceita_source_url_de_2048(
+    db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    did = run(domains_repo.get_or_create_domain(db_session, "exemplo.com.br")).id
+    url = "https://x.example/" + "a" * 2030
+    assert len(url) == 2048
+    assert _add_with_url(run, db_session, did, "trecho", url)
+
+
+def test_n7_cancelamentos_no_meio_do_handler_esgotam_as_tentativas(
+    deps: Deps,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    job_id, _, _ = _worker_job(run, db_session, cnpj_factory, 1)
+    started = asyncio.Event()
+
+    class Parado(FakeStepHandler):
+        async def handle(self, ctx: Any) -> StepResult:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("inalcançável")
+
+    handlers[Step.REGISTRY] = Parado(Step.REGISTRY)
+
+    async def cycle() -> bool:
+        started.clear()
+        task = asyncio.ensure_future(run_until_idle(deps, handlers))
+        waiter = asyncio.ensure_future(started.wait())
+        await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        waiter.cancel()
+        if task.done():
+            await task
+            return False
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return True
+
+    seen = []
+    for _ in range(4):
+        cancelled = run(cycle())
+        (item,) = _items(run, db_session, job_id)
+        seen.append((cancelled, item.status, item.attempt_count, item.error_code))
+    assert seen == [
+        (True, JobItemStatus.PENDING, 1, None),
+        (True, JobItemStatus.PENDING, 2, None),
+        (True, JobItemStatus.FAILED, 3, "WORKER_MAX_ATTEMPTS_EXCEEDED"),
+        (False, JobItemStatus.FAILED, 3, "WORKER_MAX_ATTEMPTS_EXCEEDED"),
+    ]
+
+
+def test_n8_options_invalidas_falham_o_job_inteiro_numa_chamada(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    s = db_session
+    ruim, import_id, _ = _worker_job(run, s, cnpj_factory, 0)
+    rows = [_up(import_id, cnpj_factory.numeric()) for _ in range(1500)]
+    for chunk in (rows[:750], rows[750:]):
+        run(companies_repo.bulk_upsert_companies(s, chunk, now=TEST_NOW))
+    ids = list(run(s.scalars(select(CompanyRow.id).where(CompanyRow.import_id == import_id))))
+    bom, _, bom_ids = _worker_job(run, s, cnpj_factory, 1)
+    for job_id, company_ids in ((ruim, ids), (bom, bom_ids)):
+        run(jobs_repo.set_job_status(s, job_id, JobStatus.RUNNING, now=TEST_NOW))
+        run(items_repo.enqueue_items(s, job_id, company_ids, Step.REGISTRY, now=TEST_NOW))
+    run(s.execute(update(JobRow).where(JobRow.id == ruim).values(options={"bogus": 1})))
+    run(s.flush())
+    t0 = time.perf_counter()
+    claimed = run(items_repo.claim_items(s, now=TEST_NOW, limit=1))
+    assert time.perf_counter() - t0 < 1.0
+    assert [c.job_id for c in claimed] == [bom]
+    rows_ruins = _items(run, s, ruim)
+    assert len(rows_ruins) == 1500
+    assert {(i.status, i.error_code) for i in rows_ruins} == {(JobItemStatus.FAILED, "UNEXPECTED")}
+    assert _get_job(run, s, ruim).counters.get("worker.job_errors") == 1

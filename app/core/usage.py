@@ -8,6 +8,7 @@ from decimal import Decimal
 from app.core.logging import mask_text
 
 _MAX_METADATA_STR = 64
+_MAX_METADATA_INT = 10**9  # um telefone ou CPF cabe em `int` e passaria como "consumo"
 _ALLOWED_METADATA_KEYS = frozenset(
     {
         "model",
@@ -38,7 +39,7 @@ def _validate_metadata(metadata: dict[str, MetadataValue]) -> None:
         elif isinstance(value, Decimal):
             if not value.is_finite():
                 raise ValueError(f"valor de metadata não finito: {key}")
-        elif not isinstance(value, int):
+        elif not isinstance(value, int) or abs(value) >= _MAX_METADATA_INT:
             raise ValueError(f"valor de metadata inválido: {key}")
 
 

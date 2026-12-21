@@ -34,11 +34,20 @@ from app.repositories.types import SuppressionOutcome
 REDACTED = "[suprimido]"
 REDACTED_URL = "about:suprimido"  # `source_url` é `Text NOT NULL` sem CHECK: qualquer texto serve
 _FOLD_ROUNDS = 16
-_INVISIBLE = re.compile("[\u034f\u180b-\u180d\ufe00-\ufe0f\U000e0100-\U000e01ef]")
-_AT_WORD = re.compile(r"[\[(<{]\s{0,3}(?:at|arroba)\s{0,3}[\])>}]|\s+(?:at|arroba)(?=\s)", re.I)
-_DOT_WORD = re.compile(r"[\[(<{]\s{0,3}(?:dot|ponto)\s{0,3}[\])>}]|\s+(?:dot|ponto)(?=\s)", re.I)
-_SEP = r"[\W_]{0,6}"  # separador: nem dígito nem letra; limitado, sem aninhar quantificadores
-_GAP = r"\s{0,3}"
+_INVISIBLE = re.compile(
+    "[\u034f\u115f\u1160\u180b-\u180d\u2800\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+_WS = re.compile(r"\s+")
+_TAG = re.compile(r"<[^>]{0,200}>")
+# `\s{1,3}` e não `\s+`: depois de colapsar os espaços só sobra um, e o limite evita custo
+# quadrático em texto de espaços (revisão final 4, N4)
+_AT_WORD = re.compile(r"[\[(<{]\s{0,3}(?:at|arroba)\s{0,3}[\])>}]|\s{1,3}(?:at|arroba)(?=\s)", re.I)
+_DOT_WORD = re.compile(
+    r"[\[(<{]\s{0,3}(?:dot|ponto)\s{0,3}[\])>}]|\s{1,3}(?:dot|ponto)(?=\s)", re.I
+)
+# no máximo 2 separadores entre dois dígitos do telefone (revisão final 4, N5)
+_SEP = r"[\s().\-/_\u2010-\u2015\u2212]{0,2}"
 _PHONE_PREFIX = (
     r"(?:0{0,2}\+?" + _SEP + r"55" + _SEP + r")?(?:0" + _SEP + r"(?:xx|\d{2})?" + _SEP + r")?"
 )
@@ -47,7 +56,7 @@ _PHONE_PREFIX = (
 def _plain_char(c: str) -> str:
     """Sem `Cf` (invisíveis), dígitos de qualquer escrita em ASCII e o ponto ideográfico em `.`."""
     category = unicodedata.category(c)
-    if category == "Cf":
+    if category == "Cf" or (category == "Cc" and not c.isspace()):
         return ""
     if category == "Nd":
         return str(unicodedata.digit(c))
@@ -62,8 +71,9 @@ def _fold(text: str) -> str | None:
     """
     for _ in range(_FOLD_ROUNDS):
         new = urllib.parse.unquote(html.unescape(unicodedata.normalize("NFKC", text)))
-        new = "".join(map(_plain_char, new))
-        new = _DOT_WORD.sub(".", _AT_WORD.sub("@", _INVISIBLE.sub("", new)))
+        new = _CONTROL.sub("", new) if new.isascii() else "".join(map(_plain_char, new))
+        new = _WS.sub(" ", _INVISIBLE.sub("", new))
+        new = _DOT_WORD.sub(".", _AT_WORD.sub("@", new))
         if new == text:
             return text
         text = new
@@ -71,49 +81,68 @@ def _fold(text: str) -> str | None:
 
 
 def _email_pattern(normalized_value: str) -> re.Pattern[str]:
+    """Sem fronteiras de palavra: o valor como substring do texto já normalizado (N3).
+
+    Errar para mais é aceitável, porque o trecho inteiro é trocado; errar para menos deixaria o
+    e-mail na base. `\\s?` ao redor de `@` e `.` (os espaços já foram colapsados) e `=40` como `@`.
+    """
     local, _, domain = normalized_value.rpartition("@")
+    dot = r"\s?\.\s?"
 
     def labels(part: str) -> str:
-        return (_GAP + r"\." + _GAP).join(re.escape(label) for label in part.split("."))
+        return dot.join(re.escape(label) for label in part.split("."))
 
-    body = labels(local) + _GAP + "@" + _GAP + labels(domain)
-    return re.compile(
-        r"(?<![A-Za-z0-9._%+-])" + body + r"(?![A-Za-z0-9-])(?!\.[A-Za-z])", re.IGNORECASE
-    )
+    return re.compile(labels(local) + r"\s?(?:@|=40)\s?" + labels(domain), re.IGNORECASE)
 
 
-def _phone_patterns(normalized_value: str) -> list[re.Pattern[str]]:
-    """Padrões do telefone com DDD (e prefixos opcionais) e só o número local."""
+def _phone_patterns(normalized_value: str, *, local: bool) -> list[re.Pattern[str]]:
+    """Padrões do telefone com DDD (e prefixos opcionais) e, se `local`, só o número local."""
     full = re.sub(r"\D", "", normalized_value)
     national = full[2:] if full.startswith("55") and len(full) > 10 else full
     patterns = [re.compile(r"(?<!\d)" + _PHONE_PREFIX + _SEP.join(national) + r"(?!\d)")]
-    if len(national) > 8:
+    if local and len(national) > 8:
         patterns.append(re.compile(r"(?<!\d)" + _SEP.join(national[2:]) + r"(?!\d)"))
     return patterns
 
 
-def value_patterns(contact_type: ContactType, normalized_value: str) -> list[re.Pattern[str]]:
-    """Padrões do valor; valor degenerado (que geraria padrão com backtracking) é recusado."""
+def value_patterns(
+    contact_type: ContactType, normalized_value: str, *, local: bool = False
+) -> list[re.Pattern[str]]:
+    """Padrões do valor; valor degenerado (que geraria padrão com backtracking) é recusado.
+
+    `local` acrescenta o telefone sem DDD, só para evidência ligada ao contato apagado: varrer
+    evidência não ligada com ele casaria datas, preços e códigos (revisão final 4, N5).
+    """
     _validate_value(contact_type, normalized_value)
     if contact_type == ContactType.EMAIL:
         return [_email_pattern(normalized_value)]
-    return _phone_patterns(normalized_value)
+    return _phone_patterns(normalized_value, local=local)
+
+
+def _squash(text: str) -> str:
+    """Sem tags HTML e com os espaços colapsados, para o valor partido por marcação (N3)."""
+    return _WS.sub(" ", _TAG.sub("", text))
 
 
 def _hit(patterns: list[re.Pattern[str]], text: str) -> bool:
     """O valor aparece no texto, literal ou disfarçado; fold instável conta como aparece."""
-    if any(p.search(text) for p in patterns):
-        return True
     folded = _fold(text)
-    return folded is None or any(p.search(folded) for p in patterns)
+    if folded is None:
+        return True
+    return any(
+        p.search(t) for t in (text, _squash(text), folded, _squash(folded)) for p in patterns
+    )
 
 
-def redact_excerpt(contact_type: ContactType, normalized_value: str, excerpt: str) -> str:
+def redact_excerpt(
+    contact_type: ContactType, normalized_value: str, excerpt: str, *, local: bool = True
+) -> str:
     """`[suprimido]` se o trecho contém o valor (literal ou disfarçado), senão o trecho intacto.
 
     Nunca devolve texto decodificado nem parcial: trecho com o valor é substituído por inteiro.
+    `local=False` (evidência não ligada) não usa o telefone sem DDD.
     """
-    if _hit(value_patterns(contact_type, normalized_value), excerpt):
+    if _hit(value_patterns(contact_type, normalized_value, local=local), excerpt):
         return REDACTED
     return excerpt
 
@@ -292,6 +321,7 @@ async def add_suppression(
     checks_deleted = len(checks.all())
 
     patterns = value_patterns(contact_type, normalized_value)
+    linked_patterns = value_patterns(contact_type, normalized_value, local=True)
     candidates = await _lock_candidates(session, evidence_ids, company_ids, domain_ids)
     evidence_deleted = 0
     evidence_redacted = 0
@@ -301,7 +331,9 @@ async def add_suppression(
             await session.execute(delete(EvidenceRow).where(EvidenceRow.id == evidence.id))
             evidence_deleted += 1
             continue
-        outcome = await scrub_evidence(session, evidence, patterns, force=linked)
+        outcome = await scrub_evidence(
+            session, evidence, linked_patterns if linked else patterns, force=linked
+        )
         evidence_deleted += outcome == "deleted"
         evidence_redacted += outcome == "redacted"
 

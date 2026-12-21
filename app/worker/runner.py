@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.core.errors import AppError, BudgetExceededError
 from app.core.logging import get_logger
-from app.domain.constants import PAID_STEPS, SEED_PAGE_SIZE
+from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS, PAID_STEPS, SEED_PAGE_SIZE
 from app.domain.deps import Deps
 from app.domain.enums import JobItemStatus, JobStatus, Step, StepOutcome
 from app.domain.models import StepContext, StepResult
@@ -124,17 +124,27 @@ async def _return_if_stale(deps: Deps, item: ClaimedItem) -> bool:
 
 
 async def _give_back(deps: Deps, item: ClaimedItem) -> None:
-    """Worker cancelado com o item em mãos: devolve a fila sem gastar tentativa."""
+    """Worker cancelado com o handler em andamento: devolve o item à fila **sem** reembolso.
+
+    O handler já começou, então a tentativa conta (senão um item que sempre é cancelado voltaria
+    para sempre). Na última tentativa o item termina `FAILED/WORKER_MAX_ATTEMPTS_EXCEEDED`.
+    """
     try:
         async with deps.session_factory() as session:
-            await items_repo.schedule_retry(
-                session,
-                item,
-                next_retry_at=None,
-                error_code=None,
-                now=deps.clock.now(),
-                refund_attempt=True,
-            )
+            now = deps.clock.now()
+            if item.attempt >= JOB_ITEM_MAX_ATTEMPTS:
+                await items_repo.fail_item(
+                    session, item, error_code="WORKER_MAX_ATTEMPTS_EXCEEDED", now=now
+                )
+            else:
+                await items_repo.schedule_retry(
+                    session,
+                    item,
+                    next_retry_at=None,
+                    error_code=None,
+                    now=now,
+                    refund_attempt=False,
+                )
             await session.commit()
     except Exception:
         logger.error("worker.give_back_failed", exc_info=True)  # a posse vence e o item volta

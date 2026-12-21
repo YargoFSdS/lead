@@ -16,6 +16,7 @@ from app.repositories.models import EvidenceRow
 from app.repositories.types import EvidenceCreate
 
 _FORBIDDEN = ("\x00", "\x1f")
+EVIDENCE_URL_MAX_CHARS = 2048  # limita o custo da supressão sobre a URL (revisão final 4, N4)
 
 
 def evidence_content_hash(kind: str, source_url: str, excerpt: str) -> str:
@@ -27,10 +28,13 @@ async def add_evidence(session: AsyncSession, data: EvidenceCreate, *, now: date
     """Grava a evidência; a mesma `(domain_id, company_id, content_hash)` devolve o `id` antigo.
 
     Recusas (`ValueError` de mensagem fixa, antes de qualquer SQL, sem ecoar o valor): trecho
-    longo, `\\x00`/`\\x1f` no trecho ou na URL e `captured_at` depois de `now` (ADR-0007).
+    longo, `source_url` acima de 2048 caracteres, `\\x00`/`\\x1f` no trecho ou na URL e
+    `captured_at` depois de `now` (ADR-0007).
     """
     if len(data.excerpt) > EVIDENCE_EXCERPT_MAX_CHARS:
         raise ValueError(f"excerpt acima de {EVIDENCE_EXCERPT_MAX_CHARS} caracteres")
+    if len(data.source_url) > EVIDENCE_URL_MAX_CHARS:
+        raise ValueError(f"source_url acima de {EVIDENCE_URL_MAX_CHARS} caracteres")
     if any(c in text for text in (data.excerpt, data.source_url) for c in _FORBIDDEN):
         raise ValueError("invalid evidence text")
     if data.captured_at > now:

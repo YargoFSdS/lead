@@ -94,17 +94,29 @@ async def _job_options(session: AsyncSession, job_ids: set[UUID]) -> dict[UUID, 
 
 
 async def _fail_invalid_options(session: AsyncSession, rows: Sequence[Any], now: datetime) -> None:
-    """Item de job com `options` inválidas vira `FAILED/UNEXPECTED` (spec não define código)."""
-    await session.execute(
-        update(JobItemRow)
-        .where(JobItemRow.id.in_([row.id for row in rows]))
-        .values(
-            status=JobItemStatus.FAILED,
-            error_code="UNEXPECTED",
-            locked_until=None,
-            updated_at=now,
+    """Job com `options` inválidas: todos os itens abertos dele viram `FAILED/UNEXPECTED`.
+
+    Uma instrução por job (não uma por página de `claim_items`), para a fila não varrer milhares de
+    itens de um job ruim um a um. Abertos = `PENDING`, `RUNNING` com a posse vencida e os que esta
+    chamada acabou de reservar. Soma `worker.job_errors` (falha de coordenação do job).
+    """
+    claimed_ids = [row.id for row in rows]
+    for job_id in sorted({row.job_id for row in rows}):
+        await session.execute(
+            update(JobItemRow)
+            .where(
+                JobItemRow.job_id == job_id,
+                or_(_open_items(now), JobItemRow.id.in_(claimed_ids)),
+            )
+            .values(
+                status=JobItemStatus.FAILED,
+                error_code="UNEXPECTED",
+                locked_until=None,
+                next_retry_at=None,
+                updated_at=now,
+            )
         )
-    )
+        await increment_counters(session, job_id, {"worker.job_errors": 1})
 
 
 async def claim_items(

@@ -8,7 +8,13 @@ from typing import Any
 import pytest
 
 from app.domain.enums import ContactType, SuppressionReason
-from app.repositories.suppression import REDACTED, add_suppression, redact_excerpt
+from app.repositories.suppression import (
+    REDACTED,
+    _hit,
+    add_suppression,
+    redact_excerpt,
+    value_patterns,
+)
 from tests.conftest import TEST_NOW
 
 _EMAIL = "joao.silva@exemplo.com.br"
@@ -94,10 +100,50 @@ def test_sem_ocorrencia_devolve_igual() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["fale com mariana@x.com", "ana@x.com.br", "ana@x.company", "x.ana@x.com", "ana@x.com-br"],
+    [
+        "fale com mariana@x.com",  # o valor é substring: detecção larga, o trecho inteiro é trocado
+        "ana@x.com.br",
+        "ana@x.company",
+        "x.ana@x.com",
+        "ana@x.com-br",
+        "E-mailana@x.comTelefone",
+    ],
 )
-def test_email_respeita_as_bordas(text: str) -> None:
+def test_email_detecao_larga_troca_quando_o_valor_e_substring(text: str) -> None:
+    # revisão final 4, N3: errar para mais é aceitável (o trecho inteiro é trocado); errar para
+    # menos deixa o e-mail na base
+    assert redact_excerpt(ContactType.EMAIL, "ana@x.com", text) == REDACTED
+
+
+@pytest.mark.parametrize("text", ["fale com bia@x.com", "ana@y.com", "ana at x.org", "x.com"])
+def test_email_outro_valor_continua_intacto(text: str) -> None:
     assert redact_excerpt(ContactType.EMAIL, "ana@x.com", text) == text
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    [
+        "E-mailjoao.silva@exemplo.com.br",
+        "joao.silva@exemplo.com.brTelefone: 11",
+        "_joao.silva@exemplo.com.br_",
+        "Sr.joao.silva@exemplo.com.br",
+        "Fale+joao.silva@exemplo.com.br",
+        "joao.silva@exemplo.com.br2024",
+        "<b>joao.silva</b>@exemplo.com.br",
+        "joao.silva@<span>exemplo.com.br",
+        "joao.silva<br/>@exemplo.com.br",
+        "joao.silva    @    exemplo.com.br",
+        "joao.silva\n@\nexemplo\n.\ncom.br",
+        "joao.silva=40exemplo.com.br",
+        "joao . silva@exemplo.com.br",
+        "joao.silva@ exemplo .com .br",
+        "joao.\x01silva@exemplo.com.br",
+        "joao.silva\u3164@exemplo.com.br",
+        "joao.silva\u2800@exemplo.com.br",
+    ],
+)
+def test_email_n3_html_espacos_e_texto_colado(excerpt: str) -> None:
+    assert redact_excerpt(ContactType.EMAIL, _EMAIL, excerpt) == REDACTED
 
 
 @pytest.mark.parametrize(
@@ -117,6 +163,40 @@ def test_email_com_pontuacao_ao_redor_casa(text: str) -> None:
 )
 def test_telefone_nao_casa_numeros_parecidos(text: str) -> None:
     assert redact_excerpt(ContactType.PHONE, _PHONE, text) == text
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        ("+551120241231", "Publicado em 2024-12-31. CNPJ 11.222.333/0001-81"),
+        ("+551120241231", "Balanço 2024/12/31"),
+        ("+551130001234", "R$ 3.000,12 (34 parcelas)"),
+        (_PHONE, "pedido 98765-4321"),
+        ("+5511912345678", "ISBN 978-0-91234-567-8"),
+        (_PHONE, "ref 11---98765---4321"),
+        (_PHONE, "ref 11 -- 98765 -- 4321"),
+    ],
+)
+def test_n5_telefone_sem_ddd_nao_varre_evidencia_nao_ligada(value: str, text: str) -> None:
+    assert redact_excerpt(ContactType.PHONE, value, text, local=False) == text
+
+
+def test_n5_telefone_local_so_vale_para_evidencia_ligada() -> None:
+    assert redact_excerpt(ContactType.PHONE, _PHONE, "pedido 98765-4321") == REDACTED
+    assert redact_excerpt(ContactType.PHONE, _PHONE, "ligue 98765-4321", local=True) == REDACTED
+    assert redact_excerpt(ContactType.PHONE, _PHONE, "ligue 98765-4321", local=False) != REDACTED
+
+
+def test_n5_telefone_com_ddd_continua_pego_sem_o_padrao_local() -> None:
+    for text in ("(11) 98765-4321", "+55 11 98765 4321", "11.9.8765.4321", "tel:011987654321"):
+        assert redact_excerpt(ContactType.PHONE, _PHONE, text, local=False) == REDACTED
+
+
+def test_n4_url_gigante_de_espacos_codificados_termina_rapido() -> None:
+    patterns = value_patterns(ContactType.EMAIL, _EMAIL)
+    t0 = time.perf_counter()
+    assert _hit(patterns, "https://s.example/?q=" + "%20" * 30000) is False
+    assert time.perf_counter() - t0 < 0.1
 
 
 def test_fold_instavel_falha_fechada() -> None:
