@@ -7,6 +7,8 @@ import os
 import pytest
 from sqlalchemy.engine import make_url
 
+from tests.fixtures.cnpj import CnpjFactory
+
 TEST_DATABASE_URL = os.environ.get(  # o .env NÃO é lido nos testes
     "TEST_DATABASE_URL", "postgresql+asyncpg://app:localdev@localhost:54321/leads_test"
 )
@@ -25,3 +27,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if uses_db or DB_DIRS.intersection(item.path.parts):
             item.add_marker(pytest.mark.db)
             item.add_marker(pytest.mark.allow_hosts([host]))
+
+
+@pytest.fixture
+def cnpj_factory() -> CnpjFactory:
+    return CnpjFactory(20261221)
