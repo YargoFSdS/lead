@@ -1,0 +1,238 @@
+"""Enums do domínio (spec 00 §5.2): StrEnum, nome = valor, ordem da spec."""
+
+from enum import StrEnum
+
+
+class Step(StrEnum):
+    REGISTRY = "REGISTRY"
+    DOMAIN_FREE = "DOMAIN_FREE"
+    DOMAIN_PAID = "DOMAIN_PAID"
+    CONTACTS = "CONTACTS"
+    VALIDATE_FREE = "VALIDATE_FREE"
+    VALIDATE_PAID = "VALIDATE_PAID"
+
+
+class JobStatus(StrEnum):
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    PAUSED_BUDGET = "PAUSED_BUDGET"
+    COMPLETED = "COMPLETED"
+    COMPLETED_WITH_ERRORS = "COMPLETED_WITH_ERRORS"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class JobItemStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    DONE = "DONE"
+    SKIPPED = "SKIPPED"
+    FAILED = "FAILED"
+    WAITING_BUDGET = "WAITING_BUDGET"
+    CANCELLED = "CANCELLED"
+
+
+class StepOutcome(StrEnum):
+    DONE = "DONE"
+    SKIPPED = "SKIPPED"
+
+
+class ImportKind(StrEnum):
+    COMPANIES = "COMPANIES"
+    REVIEW_DECISIONS = "REVIEW_DECISIONS"
+
+
+class ImportStatus(StrEnum):
+    PROCESSING = "PROCESSING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class Eligibility(StrEnum):
+    PENDING = "PENDING"
+    ELIGIBLE = "ELIGIBLE"
+    INELIGIBLE = "INELIGIBLE"
+    NOT_IN_REGISTRY = "NOT_IN_REGISTRY"
+
+
+class RegistryStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    SUSPENDED = "SUSPENDED"
+    UNFIT = "UNFIT"
+    CLOSED = "CLOSED"
+    VOID = "VOID"
+
+
+class EmailDomainKind(StrEnum):
+    CORPORATE = "CORPORATE"
+    FREE_PROVIDER = "FREE_PROVIDER"
+    SHARED = "SHARED"
+
+
+class CompanyDomainState(StrEnum):
+    PENDING = "PENDING"
+    FREE_EXHAUSTED = "FREE_EXHAUSTED"
+    CONFIRMED = "CONFIRMED"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+    NOT_FOUND = "NOT_FOUND"
+
+
+class DomainLinkStatus(StrEnum):
+    CANDIDATE = "CANDIDATE"
+    CONFIRMED = "CONFIRMED"
+    REJECTED = "REJECTED"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+
+
+class DomainLinkKind(StrEnum):
+    WEBSITE = "WEBSITE"
+    EMAIL = "EMAIL"
+
+
+class DomainSource(StrEnum):
+    INFORMED = "INFORMED"
+    IMPORT_EMAIL = "IMPORT_EMAIL"
+    REGISTRY_EMAIL = "REGISTRY_EMAIL"
+    GROUP = "GROUP"
+    HEURISTIC = "HEURISTIC"
+    SEARCH = "SEARCH"
+
+
+class DecidedBy(StrEnum):
+    LLM = "LLM"
+    RULE = "RULE"
+    HUMAN = "HUMAN"
+
+
+class DnsStatus(StrEnum):
+    NOT_CHECKED = "NOT_CHECKED"
+    RESOLVES = "RESOLVES"
+    NXDOMAIN = "NXDOMAIN"
+    NO_ADDRESS = "NO_ADDRESS"
+    TEMPORARY_ERROR = "TEMPORARY_ERROR"
+
+
+class MxStatus(StrEnum):
+    NOT_CHECKED = "NOT_CHECKED"
+    HAS_MX = "HAS_MX"
+    IMPLICIT_MX = "IMPLICIT_MX"
+    NULL_MX = "NULL_MX"
+    NO_MX = "NO_MX"
+    TEMPORARY_ERROR = "TEMPORARY_ERROR"
+
+
+class SharedReason(StrEnum):
+    REGISTRY_ROOT_COUNT = "REGISTRY_ROOT_COUNT"
+    LINK_ROOT_COUNT = "LINK_ROOT_COUNT"
+    MANUAL = "MANUAL"
+
+
+class EvidenceSourceType(StrEnum):
+    PAGE_TEXT = "PAGE_TEXT"
+    MAILTO = "MAILTO"
+    TEL = "TEL"
+    STRUCTURED_DATA = "STRUCTURED_DATA"
+
+
+class EvidenceKind(StrEnum):
+    CNPJ_EXACT = "CNPJ_EXACT"
+    CNPJ_SAME_ROOT = "CNPJ_SAME_ROOT"
+    CNPJ_OTHER_ROOT = "CNPJ_OTHER_ROOT"
+    NAME_MATCH = "NAME_MATCH"
+    CITY_STATE = "CITY_STATE"
+    ADDRESS = "ADDRESS"
+    AREA_CODE = "AREA_CODE"
+    CONTACT_PUBLISHED = "CONTACT_PUBLISHED"
+
+
+class ContactType(StrEnum):
+    EMAIL = "EMAIL"
+    PHONE = "PHONE"
+
+
+class ContactOrigin(StrEnum):
+    IMPORT = "IMPORT"
+    SITE = "SITE"
+    REGISTRY = "REGISTRY"
+
+
+class Department(StrEnum):
+    HUMAN_RESOURCES = "HUMAN_RESOURCES"
+    TECHNOLOGY = "TECHNOLOGY"
+    FINANCE = "FINANCE"
+    TAX = "TAX"
+    ACCOUNTING = "ACCOUNTING"
+    SALES = "SALES"
+    PROCUREMENT = "PROCUREMENT"
+    LEGAL = "LEGAL"
+    ADMIN = "ADMIN"
+    CUSTOMER_SERVICE = "CUSTOMER_SERVICE"
+    GENERAL = "GENERAL"
+    UNKNOWN = "UNKNOWN"
+
+
+class EmailCheckStatus(StrEnum):
+    NOT_CHECKED = "NOT_CHECKED"
+    SYNTAX_INVALID = "SYNTAX_INVALID"
+    DOMAIN_INVALID = "DOMAIN_INVALID"
+    DELIVERABLE = "DELIVERABLE"
+    UNDELIVERABLE = "UNDELIVERABLE"
+    CATCH_ALL = "CATCH_ALL"
+    UNKNOWN = "UNKNOWN"
+    TEMPORARY_ERROR = "TEMPORARY_ERROR"
+
+
+class PhoneCheckStatus(StrEnum):
+    INVALID = "INVALID"
+    FORMAT_VALID = "FORMAT_VALID"
+    UNKNOWN = "UNKNOWN"
+
+
+class PhoneLineType(StrEnum):
+    FIXED = "FIXED"
+    MOBILE = "MOBILE"
+    TOLL_FREE = "TOLL_FREE"
+    UNKNOWN = "UNKNOWN"
+
+
+class SuppressionReason(StrEnum):
+    OPPOSITION = "OPPOSITION"
+    BLOCK = "BLOCK"
+
+
+class MatchDecision(StrEnum):
+    CONFIRMED = "CONFIRMED"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+    REJECTED = "REJECTED"
+
+
+class FetchStatus(StrEnum):
+    OK = "OK"
+    HTTP_ERROR = "HTTP_ERROR"
+    BLOCKED_ROBOTS = "BLOCKED_ROBOTS"
+    BLOCKED_SSRF = "BLOCKED_SSRF"
+    TOO_LARGE = "TOO_LARGE"
+    UNSUPPORTED_MIME = "UNSUPPORTED_MIME"
+    TOO_MANY_REDIRECTS = "TOO_MANY_REDIRECTS"
+    TIMEOUT = "TIMEOUT"
+    NETWORK_ERROR = "NETWORK_ERROR"
+
+
+class PageKind(StrEnum):
+    HOME = "HOME"
+    CONTACT = "CONTACT"
+    ABOUT = "ABOUT"
+    CAREERS = "CAREERS"
+    SUPPORT = "SUPPORT"
+    PRIVACY = "PRIVACY"
+    OTHER = "OTHER"
+
+
+class IdentityBasis(StrEnum):
+    CNPJ_EXACT = "CNPJ_EXACT"
+    HUMAN_REVIEW = "HUMAN_REVIEW"
+    IMPORTED = "IMPORTED"
+    CNPJ_ROOT = "CNPJ_ROOT"
+    TWO_SIGNALS = "TWO_SIGNALS"
+    LLM_CORROBORATED = "LLM_CORROBORATED"
+    NONE = "NONE"
