@@ -9,6 +9,8 @@ from app.core.normalize import (
     cnpj_is_head,
     cnpj_root,
     normalize_cnpj,
+    normalize_fqdn,
+    registrable_domain,
 )
 from tests.acceptance.conftest import ScenarioState
 
@@ -24,8 +26,9 @@ def _when_1(ctx: ScenarioState, entrada: str) -> None:
 
 
 @when(parsers.re(r'o endereço "(?P<entrada>[^"]*)" é normalizado como domínio'))
-def _when_2(entrada: str) -> None:
-    raise NotImplementedError('F0-08: o endereço "(?P<entrada>[^"]*)" é normalizado como domínio')
+def _when_2(ctx: ScenarioState, entrada: str) -> None:
+    ctx.extra["fqdn"] = normalize_fqdn(entrada)
+    ctx.extra["registravel"] = registrable_domain(entrada)
 
 
 @when(parsers.parse('o e-mail "{entrada}" é normalizado'))
@@ -68,18 +71,19 @@ def _then_4(ctx: ScenarioState, motivo: str) -> None:
 
 
 @then(parsers.parse('o FQDN canônico é "{fqdn}"'))
-def _then_5(fqdn: str) -> None:
-    raise NotImplementedError('F0-08: o FQDN canônico é "{fqdn}"')
+def _then_5(ctx: ScenarioState, fqdn: str) -> None:
+    assert ctx.extra["fqdn"] == fqdn
 
 
 @then(parsers.parse('o domínio registrável é "{registravel}"'))
-def _then_6(registravel: str) -> None:
-    raise NotImplementedError('F0-08: o domínio registrável é "{registravel}"')
+def _then_6(ctx: ScenarioState, registravel: str) -> None:
+    assert ctx.extra["registravel"] == registravel
 
 
 @then(parsers.parse("o endereço não é aceito como domínio"))
-def _then_7() -> None:
-    raise NotImplementedError("F0-08: o endereço não é aceito como domínio")
+def _then_7(ctx: ScenarioState) -> None:
+    assert ctx.extra["fqdn"] is None
+    assert ctx.extra["registravel"] is None
 
 
 @then(parsers.parse('o e-mail normalizado é "{normalizado}"'))

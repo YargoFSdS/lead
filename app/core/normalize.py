@@ -1,9 +1,14 @@
-"""Normalizadores puros do projeto (spec 00, §5.1.6). Esta parte: CNPJ (R1, R2)."""
+"""Normalizadores puros do projeto (spec 00, §5.1.6). Esta parte: CNPJ (R1, R2) e domínio (R3)."""
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Literal
+from urllib.parse import urlsplit
+
+import idna
+import tldextract
 
 CnpjReason = Literal["CNPJ_FORMAT", "CNPJ_REPEATED", "CNPJ_CHECK_DIGIT"]
 
@@ -72,3 +77,62 @@ def cnpj_is_head(cnpj: str) -> bool:
 def format_cnpj(cnpj: str) -> str:
     _require_14(cnpj)
     return f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:]}"
+
+
+# Único extrator do módulo: sem rede e sem disco; "example" não está na PSL (spec §5.1.6).
+_EXTRACTOR = tldextract.TLDExtract(
+    suffix_list_urls=(),
+    cache_dir=None,
+    extra_suffixes=("example",),
+)
+_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+_MAX_FQDN = 253
+
+
+def _hostname(raw: str) -> str | None:
+    value = raw.strip()
+    if not value:
+        return None
+    if "://" in value:
+        if value.split("://", 1)[0].lower() not in ("http", "https"):
+            return None
+    else:
+        value = "//" + value
+    try:
+        return urlsplit(value).hostname or None
+    except ValueError:
+        return None
+
+
+def normalize_fqdn(raw: str) -> str | None:
+    host = _hostname(raw)
+    if host is None:
+        return None
+    host = host.lower().rstrip(".")
+    if not host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return None
+    try:
+        host = idna.encode(host, uts46=True).decode("ascii")
+    except idna.IDNAError:
+        return None
+    host = host.removeprefix("www.")
+    if not host or len(host) > _MAX_FQDN:
+        return None
+    if not all(_LABEL_RE.match(label) for label in host.split(".")):
+        return None
+    if not _EXTRACTOR(host).top_domain_under_public_suffix:
+        return None
+    return host
+
+
+def registrable_domain(raw: str) -> str | None:
+    fqdn = normalize_fqdn(raw)
+    if fqdn is None:
+        return None
+    return _EXTRACTOR(fqdn).top_domain_under_public_suffix or None
