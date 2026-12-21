@@ -15,6 +15,8 @@ from app.core.normalize import normalize_fqdn, registrable_domain
     [
         ("https://www.Empresa.com.br/contato", "empresa.com.br"),
         ("WWW.EMPRESA.EXAMPLE.", "empresa.example"),
+        ("www.www.empresa.example", "empresa.example"),
+        ("https://WWW.www.Empresa.com.br/", "empresa.com.br"),
         ("http://user:senha@empresa.example:8080/", "empresa.example"),
         ("açúcar.com.br", "xn--acar-0oa8i.com.br"),
         ("EMPRESA.COM.BR", "empresa.com.br"),
@@ -65,3 +67,9 @@ def test_normalize_fqdn_is_idempotent(raw: str) -> None:
     first = normalize_fqdn(raw)
     if first is not None:
         assert normalize_fqdn(first) == first
+
+
+def test_normalize_fqdn_idempotente_exemplo_fixo() -> None:
+    once = normalize_fqdn("www.www.empresa.example")
+    assert once == "empresa.example"
+    assert normalize_fqdn(once) == once

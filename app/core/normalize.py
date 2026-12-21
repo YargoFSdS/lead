@@ -125,7 +125,8 @@ def normalize_fqdn(raw: str) -> str | None:
         host = idna.encode(host, uts46=True).decode("ascii")
     except idna.IDNAError:
         return None
-    host = host.removeprefix("www.")
+    while host.startswith("www."):
+        host = host.removeprefix("www.")
     if not host or len(host) > _MAX_FQDN:
         return None
     if not all(_LABEL_RE.match(label) for label in host.split(".")):

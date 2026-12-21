@@ -35,7 +35,7 @@ class FrozenClock:
     def __init__(self, start: datetime) -> None:
         if start.tzinfo is None:
             raise ValueError("start precisa ter tzinfo")
-        self._now = start
+        self._now = start.astimezone(UTC)
         self._monotonic = 0.0
         self.slept = []
 
@@ -55,8 +55,10 @@ class FrozenClock:
     def set(self, moment: datetime) -> None:
         if moment.tzinfo is None:
             raise ValueError("moment precisa ter tzinfo")
-        self._now = moment
+        self._now = moment.astimezone(UTC)
 
     async def sleep(self, seconds: float) -> None:
+        if seconds < 0:
+            raise ValueError("seconds não pode ser negativo")
         self.slept.append(seconds)
         self.advance(seconds)

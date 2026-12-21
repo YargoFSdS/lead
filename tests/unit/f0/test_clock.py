@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -65,3 +65,21 @@ def test_monotonic_comeca_zero_e_ignora_set() -> None:
     c.set(START + timedelta(days=3))
     assert c.now() == START + timedelta(days=3)
     assert c.monotonic() == 10.0
+
+
+def test_frozen_normaliza_para_utc() -> None:
+    brt = timezone(timedelta(hours=-3))
+    c = FrozenClock(datetime(2026, 1, 1, 9, 0, tzinfo=brt))
+    assert c.now().utcoffset() == timedelta(0)
+    assert c.now().tzinfo is UTC
+    assert c.now() == datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    c.set(datetime(2026, 1, 2, 9, 0, tzinfo=brt))
+    assert c.now().tzinfo is UTC
+    assert c.now() == datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
+
+
+async def test_sleep_negativo_nao_registra() -> None:
+    c = FrozenClock(START)
+    with pytest.raises(ValueError, match="negativo"):
+        await c.sleep(-1)
+    assert c.slept == []

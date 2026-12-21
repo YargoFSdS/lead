@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from app.core.settings import DEV_PEPPER, Settings
+from app.core.errors import ConfigError
+from app.core.settings import DEV_PEPPER, Settings, get_settings
 
 ROOT = Path(__file__).resolve().parents[3]
 PAGOS = {
@@ -25,6 +26,9 @@ def _env_example() -> dict[str, str]:
             nome, _, valor = linha.partition("=")
             pares[nome.lower()] = valor
     return pares
+
+
+PEPPER_OK = "p" * 32
 
 
 def _build(**campos: Any) -> Settings:
@@ -63,11 +67,12 @@ def test_llm_exige_modelo() -> None:
 
 @pytest.mark.parametrize("faltando", ["api_key", "suppression_pepper", "crawler_user_agent"])
 def test_producao_exige_segredos(faltando: str) -> None:
-    campos = {"api_key": "a", "suppression_pepper": "p", "crawler_user_agent": "ua"}
-    campos[faltando] = ""
-    with pytest.raises(ValidationError, match="CONFIG_MISSING_SECRET"):
-        _build(app_env="production", **campos)
-    campos[faltando] = "x"
+    campos = {"api_key": "a", "suppression_pepper": PEPPER_OK, "crawler_user_agent": "ua"}
+    for vazio in ("", "   "):
+        campos[faltando] = vazio
+        with pytest.raises(ValidationError, match="CONFIG_MISSING_SECRET"):
+            _build(app_env="production", **campos)
+    campos[faltando] = PEPPER_OK if faltando == "suppression_pepper" else "x"
     assert _build(app_env="production", **campos).app_env == "production"
 
 
@@ -95,3 +100,62 @@ def test_orcamento_nao_negativo() -> None:
     with pytest.raises(ValidationError):
         _build(job_default_budget_usd=Decimal("-1"))
     assert _build(job_default_budget_usd=Decimal("0")).job_default_budget_usd == 0
+
+
+def _prod(**extra: Any) -> Settings:
+    base = {"api_key": "a", "suppression_pepper": PEPPER_OK, "crawler_user_agent": "ua"}
+    return _build(app_env="production", **{**base, **extra})
+
+
+def test_pepper_fraco_em_producao() -> None:
+    with pytest.raises(ValidationError, match="CONFIG_WEAK_SECRET") as exc:
+        _prod(suppression_pepper="p" * 31)
+    assert "p" * 31 not in str(exc.value)
+    assert _prod(suppression_pepper="p" * 32)
+    assert _prod(suppression_pepper="ç" * 16)
+    with pytest.raises(ValidationError, match="CONFIG_WEAK_SECRET"):
+        _prod(suppression_pepper="ç" * 15)
+    with pytest.raises(ValidationError, match="CONFIG_WEAK_SECRET"):
+        _prod(suppression_pepper=DEV_PEPPER)
+    with pytest.raises(ValidationError, match="CONFIG_MISSING_SECRET"):
+        _prod(suppression_pepper="")
+    assert _build(suppression_pepper="12345").pepper == b"12345"
+
+
+def test_erro_de_validacao_nao_expoe_valor() -> None:
+    with pytest.raises(ValidationError) as exc:
+        _build(suppression_pepper=["segredo-pepper"])
+    assert "segredo-pepper" not in str(exc.value)
+
+
+def test_get_settings_sem_segredo_no_erro(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("API_KEY", "chave-secreta-xyz")
+    monkeypatch.setenv("SUPPRESSION_PEPPER", "pepper-curto")
+    monkeypatch.setenv("CRAWLER_USER_AGENT", "ua")
+    get_settings.cache_clear()
+    with pytest.raises(ConfigError) as exc:
+        get_settings()
+    get_settings.cache_clear()
+    assert exc.value.code == "CONFIG_WEAK_SECRET"
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__ is True
+    texto = str(exc.value) + repr(exc.value.args)
+    assert "pepper-curto" not in texto
+    assert "chave-secreta-xyz" not in texto
+    assert "CONFIG_WEAK_SECRET" in texto
+
+
+@pytest.mark.parametrize("campo", ["job_default_budget_usd", "crawl_timeout_seconds"])
+@pytest.mark.parametrize("valor", ["nan", "inf"])
+def test_numeros_nao_finitos(campo: str, valor: str) -> None:
+    with pytest.raises(ValidationError):
+        _build(**{campo: valor})
+
+
+@pytest.mark.parametrize("ua", ["bot\r\nX-Evil: 1", "bot\x00", "bot\tx", "bot\x7f"])
+def test_user_agent_sem_controle(ua: str) -> None:
+    with pytest.raises(ValidationError, match="CONFIG_INVALID_VALUE"):
+        _build(crawler_user_agent=ua)
+    assert _build(crawler_user_agent="Bot/1.0 (+https://x.example)")

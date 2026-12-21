@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -97,3 +97,27 @@ def test_invalid_toml_syntax(tmp_path: Path) -> None:
 @pytest.mark.parametrize("op", ["search", "match", "verify"])
 def test_repo_tariffs_have_fake(op: str) -> None:
     assert load_tariffs().unit_cost("fake", op, date(2026, 12, 21)) == Decimal("0")
+
+
+def test_data_hora_recusada() -> None:
+    t = load_tariffs(FIXTURE)
+    agora = datetime(2026, 12, 21, tzinfo=UTC)
+    with pytest.raises(TypeError):
+        t.cost("brave", "search", 1, agora)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        t.unit_cost("brave", "search", agora)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("price", ['"0"', '"-0"', '"0.000"'])
+def test_provedor_real_com_preco_zero(tmp_path: Path, price: str) -> None:
+    with pytest.raises(ConfigError) as exc:
+        load_tariffs(_write(tmp_path, _entry(price=price)))
+    assert exc.value.code == "CONFIG_TARIFFS_INVALID"
+
+
+def test_fake_zero_normaliza_menos_zero(tmp_path: Path) -> None:
+    body = _entry().replace('provider = "brave"', 'provider = "fake"').replace('"0.005"', '"-0"')
+    t = load_tariffs(_write(tmp_path, body))
+    custo = t.unit_cost("fake", "search", date(2026, 2, 1))
+    assert custo == 0
+    assert not custo.is_signed()

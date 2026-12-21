@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -34,17 +34,24 @@ class _Entry:
         return self.valid_from <= on and (self.valid_to is None or on <= self.valid_to)
 
 
+def _require_date(on: object) -> None:
+    if isinstance(on, datetime) or not isinstance(on, date):
+        raise TypeError("on must be a date, not a datetime")
+
+
 class Tariffs:
     def __init__(self, entries: list[_Entry]) -> None:
         self._entries = entries
 
     def unit_cost(self, provider: str, operation: str, on: date) -> Decimal:
+        _require_date(on)
         for e in self._entries:
             if e.provider == provider and e.operation == operation and e.covers(on):
                 return e.usd_per_unit
         raise TariffNotFoundError(f"no tariff for {provider}/{operation} on {on.isoformat()}")
 
     def cost(self, provider: str, operation: str, units: int, on: date) -> Decimal:
+        _require_date(on)
         if units < 0:
             raise ValueError("units must be >= 0")
         return (self.unit_cost(provider, operation, on) * units).quantize(
@@ -79,6 +86,10 @@ def _parse_entry(raw: Any) -> _Entry:
         raise _invalid("usd_per_unit must be a decimal string") from None
     if not price.is_finite() or price < 0:
         raise _invalid("usd_per_unit must be >= 0")
+    if provider != "fake" and price == 0:
+        raise _invalid("usd_per_unit must be > 0 for a real provider")
+    if price == 0:
+        price = Decimal(0)
     valid_from = _parse_date(raw.get("valid_from"), "valid_from")
     valid_to = _parse_date(raw["valid_to"], "valid_to") if "valid_to" in raw else None
     if valid_to is not None and valid_to < valid_from:
