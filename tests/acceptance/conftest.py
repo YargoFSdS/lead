@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 from pytest_bdd import given, parsers, then, when
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
+from app.core.normalize import normalize_cnpj
+from app.domain.enums import CompanyDomainState, Eligibility
+from app.repositories import companies as companies_repo
+from app.repositories.models import CompanyRow
+from tests.fixtures.cnpj import CnpjFactory
 
 
 @dataclass
@@ -31,24 +38,51 @@ def ctx() -> ScenarioState:
     return ScenarioState()
 
 
+def _register(ctx: ScenarioState, nome: str, row: CompanyRow) -> None:
+    ctx.companies[nome] = row.id
+    ctx.cnpjs[nome] = row.cnpj
+
+
 @given(parsers.parse('a empresa "{nome}" com CNPJ "{cnpj}"'))
-def _given_1(nome: str, cnpj: str) -> None:
-    raise NotImplementedError('F0-24: a empresa "{nome}" com CNPJ "{cnpj}"')
+def _given_1(
+    nome: str, cnpj: str, ctx: ScenarioState, make_company: Callable[..., CompanyRow]
+) -> None:
+    _register(ctx, nome, make_company(name=nome, cnpj=normalize_cnpj(cnpj)))
 
 
 @given(parsers.parse('a empresa "{nome}" com um CNPJ válido'))
-def _given_2(nome: str) -> None:
-    raise NotImplementedError('F0-24: a empresa "{nome}" com um CNPJ válido')
+def _given_2(
+    nome: str,
+    ctx: ScenarioState,
+    make_company: Callable[..., CompanyRow],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    _register(ctx, nome, make_company(name=nome, cnpj=cnpj_factory.numeric()))
 
 
 @given(parsers.parse('a empresa "{nome}" com um CNPJ alfanumérico válido'))
-def _given_3(nome: str) -> None:
-    raise NotImplementedError('F0-24: a empresa "{nome}" com um CNPJ alfanumérico válido')
+def _given_3(
+    nome: str,
+    ctx: ScenarioState,
+    make_company: Callable[..., CompanyRow],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    _register(ctx, nome, make_company(name=nome, cnpj=cnpj_factory.alphanumeric()))
 
 
 @given(parsers.parse('a filial "{nome}" da mesma raiz de "{matriz}"'))
-def _given_4(nome: str, matriz: str) -> None:
-    raise NotImplementedError('F0-24: a filial "{nome}" da mesma raiz de "{matriz}"')
+def _given_4(
+    nome: str,
+    matriz: str,
+    ctx: ScenarioState,
+    make_company: Callable[..., CompanyRow],
+    cnpj_factory: CnpjFactory,
+) -> None:
+    used = set(ctx.cnpjs.values())
+    order = 2
+    while (cnpj := cnpj_factory.branch_of(ctx.cnpjs[matriz], f"{order:04d}")) in used:
+        order += 1
+    _register(ctx, nome, make_company(name=nome, cnpj=cnpj))
 
 
 @given(parsers.parse('a empresa "{nome}" está ativa no cadastro'))
@@ -278,13 +312,25 @@ def _then_46() -> None:
 
 
 @then(parsers.parse('o estado de domínio da empresa "{nome}" é {estado}'))
-def _then_47(nome: str, estado: str) -> None:
-    raise NotImplementedError('F0-42: o estado de domínio da empresa "{nome}" é {estado}')
+def _then_47(
+    nome: str, estado: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    row = run(companies_repo.get_company(db_session, ctx.companies[nome]))
+    assert row is not None
+    assert row.domain_state == CompanyDomainState[estado]
 
 
 @then(parsers.parse('a elegibilidade da empresa "{nome}" é {elegibilidade}'))
-def _then_48(nome: str, elegibilidade: str) -> None:
-    raise NotImplementedError('F0-42: a elegibilidade da empresa "{nome}" é {elegibilidade}')
+def _then_48(
+    nome: str,
+    elegibilidade: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    row = run(companies_repo.get_company(db_session, ctx.companies[nome]))
+    assert row is not None
+    assert row.eligibility == Eligibility[elegibilidade]
 
 
 @then(parsers.parse('o vínculo da empresa "{nome}" com "{fqdn}" fica {status}'))

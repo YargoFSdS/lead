@@ -12,18 +12,38 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.domain.enums import ImportKind
+from app.domain.enums import CompanyDomainState, ImportKind
+from app.repositories import companies as companies_repo
 from app.repositories import imports as imports_repo
-from app.repositories.models import ImportRow
+from app.repositories.models import CompanyRow, ImportRow
+from app.repositories.types import CompanyUpsert
 from tests.acceptance.conftest import ScenarioState
 
 scenarios("f0/repositorios.feature")
 
 
 @given(parsers.parse('a empresa "{nome}" tem a cidade "{cidade}" e o estado de domínio {estado}'))
-def _given_1(nome: str, cidade: str, estado: str) -> None:
-    raise NotImplementedError(
-        'F0-24: a empresa "{nome}" tem a cidade "{cidade}" e o estado de domínio {estado}'
+def _given_1(
+    nome: str,
+    cidade: str,
+    estado: str,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    cnpj = ctx.cnpjs[nome]
+    import_id = run(companies_repo.get_company(db_session, ctx.companies[nome])).import_id
+    run(
+        companies_repo.upsert_company(
+            db_session, CompanyUpsert(cnpj=cnpj, import_id=import_id, city=cidade), now=clock.now()
+        )
+    )
+    # exceção permitida (spec §5.7): preparação de teste grava CONFIRMED direto
+    run(
+        companies_repo.set_domain_state(
+            db_session, ctx.companies[nome], CompanyDomainState[estado], now=clock.now()
+        )
     )
 
 
@@ -32,26 +52,54 @@ def _given_1(nome: str, cidade: str, estado: str) -> None:
         'a empresa de CNPJ "{cnpj}" é gravada de novo sem cidade e com o nome fantasia "{fantasia}"'
     )
 )
-def _when_2(cnpj: str, fantasia: str) -> None:
-    raise NotImplementedError(
-        'F0-24: a empresa de CNPJ "{cnpj}" é gravada de novo sem '
-        'cidade e com o nome fantasia "{fantasia}"'
+def _when_2(
+    cnpj: str,
+    fantasia: str,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    existing = run(companies_repo.get_company_by_cnpj(db_session, cnpj))
+    assert existing is not None
+    run(
+        companies_repo.upsert_company(
+            db_session,
+            CompanyUpsert(cnpj=cnpj, import_id=existing.import_id, trade_name=fantasia),
+            now=clock.now(),
+        )
     )
 
 
+def _company(
+    ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any], nome: str
+) -> Any:
+    row = run(companies_repo.get_company(db_session, ctx.companies[nome]))
+    assert row is not None
+    return row
+
+
 @then(parsers.parse('existe {n:d} empresa com o CNPJ "{cnpj}"'))
-def _then_3(n: int, cnpj: str) -> None:
-    raise NotImplementedError('F0-24: existe {n:d} empresa com o CNPJ "{cnpj}"')
+def _then_3(n: int, cnpj: str, db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    count = run(
+        db_session.scalar(
+            select(func.count()).select_from(CompanyRow).where(CompanyRow.cnpj == cnpj)
+        )
+    )
+    assert count == n
 
 
 @then(parsers.parse('a cidade da empresa "{nome}" é "{cidade}"'))
-def _then_4(nome: str, cidade: str) -> None:
-    raise NotImplementedError('F0-24: a cidade da empresa "{nome}" é "{cidade}"')
+def _then_4(
+    nome: str, cidade: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert _company(ctx, db_session, run, nome).city == cidade
 
 
 @then(parsers.parse('o nome fantasia da empresa "{nome}" é "{fantasia}"'))
-def _then_5(nome: str, fantasia: str) -> None:
-    raise NotImplementedError('F0-24: o nome fantasia da empresa "{nome}" é "{fantasia}"')
+def _then_5(
+    nome: str, fantasia: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert _company(ctx, db_session, run, nome).trade_name == fantasia
 
 
 @when(

@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import os
 import socket
+import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any, TypeVar
@@ -29,7 +30,11 @@ from sqlalchemy.pool import NullPool
 from app.core.clock import FrozenClock
 from app.core.logging import JsonFormatter, RedactingFilter
 from app.core.settings import Settings
-from app.repositories.models import Base
+from app.domain.enums import ImportKind
+from app.repositories import companies as companies_repo
+from app.repositories import imports as imports_repo
+from app.repositories.models import Base, CompanyRow
+from app.repositories.types import CompanyUpsert
 from tests.fixtures.cnpj import CnpjFactory
 
 T = TypeVar("T")
@@ -270,3 +275,35 @@ def _guard_name_resolution_and_datagrams(
     monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
     monkeypatch.setattr(socket.socket, "sendto", sendto)
     monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
+
+
+@pytest.fixture
+def make_company(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> Callable[..., CompanyRow]:
+    """`make_company(name="Exemplo Ltda", cnpj=None, **campos)`; uma importação por teste."""
+    import_id: list[uuid.UUID] = []
+
+    def _make(name: str = "Exemplo Ltda", cnpj: str | None = None, **campos: Any) -> CompanyRow:
+        if not import_id:
+            created_id, _ = run(
+                imports_repo.create_import(
+                    db_session,
+                    kind=ImportKind.COMPANIES,
+                    filename="make_company.csv",
+                    sha256=uuid.uuid4().hex * 2,
+                    now=TEST_NOW,
+                )
+            )
+            import_id.append(created_id)
+        data = CompanyUpsert(
+            cnpj=cnpj or cnpj_factory.numeric(),
+            import_id=import_id[0],
+            **{"legal_name": name, **campos},
+        )
+        company_id, _ = run(companies_repo.upsert_company(db_session, data, now=TEST_NOW))
+        row = run(companies_repo.get_company(db_session, company_id))
+        assert row is not None
+        return row
+
+    return _make

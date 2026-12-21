@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -9,12 +10,15 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from pytest_bdd import given, parsers, scenarios, then, when
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, insert, text
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app.repositories.models import Base
-from tests.conftest import _alembic
+from app.repositories import companies as companies_repo
+from app.repositories.models import Base, CompanyRow
+from tests.acceptance.conftest import ScenarioState
+from tests.conftest import TEST_NOW, _alembic
 
 scenarios("f0/migracao.feature")
 
@@ -157,10 +161,31 @@ def _then_13(mig: dict[str, Any]) -> None:
 
 
 @when(parsers.parse('outra linha de empresa com CNPJ "{cnpj}" é inserida direto no banco'))
-def _when_14(cnpj: str) -> None:
-    raise NotImplementedError(
-        'F0-26: outra linha de empresa com CNPJ "{cnpj}" é inserida direto no banco'
-    )
+def _when_14(
+    cnpj: str, ctx: ScenarioState, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    existing = run(companies_repo.get_company_by_cnpj(db_session, cnpj))
+    assert existing is not None
+    now = TEST_NOW
+
+    async def _insert() -> None:
+        async with db_session.begin_nested():
+            await db_session.execute(
+                insert(CompanyRow).values(
+                    id=uuid.uuid4(),
+                    cnpj=cnpj,
+                    cnpj_root=cnpj[:8],
+                    is_head=cnpj[8:12] == "0001",
+                    import_id=existing.import_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+    try:
+        run(_insert())
+    except IntegrityError as exc:
+        ctx.error = exc
 
 
 @when(parsers.parse('um contato é inserido direto no banco com dono "{dono}"'))
@@ -174,5 +199,5 @@ def _when_16(operacao: str) -> None:
 
 
 @then(parsers.parse("o banco recusa a operação por violação de restrição"))
-def _then_17() -> None:
-    raise NotImplementedError("F0-26: o banco recusa a operação por violação de restrição")
+def _then_17(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, IntegrityError)

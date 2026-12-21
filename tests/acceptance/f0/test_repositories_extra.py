@@ -10,10 +10,13 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.constants import REJECTED_REPORT_MAX_ENTRIES
-from app.domain.enums import ImportKind, ImportStatus
+from app.domain.enums import CompanyDomainState, Eligibility, ImportKind, ImportStatus
+from app.repositories import companies as companies_repo
 from app.repositories import imports as imports_repo
-from app.repositories.models import ImportRow
+from app.repositories.models import CompanyRow, ImportRow
+from app.repositories.types import CompanyUpsert
 from tests.conftest import TEST_NOW
+from tests.fixtures.cnpj import CnpjFactory
 
 SHA = hashlib.sha256(b"arquivo").hexdigest()
 
@@ -124,3 +127,154 @@ def test_finish_import_trunca_o_relatorio(
     row = run(imports_repo.get_import(db_session, import_id))
     assert row is not None
     assert len(row.rejected_report) == REJECTED_REPORT_MAX_ENTRIES
+
+
+# --- companies (F0-24; R16, R15) ---
+
+
+def _import_id(run: Callable[..., Any], s: AsyncSession) -> Any:
+    return _create(run, s)[0]
+
+
+def _up(import_id: Any, cnpj: str, **kw: Any) -> CompanyUpsert:
+    return CompanyUpsert(cnpj=cnpj, import_id=import_id, **kw)
+
+
+def test_upsert_company_novo_e_regravado(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    imp = _import_id(run, db_session)
+    cnpj = cnpj_factory.numeric(order="0002")
+    cid, created = run(
+        companies_repo.upsert_company(
+            db_session, _up(imp, cnpj, legal_name="A", city="Niterói", state="RJ"), now=TEST_NOW
+        )
+    )
+    assert created is True
+    row = run(companies_repo.get_company(db_session, cid))
+    assert row is not None
+    assert (row.cnpj_root, row.is_head) == (cnpj[:8], False)
+    assert row.eligibility == Eligibility.PENDING
+    run(companies_repo.set_eligibility(db_session, cid, Eligibility.ELIGIBLE, now=TEST_NOW))
+    imp2, _ = _create(run, db_session, ImportKind.REVIEW_DECISIONS)
+    later = TEST_NOW.replace(hour=15)
+    cid2, created2 = run(
+        companies_repo.upsert_company(
+            db_session, _up(imp2, cnpj, legal_name="", trade_name="T"), now=later
+        )
+    )
+    assert (cid2, created2) == (cid, False)
+    row = run(companies_repo.get_company_by_cnpj(db_session, cnpj))
+    assert row is not None
+    assert (row.legal_name, row.city, row.state, row.trade_name) == ("A", "Niterói", "RJ", "T")
+    assert (row.import_id, row.updated_at, row.created_at) == (imp2, later, TEST_NOW)
+    assert row.eligibility == Eligibility.ELIGIBLE
+    assert run(companies_repo.get_company_by_cnpj(db_session, "00000000000000")) is None
+
+
+def test_bulk_upsert_companies(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    imp = _import_id(run, db_session)
+    first = cnpj_factory.numeric()
+    run(companies_repo.upsert_company(db_session, _up(imp, first, city="X"), now=TEST_NOW))
+    rows = [_up(imp, first), _up(imp, cnpj_factory.numeric(), city="Y")]
+    result = run(companies_repo.bulk_upsert_companies(db_session, rows, now=TEST_NOW))
+    assert (result.created, result.updated) == (1, 1)
+    kept = run(companies_repo.get_company_by_cnpj(db_session, first))
+    assert kept is not None
+    assert kept.city == "X"
+    assert run(companies_repo.count_companies(db_session, imp)) == 2
+    empty = run(companies_repo.bulk_upsert_companies(db_session, [], now=TEST_NOW))
+    assert (empty.created, empty.updated) == (0, 0)
+
+
+def test_bulk_upsert_companies_recusa_excesso_e_repetidos(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    imp = _import_id(run, db_session)
+    base = cnpj_factory.numeric()
+    with pytest.raises(ValueError, match="CNPJ repetido"):
+        run(companies_repo.bulk_upsert_companies(db_session, [_up(imp, base)] * 2, now=TEST_NOW))
+    with pytest.raises(ValueError, match="no máximo"):
+        run(companies_repo.bulk_upsert_companies(db_session, [_up(imp, base)] * 1001, now=TEST_NOW))
+
+
+def test_set_domain_state_guarda_do_confirmed(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    imp = _import_id(run, db_session)
+    cid, _ = run(
+        companies_repo.upsert_company(db_session, _up(imp, cnpj_factory.numeric()), now=TEST_NOW)
+    )
+    later = TEST_NOW.replace(hour=15)
+
+    def state(at: Any, new: CompanyDomainState, force: bool = False) -> bool:
+        return bool(run(companies_repo.set_domain_state(db_session, cid, new, now=at, force=force)))
+
+    def read() -> CompanyRow:
+        row = run(companies_repo.get_company(db_session, cid))
+        assert row is not None
+        return row
+
+    assert state(TEST_NOW, CompanyDomainState.CONFIRMED) is True
+    assert state(later, CompanyDomainState.CONFIRMED) is True
+    assert read().domain_state_at == TEST_NOW  # não mudou, não regrava
+    assert state(later, CompanyDomainState.REVIEW_REQUIRED) is False
+    assert read().domain_state == CompanyDomainState.CONFIRMED
+    assert state(later, CompanyDomainState.REVIEW_REQUIRED, force=True) is True
+    assert (read().domain_state, read().domain_state_at) == (
+        CompanyDomainState.REVIEW_REQUIRED,
+        later,
+    )
+
+
+def test_mark_searched(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    imp = _import_id(run, db_session)
+    cid, _ = run(
+        companies_repo.upsert_company(db_session, _up(imp, cnpj_factory.numeric()), now=TEST_NOW)
+    )
+    run(companies_repo.mark_searched(db_session, cid, now=TEST_NOW))
+    row = run(companies_repo.get_company(db_session, cid))
+    assert row is not None
+    assert row.last_search_at == TEST_NOW
+
+
+def test_list_companies_for_seeding_ordem_e_cursor(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj_factory: CnpjFactory
+) -> None:
+    imp = _import_id(run, db_session)
+    a = cnpj_factory.numeric()
+    b = cnpj_factory.numeric()
+    expected = sorted(
+        [a, cnpj_factory.branch_of(a, "0002"), cnpj_factory.branch_of(a, "0003"), b],
+        key=lambda c: (c[:8], c[8:12] != "0001", c),
+    )
+    shuffled = [expected[2], expected[3], expected[0], expected[1]]
+    run(
+        companies_repo.bulk_upsert_companies(
+            db_session, [_up(imp, c) for c in shuffled], now=TEST_NOW
+        )
+    )
+    assert run(companies_repo.count_companies(db_session, imp)) == 4
+    collected: list[str] = []
+    cursor = None
+    while True:
+        page = run(
+            companies_repo.list_companies_for_seeding(db_session, imp, after_cnpj=cursor, limit=1)
+        )
+        if not page:
+            break
+        collected.append(page[0].cnpj)
+        cursor = page[-1].cnpj
+    assert collected == expected
+    assert expected[0][8:12] == "0001"
+    for bad in (0, 1001):
+        with pytest.raises(ValueError, match="limit deve"):
+            run(
+                companies_repo.list_companies_for_seeding(
+                    db_session, imp, after_cnpj=None, limit=bad
+                )
+            )
