@@ -867,7 +867,7 @@ def test_process_cancelado_durante_a_leitura_propaga_cancelled_error(
         ("a/b\\c.csv", "c.csv"),
         ("le\x00ads\u202e.csv", "leads.csv"),
         ("x" * 400 + ".csv", ("x" * 400 + ".csv")[:255]),
-        ("dir/", ""),
+        ("dir/", "upload.csv"),
     ],
 )
 def test_safe_filename_tira_diretorio_controle_e_limita(bruto: str, esperado: str) -> None:
@@ -886,3 +886,58 @@ def test_nome_com_caminho_windows_grava_so_o_arquivo(
     _importar_resumo(run, deps, arq, "C:\\Users\\fulano\\Desktop\\leads.csv")
     (linha,) = _linhas(run, db_session)
     assert linha.filename == "leads.csv"
+
+
+def test_duplo_cancelamento_na_leitura_propaga_cancelled_error_sem_valueerror(
+    run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N5: o segundo cancelamento não pode fazer o `finally` fechar o gerador ainda em execução."""
+    entrou = threading.Event()
+    liberar = threading.Event()
+
+    def lento() -> Iterator[list[int]]:
+        entrou.set()
+        liberar.wait(5)
+        yield [1]
+
+    monkeypatch.setattr(runner, "iter_batches", lambda _source: lento())
+
+    async def go() -> None:
+        tarefa = asyncio.create_task(runner._read_decisions(cast(Any, object())))
+        await asyncio.to_thread(entrou.wait, 5)
+        tarefa.cancel()
+        await asyncio.sleep(0.05)
+        tarefa.cancel()
+        asyncio.get_running_loop().call_later(0.1, liberar.set)
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+
+    run(go())
+
+
+def test_duplo_cancelamento_na_copia_propaga_e_apaga_o_temporario(
+    run: Callable[..., Any], deps: Deps, tmpdir_vazio: Path
+) -> None:
+    fluxo = _FluxoLento()
+
+    async def go() -> None:
+        tarefa = asyncio.create_task(
+            runner._begin(
+                deps,
+                stream=fluxo,  # type: ignore[arg-type]
+                filename="x.csv",
+                kind=ImportKind.COMPANIES,
+                opener=runner.open_companies_csv,
+                reprocess=False,
+            )
+        )
+        await asyncio.to_thread(fluxo.entrou.wait, 5)
+        tarefa.cancel()
+        await asyncio.sleep(0.05)
+        tarefa.cancel()
+        asyncio.get_running_loop().call_later(0.1, fluxo.liberar.set)
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+
+    run(go())
+    assert list(tmpdir_vazio.iterdir()) == []

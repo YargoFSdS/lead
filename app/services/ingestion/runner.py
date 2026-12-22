@@ -63,19 +63,36 @@ async def _in_thread[T](fn: Callable[..., T], *args: object) -> T:
     """Roda `fn` em thread; se cancelado, espera a thread terminar antes de propagar.
 
     Assim o chamador só limpa (apaga temporário, fecha gerador) depois de a thread parar.
+    Cancelamentos repetidos durante a espera não interrompem a espera; o cancelamento
+    é relançado no fim.
     """
     work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
     try:
         return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        await asyncio.gather(work, return_exceptions=True)
-        raise
+    except asyncio.CancelledError as first:
+        cancel_error: asyncio.CancelledError = first
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError as again:
+            cancel_error = again
+    raise cancel_error
+
+
+_UNSAFE_CATEGORIES = frozenset(
+    {"Cc", "Cf", "Zl", "Zp", "Cs"}
+)  # controle, formato, separadores, substitutos
+_FILENAME_FALLBACK = "upload.csv"
 
 
 def _safe_filename(raw: str) -> str:
-    """R17: só o nome, nunca o diretório (separadores `/` e `\\`), sem controle/formatação."""
-    clean = "".join(ch for ch in raw if unicodedata.category(ch) not in ("Cc", "Cf"))
-    return clean.replace("\\", "/").rsplit("/", 1)[-1][:_FILENAME_MAX]
+    """R17: só o nome, nunca o diretório (separadores `/` e `\\`), sem controle/formatação.
+
+    Remove também separadores de linha/parágrafo e substitutos soltos; se nada sobrar, usa o padrão.
+    """
+    clean = "".join(ch for ch in raw if unicodedata.category(ch) not in _UNSAFE_CATEGORIES)
+    name = clean.replace("\\", "/").rsplit("/", 1)[-1][:_FILENAME_MAX]
+    return name or _FILENAME_FALLBACK
 
 
 def _discard(path: Path) -> None:
