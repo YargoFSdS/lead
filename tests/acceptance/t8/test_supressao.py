@@ -365,6 +365,11 @@ def corpo_tem_contagens_supressao(
         assert corpo[campo2] == int(n2)
 
 
+@then(parsers.re(r'^o corpo tem "(?P<campo>[^"]*)" igual a (?P<valor>true|false)$'))
+def corpo_tem_booleano(t8: T8State, campo: str, valor: str) -> None:
+    assert _resposta(t8).json()[campo] is (valor == "true")
+
+
 @then(parsers.re(r'^não existe contato com o hash de "(?P<valor>[^"]*)"$'))
 def nao_existe_contato(t8: T8State, settings: Settings, run: Any, valor: str) -> None:
     digest = _digest(valor, t8_pepper(t8, settings))
