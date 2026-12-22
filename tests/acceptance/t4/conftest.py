@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 import pytest
-from pytest_bdd import given, parsers
+from pytest_bdd import given, parsers, then
 
 from app.core.clock import FrozenClock
 from app.core.settings import Settings
@@ -26,10 +27,18 @@ from app.providers.http.ip_policy import IpPolicy
 from app.providers.http.safe_fetcher import SafeHttpFetcher
 from tests.conftest import Fakes
 from tests.fixtures.t4.concorrencia import LockingRateLimits
-from tests.fixtures.t4.rede import FakeNet, html, redirect, status
+from tests.fixtures.t4.rede import FakeNet, Reply, Sent, html, redirect, status
 from tests.fixtures.t4.servidor import interpreta
+from tests.fixtures.t4.sites import rotas_do_site
 
 FIXTURES_T4 = Path(__file__).parents[2] / "fixtures" / "t4"
+SITES_T4 = FIXTURES_T4 / "sites"
+_ESQUEMAS_DO_SITE = ("http", "https")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Registra o marcador `marco1` das features da T4 (sem ele a coleta é recusada)."""
+    config.addinivalue_line("markers", "marco1: marco 1 da trilha T4 (fetcher seguro)")
 
 
 @dataclass
@@ -215,3 +224,182 @@ def _dado_proxy(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
     for nome in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         monkeypatch.setenv(nome, url)
         monkeypatch.setenv(nome.lower(), url)
+
+
+@then("nenhuma consulta DNS foi feita")
+def _entao_sem_consulta_dns(t4: T4World) -> None:
+    assert t4.fakes.dns.host_calls == []
+    assert t4.fakes.dns.mx_calls == []
+
+
+@then("nenhuma requisição HTTP foi feita")
+def _entao_sem_requisicao_http(t4: T4World) -> None:
+    assert t4.net.sent == []
+
+
+@then("nenhum sleep real foi executado")
+def _entao_sem_sleep_real(t4: T4World) -> None:
+    assert t4.real_sleeps == []
+
+
+# --- Steps comuns de site (T4-19): usados por robots_e_crawl e etapa_contacts ----------
+
+
+def _ip_do_host(t4: T4World, host: str) -> str:
+    return t4.dns_ips[host][0]
+
+
+def _serve_url(t4: T4World, url: str, reply: Reply) -> None:
+    partes = urlsplit(url)
+    host = partes.hostname or ""
+    t4.net.serve(
+        _ip_do_host(t4, host),
+        host,
+        reply,
+        path=partes.path or "/",
+        scheme=partes.scheme,
+    )
+
+
+def _reply_de_fixture(nome: str) -> Reply:
+    """200 com o arquivo bruto da fixture: bytes sem decodificar, para as maliciosas."""
+    corpo = (FIXTURES_T4 / nome).read_bytes()
+    return Reply(status=200, headers={"content-type": "text/html; charset=utf-8"}, chunks=(corpo,))
+
+
+def _serve_fixture_nos_dois_esquemas(t4: T4World, host: str, caminho: str, nome: str) -> None:
+    reply = _reply_de_fixture(nome)
+    for esquema in _ESQUEMAS_DO_SITE:
+        t4.net.serve(_ip_do_host(t4, host), host, reply, path=caminho, scheme=esquema)
+
+
+def _reply_de_status_ou_timeout(texto: str) -> Reply:
+    if texto == "timeout":
+        return Reply(raises=httpx.ReadTimeout(""))
+    return status(int(texto.removeprefix("status ")))
+
+
+def _reply_robots(forma: str) -> Reply:
+    if forma == "timeout":
+        return Reply(raises=httpx.ReadTimeout(""))
+    if (corpo := re.fullmatch(r"corpo de (\d+) bytes", forma)) is not None:
+        return Reply(
+            status=200,
+            headers={"content-type": "text/plain"},
+            chunks=(b"a" * int(corpo.group(1)),),
+        )
+    if forma.endswith("com corpo vazio"):
+        return Reply(status=200, headers={"content-type": "text/plain"}, chunks=())
+    if forma.endswith("com Content-Type text/html"):
+        return html(content_type="text/html")
+    return status(int(forma.split()[1]))
+
+
+def _caminho_de(sent: Sent) -> str:
+    return sent.path.split("?", 1)[0]
+
+
+@given(parsers.re(r'o site "(?P<host>[^"]*)" serve as páginas da fixture "(?P<nome>[^"]*)"'))
+def _dado_site_serve_paginas(host: str, nome: str, t4: T4World) -> None:
+    ip = _ip_do_host(t4, host)
+    for caminho, corpo in rotas_do_site(SITES_T4 / nome).items():
+        for esquema in _ESQUEMAS_DO_SITE:
+            t4.net.serve(ip, host, html(corpo), path=caminho, scheme=esquema)
+    # o resto do host responde 404: rota sem caminho nem esquema, de menor prioridade
+    t4.net.serve(ip, host, status(404))
+
+
+@given(parsers.re(r'a home de "(?P<host>[^"]*)" é a fixture "(?P<nome>[^"]*)"'))
+def _dado_home_e_fixture(host: str, nome: str, t4: T4World) -> None:
+    _serve_fixture_nos_dois_esquemas(t4, host, "/", nome)
+
+
+@given(
+    parsers.re(r'a página "(?P<caminho>[^"]*)" de "(?P<host>[^"]*)" é a fixture "(?P<nome>[^"]*)"')
+)
+def _dado_pagina_e_fixture(caminho: str, host: str, nome: str, t4: T4World) -> None:
+    _serve_fixture_nos_dois_esquemas(t4, host, caminho, nome)
+
+
+@given(parsers.re(r'"(?P<url>[^"]*)" responde status (?P<codigo>\d{3})$'))
+def _dado_url_status(url: str, codigo: str, t4: T4World) -> None:
+    _serve_url(t4, url, status(int(codigo)))
+
+
+@given(parsers.re(r'"(?P<url>[^"]*)" responde com Content-Type "(?P<tipo>[^"]*)"'))
+def _dado_url_content_type(url: str, tipo: str, t4: T4World) -> None:
+    _serve_url(t4, url, html(content_type=tipo))
+
+
+@given(
+    parsers.re(
+        r'"(?P<primeira>[^"]*)" e "(?P<segunda>[^"]*)" '
+        r"respondem (?P<resposta>status \d{3}|timeout)$"
+    )
+)
+def _dado_dois_urls_respondem(primeira: str, segunda: str, resposta: str, t4: T4World) -> None:
+    for url in (primeira, segunda):
+        _serve_url(t4, url, _reply_de_status_ou_timeout(resposta))
+
+
+@given(parsers.re(r'"(?P<url>[^"]*)" falha na conexão$'))
+def _dado_url_falha_na_conexao(url: str, t4: T4World) -> None:
+    _serve_url(t4, url, Reply(raises=httpx.ConnectError("")))
+
+
+@given(parsers.re(r'"(?P<url>[^"]*)" responde a fixture "(?P<nome>[^"]*)"'))
+def _dado_url_responde_fixture(url: str, nome: str, t4: T4World) -> None:
+    _serve_url(t4, url, _reply_de_fixture(nome))
+
+
+@given(
+    parsers.re(
+        r'"(?P<url>[^"]*)" redireciona para uma URL de "(?P<host>[^"]*)" '
+        r"com caminho de (?P<n>\d+) caracteres"
+    )
+)
+def _dado_redireciona_caminho_longo(url: str, host: str, n: str, t4: T4World) -> None:
+    caminho = "/" + "a" * (int(n) - 1)
+    esquema = urlsplit(url).scheme
+    _serve_url(t4, url, redirect(f"{esquema}://{host}{caminho}", status=301))
+    t4.net.serve(_ip_do_host(t4, host), host, html(), path=caminho, scheme=esquema)
+
+
+@given(parsers.re(r"MAX_PAGES_PER_DOMAIN é (?P<n>\d+)$"))
+def _dado_max_paginas(n: str, t4: T4World) -> None:
+    t4.settings.max_pages_per_domain = int(n)
+
+
+@given(parsers.re(r"DOMAIN_TTL_DAYS é (?P<n>\d+)$"))
+def _dado_ttl_dias(n: str, t4: T4World) -> None:
+    t4.settings.domain_ttl_days = int(n)
+
+
+@given(
+    parsers.re(
+        r'o robots.txt de "(?P<host>[^"]*)" responde '
+        r"(?P<forma>status \d{3} com corpo vazio|status \d{3} com Content-Type text/html"
+        r"|status \d{3}|timeout|corpo de \d+ bytes)$"
+    )
+)
+def _dado_robots_forma(host: str, forma: str, t4: T4World) -> None:
+    t4.net.robots(host, _reply_robots(forma))
+
+
+@then(parsers.re(r'nenhuma requisição HTTP foi para o caminho "(?P<caminho>[^"]*)"'))
+def _entao_nenhuma_requisicao_no_caminho(caminho: str, t4: T4World) -> None:
+    assert all(_caminho_de(s) != caminho for s in t4.net.sent)
+
+
+@then(
+    parsers.re(
+        r'exatamente (?P<n>\d+) requisição HTTP foi feita para o caminho "(?P<caminho>[^"]*)"'
+    )
+)
+def _entao_n_requisicoes_no_caminho(n: str, caminho: str, t4: T4World) -> None:
+    assert sum(1 for s in t4.net.sent if _caminho_de(s) == caminho) == int(n)
+
+
+@then(parsers.re(r'nenhuma consulta DNS foi feita para "(?P<host>[^"]*)"'))
+def _entao_sem_consulta_dns_para(host: str, t4: T4World) -> None:
+    assert t4.fakes.dns.host_calls.count(host) == 0
