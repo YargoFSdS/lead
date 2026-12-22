@@ -16,10 +16,10 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | especificado |
 | AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | especificado |
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
-| AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | especificado |
+| AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | parcial: verificação por e-mail provada pela T6 (2026-12-22); crawl por domínio pendente T4 |
 | AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | parcial: importação provada na T1; exportação pendente T8 |
 | AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | especificado |
-| AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature` | especificado |
+| AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature`, `validacao_telefone_etapa.py` | provado (T6, 2026-12-22) |
 | AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | especificado |
 | AC14 | Precisão de domínio ≥ 95% na amostra rotulada | `@AC14` | T3 `avaliacao.feature` | especificado |
 | AC15 | Custo por contato útil medido antes de escalar | `@AC15`, `@AC15b` | F2 `metricas_piloto.feature` | especificado |
@@ -36,6 +36,17 @@ Entrega em `docs/entregas/f0.md`. `make lint type test`: 1074 testes verdes (rev
 | t2 a t8, integração | `tests/acceptance/t*/`, `tests/integration/` | especificado (steps das trilhas ainda não ativos; a F0 entrega os steps compartilhados e os stubs). T1: ver "Estado da T1" abaixo |
 
 AC01 e AC02 provados pela T1 (2026-12-22). AC10 com a parte de importação provada. Os demais seguem "especificado" até as trilhas T2 a T8.
+
+## Estado da T6 (2026-12-22)
+
+Entrega em `docs/entregas/t6.md`. `uv run pytest tests/unit tests/acceptance`: 2074 passam, 1 pulado (`@pendente`, T8). Cenários de `tests/acceptance/t6/`: 66 de 66 verdes (178 casos coletados). Cobertura dos pacotes da T6: 99%. Decisão pendente do dono: M4 do revisor-seguranca (muda a R15). Pendência de core: regex `_ELEVEN_DIGITS` de `app/core/logging.py` mascara trechos de UUID.
+
+| Arquivo | Cenários | Verdes | Estado |
+|---|---|---|---|
+| `resolvedor_dns.feature` | 13 | 13 | verde |
+| `validacao_telefone.feature` | 9 | 9 | verde |
+| `validacao_email_gratuita.feature` | 19 | 19 | verde |
+| `verificacao_email_paga.feature` | 25 | 25 | verde |
 
 ## Estado da T1 (2026-12-22)
 
