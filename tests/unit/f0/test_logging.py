@@ -51,6 +51,11 @@ def test_mask(value: str, expected: str) -> None:
         "cnpj 11.222.333/0001-81 e 11222333000181 e 12.ABC.345/01DE-35 fim",
         "id 3f2b8c1e-5521-4999-9888-551199998888 ok",
         "custo 0.005000 usd, 54321 itens",
+        "id 7f96314e-8e9b-4c0f-b0ca-c12345678901 ok",
+        "7f96314e-8e9b-4c0f-b0ca-c12345678901",
+        "job 7f96314e-8e9b-4c0f-b0ca-c12345678901.",
+        "7f96314e-8e9b-4c0f-b0ca-123456789012",
+        "id 7F96314E-8E9B-4C0F-B0CA-C12345678901 ok",
     ],
 )
 def test_mask_text_keeps(text: str) -> None:
@@ -82,12 +87,26 @@ def test_mask_text_keeps(text: str) -> None:
         ("cpf 123-456-789-09 fim", "123-456-789"),
         ("cpf 123\u2013456\u2013789\u201309 fim", "123\u2013456"),
         ("mail contato%40empresa.example fim", "contato%40"),
+        ("cpf 12345678909 id 7f96314e-8e9b-4c0f-b0ca-c12345678901", "12345678909"),
+        ("id 7f96314e-8e9b-4c0f-b0ca-c12345678901 tel 21 2222-3333", "2222-3333"),
+        ("7f96314e-8e9b-4c0f-b0ca-c12345678901 11987654321", "11987654321"),
+        ("7f96314e-8e9b-4c0f-b0ca-c12345678901-12345678909", "12345678909"),
+        ("7f96314e-8e9b-4c0f-b0ca-c12345678901;cpf 123.456.789-09", "123.456.789-09"),
+        (
+            "7f96314e-8e9b-4c0f-b0ca-c12345678901@empresa.example",
+            "7f96314e-8e9b-4c0f-b0ca-c12345678901",
+        ),
     ],
 )
 def test_mask_text_masks(text: str, forbidden: str) -> None:
     out = mask_text(text)
     assert forbidden not in out
     assert out != text
+
+
+def test_mask_text_preserves_uuid_next_to_cpf() -> None:
+    out = mask_text("cpf 12345678909 id 7f96314e-8e9b-4c0f-b0ca-c12345678901")
+    assert out == "cpf *********** id 7f96314e-8e9b-4c0f-b0ca-c12345678901"
 
 
 def test_mask_text_email_in_sentence() -> None:

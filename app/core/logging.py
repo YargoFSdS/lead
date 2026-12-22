@@ -38,6 +38,13 @@ _PHONE_EXTRA = (
     ),
 )
 _EMAIL_ENCODED = re.compile(r"[A-Za-z0-9._%+\-]+%40[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE)
+# UUID canônico (8-4-4-4-12 hex) com bordas: não pode colar em letra, dígito ou
+# caractere de e-mail. Os spans de UUID ficam intactos; o resto do texto é mascarado.
+_UUID_SPAN = re.compile(
+    r"(?<![0-9A-Za-z@%+_])"
+    r"([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"
+    r"(?!\.?[0-9A-Za-z@%+_])"
+)
 
 
 def _mask_email(value: str) -> str:
@@ -70,6 +77,14 @@ def mask(value: str) -> str:
 
 def mask_text(text: str) -> str:
     """Mascara dados pessoais em texto livre; CNPJ, UUID e datas passam intactos."""
+    # índices pares: texto fora de UUID (mascarado); índices ímpares: UUID (intacto)
+    pieces = _UUID_SPAN.split(text)
+    return "".join(
+        piece if index % 2 else _mask_contacts(piece) for index, piece in enumerate(pieces)
+    )
+
+
+def _mask_contacts(text: str) -> str:
     text = _EMAIL.sub(lambda m: _mask_email(m.group(0)), text)
     text = _CPF_FORMATTED.sub("***.***.***-**", text)
     text = _ELEVEN_DIGITS.sub("***********", text)
