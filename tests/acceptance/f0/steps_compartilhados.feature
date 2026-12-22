@@ -1,5 +1,5 @@
 # language: pt
-# NOVO 2026-12-21 (plano F0) — aguarda aprovação do dono. Não está na spec 00 §7.
+# NOVO 2026-12-21 (plano F0, dúvida D3) — aprovado pelo dono com a Fase 0. Não está na spec 00 §7.
 # Motivo: 22 steps compartilhados de tests/acceptance/conftest.py (spec 00 §9.2) são contrato
 # para as oito trilhas e não são exercitados por nenhum dos seis .feature da Fase 0.
 # Este arquivo usa SOMENTE steps de §9.2 (nenhum step local).
