@@ -5,24 +5,42 @@
 """
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import RetryableError
 from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS
 from app.domain.deps import Deps
-from app.domain.enums import Step, StepOutcome
-from app.domain.models import StepContext, StepResult
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    Department,
+    EvidenceKind,
+    Step,
+    StepOutcome,
+)
+from app.domain.models import ContactClassification, StepContext, StepResult
 from app.domain.ports import StepHandler
+from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
+from app.repositories import evidence as evidence_repo
+from app.repositories.types import ContactUpsert, EvidenceCreate
 from app.services._stub import PassThroughHandler
+from app.services.contact_extraction import SiteContact, extract_contacts
+from app.services.contact_extraction.extractor import MAX_CONTACTS_PER_TYPE
 from app.services.crawling import queries
 from app.services.crawling.crawler import CrawlResult, CrawlStatus, DomainCrawler
+from app.services.crawling.merge import merge_contacts
 
 logger = logging.getLogger(__name__)
 
 MAX_DOMAINS_PER_COMPANY: Final = 3  # spec 04 §4, R34
 CRAWL_TEMPORARY_FAILURE: Final = "CRAWL_TEMPORARY_FAILURE"
+CLASSIFIER_ERROR_RULE: Final = "t4/classifier-error"
+_FORBIDDEN_CHARS: Final = str.maketrans("", "", "\x00\x1f")  # ADR-0007: o repositório recusa
 
 # CrawlResult.counters -> catálogo de contadores do job (R35)
 _CRAWL_COUNTER_KEYS: Final = (
@@ -59,9 +77,12 @@ class ContactsStepHandler:
         retry_after: list[float] = []
         crawled = 0
         for target in eligible.targets:
-            result = await self._crawl_one(target)
-            if result is None:  # fresco na releitura
+            done = await self._crawl_one(target)
+            if done is None:  # fresco na releitura
                 continue
+            result, contact_counters = done
+            for chave, valor in contact_counters.items():
+                _add(counters, chave, valor)
             if result.status is CrawlStatus.TEMPORARY_FAILURE:
                 failures.append(target)
                 if result.retry_after_seconds is not None:
@@ -94,7 +115,9 @@ class ContactsStepHandler:
             return self._skipped(ctx, "DOMAIN_FRESH")
         return StepResult(outcome=StepOutcome.DONE, next_step=Step.VALIDATE_FREE, counters=counters)
 
-    async def _crawl_one(self, target: queries.DomainTarget) -> CrawlResult | None:
+    async def _crawl_one(
+        self, target: queries.DomainTarget
+    ) -> tuple[CrawlResult, dict[str, int]] | None:
         """R30: exclusão, releitura, crawl sem transação e gravação final (`None` = fresco)."""
         deps = self._deps
         async with deps.rate_limits.exclusive(f"crawl:{target.domain_id}"):
@@ -105,13 +128,128 @@ class ContactsStepHandler:
                 return None
             result = await self._crawler.crawl(target.fqdn)
             if result.status is CrawlStatus.TEMPORARY_FAILURE:
-                return result
+                return result, {}
+            # R33: juntar -> teto -> supressão -> classificação, tudo fora de transação.
+            merged = merge_contacts(
+                [
+                    extract_contacts(
+                        p.html,
+                        page_url=p.url,
+                        page_kind=p.kind,
+                        site_fqdn=target.fqdn,
+                        captured_at=p.fetched_at,
+                    ).contacts
+                    for p in result.pages
+                ],
+                cap_per_type=MAX_CONTACTS_PER_TYPE,
+            )
+            counters: dict[str, int] = {}
+            ready: list[tuple[SiteContact, ContactClassification]] = []
+            for item in merged.contacts:
+                contact = item.contact
+                if await deps.suppression.is_suppressed(contact.type, contact.normalized_value):
+                    _add(counters, "contacts.suppressed", 1)
+                    continue
+                ready.append((item, self._classify(item, target)))
             now = deps.clock.now()
             async with deps.session_factory() as session, session.begin():
+                known = await queries.site_contact_keys(session, target.domain_id)
+                for item, verdict in ready:
+                    await self._save(session, target, item, verdict, known, now, counters)
                 if result.needs_js:
                     await domains_repo.mark_needs_js(session, target.domain_id)
                 await domains_repo.mark_crawled(session, target.domain_id, now=now)
-            return result
+            return result, counters
+
+    def _classify(self, item: SiteContact, target: queries.DomainTarget) -> ContactClassification:
+        """R32: exceção do classificador vira UNKNOWN; o log não leva o valor."""
+        try:
+            return self._deps.classifier.classify(item.contact)
+        except Exception as exc:
+            logger.warning(
+                "crawl.classifier_error",
+                extra={"domain_id": str(target.domain_id), "error_type": type(exc).__name__},
+            )
+            return ContactClassification(
+                department=Department.UNKNOWN, confidence=0.0, rule_id=CLASSIFIER_ERROR_RULE
+            )
+
+    async def _save(
+        self,
+        session: AsyncSession,
+        target: queries.DomainTarget,
+        item: SiteContact,
+        verdict: ContactClassification,
+        known: set[tuple[ContactType, str]],
+        now: datetime,
+        counters: dict[str, int],
+    ) -> None:
+        """R31 e R33: contato novo = evidência + contato num SAVEPOINT; existente = só contato."""
+        contact = item.contact
+        is_new = (contact.type, contact.normalized_value) not in known
+        try:
+            if is_new:
+                async with session.begin_nested():
+                    saved = await self._upsert(
+                        session, target, item, verdict, now, with_evidence=True
+                    )
+                    if saved is None:
+                        raise _Suppressed
+            else:
+                saved = await self._upsert(session, target, item, verdict, now, with_evidence=False)
+        except _Suppressed:
+            saved = None
+        if saved is None:
+            _add(counters, "contacts.suppressed", 1)
+            return
+        _add(counters, "contacts.found", 1)
+        _add(counters, f"contacts.department.{verdict.department.value.lower()}", 1)
+        _add(counters, "contacts.personal", int(contact.looks_personal))
+        _add(counters, "contacts.deobfuscated", int(contact.deobfuscated))
+
+    async def _upsert(
+        self,
+        session: AsyncSession,
+        target: queries.DomainTarget,
+        item: SiteContact,
+        verdict: ContactClassification,
+        now: datetime,
+        *,
+        with_evidence: bool,
+    ) -> UUID | None:
+        contact = item.contact
+        evidence_id = None
+        if with_evidence:
+            evidence_id = await evidence_repo.add_evidence(
+                session,
+                EvidenceCreate(
+                    domain_id=target.domain_id,
+                    company_id=None,
+                    source_type=contact.source_type,
+                    kind=EvidenceKind.CONTACT_PUBLISHED,
+                    source_url=contact.page_url.translate(_FORBIDDEN_CHARS),
+                    excerpt=item.excerpt.translate(_FORBIDDEN_CHARS),
+                    captured_at=item.captured_at,
+                ),
+                now=now,
+            )
+        return await contacts_repo.upsert_contact(
+            session,
+            ContactUpsert(
+                type=contact.type,
+                normalized_value=contact.normalized_value,
+                origin=ContactOrigin.SITE,
+                domain_id=target.domain_id,
+                department=verdict.department,
+                department_confidence=verdict.confidence,
+                rule_id=verdict.rule_id,
+                evidence_id=evidence_id,
+                looks_personal=contact.looks_personal,
+                deobfuscated=contact.deobfuscated,
+            ),
+            pepper=self._deps.settings.pepper,
+            now=now,
+        )
 
     def _skipped(self, ctx: StepContext, reason: str) -> StepResult:
         logger.info(
@@ -123,6 +261,10 @@ class ContactsStepHandler:
             },
         )
         return StepResult(outcome=StepOutcome.SKIPPED, next_step=Step.VALIDATE_FREE)
+
+
+class _Suppressed(Exception):
+    """Interna: desfaz o SAVEPOINT do contato cujo `upsert_contact` devolveu `None` (R31)."""
 
 
 def _add(counters: dict[str, int], key: str, value: int) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -16,19 +17,35 @@ from app.core.clock import FrozenClock
 from app.core.errors import AppError, ConfigError, RetryableError
 from app.core.settings import Settings
 from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS
-from app.domain.enums import Step, StepOutcome
-from app.domain.models import JobOptions, StepContext, StepResult
+from app.domain.counters import COUNTER_KEYS
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    Department,
+    EvidenceKind,
+    EvidenceSourceType,
+    Step,
+    StepOutcome,
+)
+from app.domain.models import ContactClassification, JobOptions, StepContext, StepResult
+from app.services.contact_extraction.extractor import ExtractionResult, SiteContact
 from app.services.crawling import handler
 from app.services.crawling.crawler import CrawlResult, CrawlStatus
 from app.services.crawling.handler import ContactsStepHandler
 from app.services.crawling.queries import DomainTarget
 from tests.unit.t4._handler_fakes import (
+    FakeClassifier,
     FakeCrawler,
+    FakeSuppression,
     Recorder,
+    make_contacts_repo,
     make_deps,
     make_domains_repo,
+    make_evidence_repo,
     make_queries,
+    page,
     result,
+    site_contact,
     target,
 )
 
@@ -51,12 +68,34 @@ def build(monkeypatch: pytest.MonkeyPatch, clock: FrozenClock, settings: Setting
     def make(
         targets: tuple[DomainTarget, ...],
         plan: dict[str, CrawlResult | BaseException],
+        suppressed: set[str] | None = None,
+        classes: dict[str, ContactClassification] | None = None,
+        boom: set[str] | None = None,
+        none_for: set[str] | None = None,
+        extracted: dict[str, tuple[SiteContact, ...]] | None = None,
         **kw: Any,
     ) -> tuple[ContactsStepHandler, Recorder, FakeCrawler]:
         rec = Recorder()
+        por_url = extracted or {}
         monkeypatch.setattr(handler, "queries", make_queries(rec, targets, **kw))
         monkeypatch.setattr(handler, "domains_repo", make_domains_repo(rec))
-        h = ContactsStepHandler(make_deps(rec, clock, settings))
+        monkeypatch.setattr(handler, "evidence_repo", make_evidence_repo(rec))
+        monkeypatch.setattr(handler, "contacts_repo", make_contacts_repo(rec, none_for=none_for))
+        monkeypatch.setattr(
+            handler,
+            "extract_contacts",
+            lambda html, *, page_url, **_: ExtractionResult(
+                contacts=por_url.get(page_url, ()), counters={}
+            ),
+        )
+        deps = make_deps(
+            rec,
+            clock,
+            settings,
+            suppression=FakeSuppression(rec, suppressed),
+            classifier=FakeClassifier(rec, classes, boom),
+        )
+        h = ContactsStepHandler(deps)
         crawler = FakeCrawler(rec, plan)
         h._crawler = crawler  # type: ignore[assignment]
         return h, rec, crawler
@@ -319,6 +358,7 @@ async def test_ordem_exclusao_releitura_crawl_gravacao(build: Build, clock: Froz
         ("tx_close",),
         ("crawl", "a.example"),
         ("tx_open",),
+        ("site_contact_keys", a.domain_id),
         ("mark_needs_js", a.domain_id),
         ("mark_crawled", a.domain_id, clock.now()),
         ("tx_close",),
@@ -347,3 +387,258 @@ async def test_exclusao_por_dominio_em_sequencia(build: Build) -> None:
         ("exclusive", f"crawl:{b.domain_id}"),
         ("exclusive_end", f"crawl:{b.domain_id}"),
     ]
+
+
+# --- T4-40: supressão, classificação, gravação e contadores (R31, R32, R33, R35) -------------
+
+A_URL = "https://a.example/"
+B_URL = "https://a.example/contato"
+
+
+def _um_dominio(
+    build: Build, contatos: dict[str, tuple[SiteContact, ...]], **kw: Any
+) -> tuple[ContactsStepHandler, Recorder, StepContext]:
+    a = target("a.example")
+    paginas = tuple(page(url) for url in contatos)
+    h, rec, _ = build((a,), {"a.example": result(pages=paginas)}, extracted=contatos, **kw)
+    h._deps.settings  # noqa: B018 (garante que deps existe)
+    return h, rec, _ctx()
+
+
+def _repo(h: ContactsStepHandler, nome: str) -> Any:
+    return getattr(handler, nome)
+
+
+async def test_contato_novo_grava_evidencia_e_depois_contato(
+    build: Build, clock: FrozenClock, settings: Settings
+) -> None:
+    c = site_contact("vendas@a.example", excerpt="Vendas: vendas@a.example")
+    h, rec, ctx = _um_dominio(
+        build,
+        {A_URL: (c,)},
+        classes={
+            "vendas@a.example": ContactClassification(
+                department=Department.SALES, confidence=0.9, rule_id="r/vendas"
+            )
+        },
+    )
+    res = await h.handle(ctx)
+    nomes = [e[0] for e in rec.events]
+    assert nomes.index("add_evidence") < nomes.index("upsert_contact")
+    ev, now_ev = handler.evidence_repo.calls[0]
+    assert ev.kind is EvidenceKind.CONTACT_PUBLISHED
+    assert ev.source_type is EvidenceSourceType.PAGE_TEXT
+    assert ev.company_id is None
+    assert ev.source_url == A_URL
+    assert ev.excerpt == "Vendas: vendas@a.example"
+    dado, pepper, now_up = handler.contacts_repo.calls[0]
+    assert dado.origin is ContactOrigin.SITE
+    assert dado.type is ContactType.EMAIL
+    assert dado.department is Department.SALES
+    assert dado.department_confidence == 0.9
+    assert dado.rule_id == "r/vendas"
+    assert dado.evidence_id is not None
+    assert dado.looks_personal is False
+    assert dado.deobfuscated is False
+    assert pepper == settings.pepper
+    assert now_ev == now_up == clock.now()
+    assert res.counters == {
+        "crawl.domains": 1,
+        "contacts.found": 1,
+        "contacts.department.sales": 1,
+    }
+
+
+async def test_sequencia_dentro_da_transacao_e_savepoint(build: Build) -> None:
+    c = site_contact("vendas@a.example")
+    a_id = None
+    h, rec, ctx = _um_dominio(build, {A_URL: (c,)})
+    await h.handle(ctx)
+    ev = rec.events
+    # supressão e classificação antes da transação de gravação; gravação num SAVEPOINT
+    i_supr = ev.index(("is_suppressed", ContactType.EMAIL, "vendas@a.example"))
+    i_cls = ev.index(("classify", "vendas@a.example"))
+    i_keys = next(i for i, e in enumerate(ev) if e[0] == "site_contact_keys")
+    assert i_supr < i_cls < i_keys
+    assert [e[0] for e in ev[i_keys:]] == [
+        "site_contact_keys",
+        "sp_open",
+        "add_evidence",
+        "upsert_contact",
+        "sp_release",
+        "mark_crawled",
+        "tx_close",
+        "exclusive_end",
+    ]
+    del a_id
+
+
+async def test_contato_existente_nao_cria_evidencia(build: Build) -> None:
+    c = site_contact("vendas@a.example")
+    h, rec, ctx = _um_dominio(
+        build, {A_URL: (c,)}, existing={(ContactType.EMAIL, "vendas@a.example")}
+    )
+    res = await h.handle(ctx)
+    assert handler.evidence_repo.calls == []
+    assert _kinds(rec, "sp_open") == []
+    dado = handler.contacts_repo.calls[0][0]
+    assert dado.evidence_id is None
+    assert res.counters["contacts.found"] == 1
+
+
+async def test_marcas_vao_para_o_repositorio_e_para_os_contadores(build: Build) -> None:
+    c1 = site_contact("joao.silva@a.example", personal=True)
+    c2 = site_contact("vendas@a.example", deobfuscated=True)
+    h, _, ctx = _um_dominio(build, {A_URL: (c1, c2)})
+    res = await h.handle(ctx)
+    por_valor = {d.normalized_value: d for d, _, _ in handler.contacts_repo.calls}
+    assert por_valor["joao.silva@a.example"].looks_personal is True
+    assert por_valor["vendas@a.example"].deobfuscated is True
+    assert res.counters["contacts.personal"] == 1
+    assert res.counters["contacts.deobfuscated"] == 1
+    # as marcas também chegam ao classificador (ADR-0005)
+    recebidos = {c.normalized_value: c for c in h._deps.classifier.received}
+    assert recebidos["joao.silva@a.example"].looks_personal is True
+
+
+async def test_suprimido_nao_classifica_nem_grava_nem_loga(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    ruim = site_contact("opt-out@a.example")
+    bom = site_contact("vendas@a.example")
+    h, rec, ctx = _um_dominio(build, {A_URL: (ruim, bom)}, suppressed={"opt-out@a.example"})
+    caplog.set_level(logging.DEBUG)
+    res = await h.handle(ctx)
+    assert ("classify", "opt-out@a.example") not in rec.events
+    assert all(d.normalized_value != "opt-out@a.example" for d, _, _ in handler.contacts_repo.calls)
+    assert all("opt-out" not in e[1] for e in _kinds(rec, "add_evidence") if len(e) > 1)
+    assert res.counters["contacts.suppressed"] == 1
+    assert res.counters["contacts.found"] == 1
+    texto = " ".join(
+        json.dumps({k: str(v) for k, v in vars(r).items()}) + r.getMessage() for r in caplog.records
+    )
+    assert "opt-out" not in texto
+    assert "o***" not in texto
+
+
+async def test_upsert_devolve_none_conta_suprimido_e_desfaz_savepoint(build: Build) -> None:
+    c = site_contact("corrida@a.example")
+    ok = site_contact("vendas@a.example")
+    h, rec, ctx = _um_dominio(build, {A_URL: (c, ok)}, none_for={"corrida@a.example"})
+    res = await h.handle(ctx)
+    assert res.counters["contacts.suppressed"] == 1
+    assert res.counters["contacts.found"] == 1
+    assert _kinds(rec, "sp_rollback") == [("sp_rollback",)]
+    assert _kinds(rec, "sp_release") == [("sp_release",)]
+    assert [e[0] for e in rec.events].count("mark_crawled") == 1
+
+
+async def test_existente_suprimido_na_corrida_conta_suprimido(build: Build) -> None:
+    c = site_contact("corrida@a.example")
+    h, _, ctx = _um_dominio(
+        build,
+        {A_URL: (c,)},
+        none_for={"corrida@a.example"},
+        existing={(ContactType.EMAIL, "corrida@a.example")},
+    )
+    res = await h.handle(ctx)
+    assert res.counters["contacts.suppressed"] == 1
+    assert "contacts.found" not in res.counters
+
+
+async def test_classificador_com_excecao_vira_unknown(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    c = site_contact("vendas@a.example")
+    h, _, ctx = _um_dominio(build, {A_URL: (c,)}, boom={"vendas@a.example"})
+    caplog.set_level(logging.DEBUG)
+    res = await h.handle(ctx)
+    dado = handler.contacts_repo.calls[0][0]
+    assert dado.department is Department.UNKNOWN
+    assert dado.department_confidence == 0.0
+    assert dado.rule_id == "t4/classifier-error"
+    assert res.counters["contacts.department.unknown"] == 1
+    texto = " ".join(r.getMessage() + str(vars(r)) for r in caplog.records)
+    assert "vendas@a.example" not in texto
+
+
+async def test_ordem_juntar_teto_supressao(build: Build) -> None:
+    # o mesmo valor em duas páginas vira um só contato (R21) e é consultado uma vez
+    c1 = site_contact("vendas@a.example", url=A_URL, source=EvidenceSourceType.PAGE_TEXT)
+    c2 = site_contact("vendas@a.example", url=B_URL, source=EvidenceSourceType.MAILTO)
+    h, rec, ctx = _um_dominio(build, {A_URL: (c1,), B_URL: (c2,)})
+    await h.handle(ctx)
+    assert len(_kinds(rec, "is_suppressed")) == 1
+    assert len(handler.contacts_repo.calls) == 1
+    assert handler.evidence_repo.calls[0][0].source_url == B_URL  # MAILTO vence
+
+
+async def test_teto_por_dominio_antes_da_supressao(build: Build) -> None:
+    contatos = tuple(site_contact(f"c{i}@a.example") for i in range(52))
+    h, rec, ctx = _um_dominio(build, {A_URL: contatos})
+    await h.handle(ctx)
+    assert len(_kinds(rec, "is_suppressed")) == 50
+
+
+async def test_caracteres_de_controle_removidos_da_evidencia(build: Build) -> None:
+    c = site_contact(
+        "vendas@a.example", url="https://a.example/x\x00y\x1fz", excerpt="oi\x00 ve\x1fndas"
+    )
+    h, _, ctx = _um_dominio(build, {"https://a.example/x\x00y\x1fz": (c,)})
+    await h.handle(ctx)
+    ev = handler.evidence_repo.calls[0][0]
+    assert ev.excerpt == "oi vendas"
+    assert ev.source_url == "https://a.example/xyz"
+
+
+async def test_mesmo_now_em_todas_as_chamadas(build: Build, clock: FrozenClock) -> None:
+    contatos = (site_contact("a@a.example"), site_contact("b@a.example"))
+    h, rec, ctx = _um_dominio(build, {A_URL: contatos})
+    await h.handle(ctx)
+    agora = {
+        e[-1] for e in rec.events if e[0] in ("add_evidence", "upsert_contact", "mark_crawled")
+    }
+    assert agora == {clock.now()}
+
+
+async def test_contadores_validos_e_soma_dos_departamentos(build: Build) -> None:
+    contatos = (
+        site_contact("a@a.example"),
+        site_contact("b@a.example"),
+        site_contact("+5511999990000", type=ContactType.PHONE),
+    )
+    classes = {
+        "a@a.example": ContactClassification(department=Department.SALES, confidence=0.8),
+        "b@a.example": ContactClassification(department=Department.SALES, confidence=0.8),
+    }
+    h, _, ctx = _um_dominio(build, {A_URL: contatos}, classes=classes)
+    res = await h.handle(ctx)
+    padrao = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+)+$")
+    assert all(padrao.match(k) and k in COUNTER_KEYS for k in res.counters)
+    assert all(v > 0 for v in res.counters.values())
+    soma = sum(v for k, v in res.counters.items() if k.startswith("contacts.department."))
+    assert soma == res.counters["contacts.found"] == 3
+    assert res.counters["contacts.department.sales"] == 2
+    assert res.counters["contacts.department.unknown"] == 1
+
+
+async def test_dominio_temporario_nao_extrai_nem_grava(build: Build) -> None:
+    a = target("a.example")
+    c = site_contact("vendas@a.example")
+    h, rec, _ = build(
+        (a,),
+        {"a.example": result(CrawlStatus.TEMPORARY_FAILURE, pages=(page(A_URL),))},
+        extracted={A_URL: (c,)},
+    )
+    with pytest.raises(RetryableError):
+        await h.handle(_ctx())
+    assert _kinds(rec, "upsert_contact") == []
+    assert _kinds(rec, "is_suppressed") == []
+
+
+async def test_cancelamento_no_crawl_nao_grava_contatos(build: Build) -> None:
+    a = target("a.example")
+    h, rec, _ = build((a,), {"a.example": asyncio.CancelledError()})
+    with pytest.raises(asyncio.CancelledError):
+        await h.handle(_ctx())
+    assert _kinds(rec, "upsert_contact") == []
