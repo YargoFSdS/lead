@@ -10,11 +10,12 @@ import dataclasses
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
@@ -25,12 +26,14 @@ from app.domain.enums import (
     ContactOrigin,
     ContactType,
     EmailCheckStatus,
+    MxStatus,
     Step,
     StepOutcome,
 )
 from app.domain.models import JobOptions, StepContext, StepResult
 from app.repositories import contacts as contacts_repo
-from app.repositories.models import CompanyRow
+from app.repositories import domains as domains_repo
+from app.repositories.models import CompanyRow, DomainRow
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
 from app.services.email_validation import paid as paid_module
 from app.services.email_validation.paid_handler import ValidatePaidHandler
@@ -44,6 +47,10 @@ MakeCompany = Callable[..., CompanyRow]
 
 EMAIL_A = "a@exemplo.example"
 EMAIL_B = "b@exemplo.example"
+DOMINIO_CATCH = "pegatudo.example"
+CATCH_A = "a@pegatudo.example"
+CATCH_B = "b@pegatudo.example"
+CATCH_C = "c@pegatudo.example"
 
 
 class _Cenario:
@@ -104,6 +111,37 @@ class _Cenario:
 
     def linha(self, valor: str) -> Any:
         return ler_verificacao(self.deps, self.session, self.run, ContactType.EMAIL, valor)
+
+    def dominio(
+        self,
+        fqdn: str,
+        *,
+        catch_all: bool | None,
+        verificado_em: datetime | None,
+        mx: MxStatus = MxStatus.HAS_MX,
+    ) -> None:
+        """Domínio com MX e marca de catch-all; `verificado_em=None` deixa `checked_at` nulo."""
+        dominio = self.run(domains_repo.get_or_create_domain(self.session, fqdn))
+        if verificado_em is None:
+            self.run(
+                self.session.execute(
+                    update(DomainRow)
+                    .where(DomainRow.id == dominio.id)
+                    .values(mx_status=mx, checked_at=None)
+                )
+            )
+        else:
+            self.run(
+                domains_repo.set_dns_result(
+                    self.session, dominio.id, mx_status=mx, now=verificado_em
+                )
+            )
+        self.run(domains_repo.set_catch_all(self.session, dominio.id, catch_all))
+
+    def dominio_lido(self, fqdn: str) -> DomainRow:
+        dominio: DomainRow | None = self.run(domains_repo.get_domain_by_fqdn(self.session, fqdn))
+        assert dominio is not None
+        return dominio
 
     def contexto(self, *, habilitada: bool = True) -> StepContext:
         return StepContext(
@@ -400,3 +438,134 @@ def test_erro_temporario_do_provedor_expirado_e_refeito(
     linha = cenario.linha(EMAIL_A)
     assert linha.status == EmailCheckStatus.DELIVERABLE
     assert linha.metadata_minimized == {"stage": "provider"}
+
+
+# --- T6-20: catch-all por domínio (R14, D6-2) e R16 ---------------------------------------------
+
+
+def test_catch_all_do_provedor_marca_o_dominio_e_nunca_vira_entregavel(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier
+) -> None:
+    cenario.pronto(CATCH_A)
+    verificador.respond(CATCH_A, EmailCheckStatus.CATCH_ALL, units=0)
+
+    resultado = cenario.roda()
+
+    assert cenario.dominio_lido(DOMINIO_CATCH).catch_all is True
+    linha = cenario.linha(CATCH_A)
+    assert linha.status == EmailCheckStatus.CATCH_ALL
+    assert linha.provider == "fake"
+    assert linha.metadata_minimized == {"stage": "provider"}
+    assert resultado.counters == {"email.status.catch_all": 1}
+
+
+def test_marca_valida_com_89_dias_e_atalho_sem_chamada_nem_cobranca(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes, deps: Deps
+) -> None:
+    assert deps.settings.domain_ttl_days == 90
+    agora = deps.clock.now()
+    cenario.dominio(DOMINIO_CATCH, catch_all=True, verificado_em=agora - timedelta(days=89))
+    cenario.pronto(CATCH_A)
+
+    resultado = cenario.roda()
+
+    assert verificador.calls == []
+    assert fakes.budget.charges == []
+    linha = cenario.linha(CATCH_A)
+    assert linha.status == EmailCheckStatus.CATCH_ALL
+    assert linha.provider == "fake"
+    assert linha.metadata_minimized == {"stage": "domain_cache"}
+    assert resultado.counters == {"email.status.catch_all": 1, "email.catch_all_cached": 1}
+
+
+def test_marca_vencida_ha_91_dias_nao_e_atalho(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes, deps: Deps
+) -> None:
+    assert deps.settings.domain_ttl_days == 90
+    agora = deps.clock.now()
+    cenario.dominio(DOMINIO_CATCH, catch_all=True, verificado_em=agora - timedelta(days=91))
+    cenario.pronto(CATCH_A)
+    verificador.respond(CATCH_A, EmailCheckStatus.DELIVERABLE, units=1)
+
+    resultado = cenario.roda()
+
+    assert verificador.calls == [CATCH_A]
+    assert len(fakes.budget.charges) == 1
+    assert "email.catch_all_cached" not in resultado.counters
+    assert resultado.counters == {"email.status.deliverable": 1}
+
+
+def test_marca_sem_data_de_verificacao_nao_e_atalho(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier
+) -> None:
+    cenario.dominio(DOMINIO_CATCH, catch_all=True, verificado_em=None)
+    cenario.pronto(CATCH_A)
+    verificador.respond(CATCH_A, EmailCheckStatus.DELIVERABLE, units=1)
+
+    cenario.roda()
+
+    assert verificador.calls == [CATCH_A]
+
+
+def test_mx_temporario_nao_e_atalho_mesmo_com_marca(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, clock: FrozenClock
+) -> None:
+    cenario.dominio(
+        DOMINIO_CATCH,
+        catch_all=True,
+        verificado_em=clock.now(),
+        mx=MxStatus.TEMPORARY_ERROR,
+    )
+    cenario.pronto(CATCH_A)
+    verificador.respond(CATCH_A, EmailCheckStatus.DELIVERABLE, units=1)
+
+    cenario.roda()
+
+    assert verificador.calls == [CATCH_A]
+
+
+def test_primeiro_catch_all_do_lote_poupa_os_demais_enderecos(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
+) -> None:
+    cenario.pronto(CATCH_A, CATCH_B, CATCH_C)
+    verificador.respond(None, EmailCheckStatus.CATCH_ALL, units=0, domain=DOMINIO_CATCH)
+
+    resultado = cenario.roda()
+
+    assert verificador.calls == [CATCH_A]
+    assert len(fakes.budget.charges) == 1
+    for valor in (CATCH_A, CATCH_B, CATCH_C):
+        assert cenario.linha(valor).status == EmailCheckStatus.CATCH_ALL
+    assert cenario.linha(CATCH_B).metadata_minimized == {"stage": "domain_cache"}
+    assert cenario.linha(CATCH_C).metadata_minimized == {"stage": "domain_cache"}
+    assert resultado.counters == {"email.status.catch_all": 3, "email.catch_all_cached": 2}
+
+
+def test_marca_vencida_nao_e_alterada_pela_fase_paga(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, deps: Deps
+) -> None:
+    agora = deps.clock.now()
+    cenario.dominio(DOMINIO_CATCH, catch_all=True, verificado_em=agora - timedelta(days=91))
+    checado_antes = cenario.dominio_lido(DOMINIO_CATCH).checked_at
+    cenario.pronto(CATCH_A)
+    verificador.respond(CATCH_A, EmailCheckStatus.DELIVERABLE, units=1)
+
+    cenario.roda()
+
+    dominio = cenario.dominio_lido(DOMINIO_CATCH)
+    assert dominio.catch_all is True
+    assert dominio.checked_at == checado_antes
+
+
+def test_valor_suprimido_de_dominio_catch_all_nao_usa_atalho_nem_chamada(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes, deps: Deps
+) -> None:
+    cenario.dominio(DOMINIO_CATCH, catch_all=True, verificado_em=deps.clock.now())
+    cenario.pronto(CATCH_A)
+    fakes.suppression.suppress(ContactType.EMAIL, CATCH_A)
+
+    resultado = cenario.roda()
+
+    assert verificador.calls == []
+    assert fakes.budget.charges == []
+    assert resultado.counters == {"email.suppressed_skipped": 1}

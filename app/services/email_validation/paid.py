@@ -12,8 +12,13 @@ from app.domain.deps import Deps
 from app.domain.enums import ContactType, EmailCheckStatus
 from app.domain.models import StepContext
 from app.repositories.contacts import get_contact_checks, upsert_contact_check
+from app.repositories.domains import get_domain_by_fqdn, get_or_create_domain, set_catch_all
 from app.repositories.types import ContactCheckUpsert
-from app.services.email_validation.free_checks import email_check_expiry, is_paid_eligible
+from app.services.email_validation.free_checks import (
+    email_check_expiry,
+    is_mx_state_usable,
+    is_paid_eligible,
+)
 
 if TYPE_CHECKING:
     from app.services.email_validation.free_checks import ContactValue
@@ -39,7 +44,8 @@ class PaidRun:
 
 
 async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: PaidRun) -> None:
-    """R11 a R16 para um e-mail: exclusão por valor, releitura, supressão, cobrança e gravação."""
+    """R11 a R16 para um e-mail: exclusão por valor, releitura, supressão, catch-all, cobrança e
+    gravação."""
     key = (ContactType.EMAIL, value.value_hash)
     async with deps.rate_limits.exclusive(f"verify:EMAIL:{value.value_hash}"):
         now = deps.clock.now()
@@ -51,6 +57,25 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
             run.counters["email.suppressed_skipped"] += 1
             return
 
+        domain = value.ascii_domain
+        if domain is not None and await _catch_all_conhecido(deps, domain, run):
+            # R14: atalho sem chamada e sem cobrança; a marca do domínio já vale.
+            cache: dict[str, str | int | float | bool] = {"stage": "domain_cache"}
+            cached = ContactCheckUpsert(
+                type=ContactType.EMAIL,
+                normalized_value=value.normalized_value,
+                status=EmailCheckStatus.CATCH_ALL,
+                provider=deps.email_verifier.name,
+                expires_at=email_check_expiry(
+                    EmailCheckStatus.CATCH_ALL, deps.clock.now(), deps.settings.email_check_ttl_days
+                ),
+                metadata_minimized=cache,
+            )
+            if await _grava_verificacao(deps, cached):
+                run.counters["email.status.catch_all"] += 1
+                run.counters["email.catch_all_cached"] += 1
+            return
+
         name = deps.email_verifier.name
         async with deps.budget.charge(
             job_id=ctx.job_id, provider=name, operation=OPERATION_VERIFY, units=1
@@ -59,6 +84,11 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
                 result = await deps.email_verifier.verify(value.normalized_value)
             if result.status not in PROVIDER_STATES:
                 raise PermanentError("bad verifier result", error_code="EMAIL_VERIFIER_BAD_RESULT")
+
+        if result.status == EmailCheckStatus.CATCH_ALL and domain is not None:
+            # R14: a marca é fato do domínio; vale para os demais endereços desta execução.
+            run.catch_all_domains.add(domain)
+            await _marca_catch_all(deps, domain)
 
         metadata: dict[str, str | int | float | bool] = {"stage": "provider"}
         reason = result.metadata_minimized.get("reason")
@@ -74,9 +104,39 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
             ),
             metadata_minimized=metadata,
         )
-        async with deps.session_factory() as session, session.begin():
-            written = await upsert_contact_check(
-                session, data, pepper=deps.settings.pepper, now=deps.clock.now()
-            )
-        if written:
+        if await _grava_verificacao(deps, data):
             run.counters[f"email.status.{result.status.value.lower()}"] += 1
+
+
+async def _catch_all_conhecido(deps: Deps, ascii_domain: str, run: PaidRun) -> bool:
+    """R14: marca de catch-all usável. Caso (a): o provedor já a declarou nesta execução.
+    Caso (b): a linha do domínio tem `catch_all` verdadeiro e estado de MX dentro da validade."""
+    if ascii_domain in run.catch_all_domains:
+        return True
+    async with deps.session_factory() as session, session.begin():
+        dominio = await get_domain_by_fqdn(session, ascii_domain)
+    return (
+        dominio is not None
+        and dominio.catch_all is True
+        and is_mx_state_usable(
+            dominio.mx_status,
+            dominio.checked_at,
+            deps.clock.now(),
+            deps.settings.domain_ttl_days,
+        )
+    )
+
+
+async def _marca_catch_all(deps: Deps, ascii_domain: str) -> None:
+    """R14: grava a marca em transação curta, logo depois da resposta `CATCH_ALL`."""
+    async with deps.session_factory() as session, session.begin():
+        dominio = await get_or_create_domain(session, ascii_domain)
+        await set_catch_all(session, dominio.id, True)
+
+
+async def _grava_verificacao(deps: Deps, data: ContactCheckUpsert) -> bool:
+    """R16: gravação em transação curta própria; `False` se o valor está suprimido."""
+    async with deps.session_factory() as session, session.begin():
+        return await upsert_contact_check(
+            session, data, pepper=deps.settings.pepper, now=deps.clock.now()
+        )
