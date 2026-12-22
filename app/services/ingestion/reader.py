@@ -5,10 +5,13 @@ T1-13: só o cabeçalho. Os lotes (`iter_batches`) são da T1-14.
 
 from __future__ import annotations
 
+import codecs
 import csv
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+import polars as pl
 
 from app.services.ingestion.errors import (
     IMPORT_CSV_PARSE_ERROR,
@@ -23,6 +26,7 @@ from app.services.ingestion.radarlead import (
     RADARLEAD_USED_COLUMNS,
     is_radarlead_header,
 )
+from app.services.ingestion.rows import CsvRow
 
 # R1: as 8 colunas do CSV genérico (já normalizadas).
 GENERIC_COLUMNS: frozenset[str] = frozenset(
@@ -31,6 +35,13 @@ GENERIC_COLUMNS: frozenset[str] = frozenset(
 # R18: as três colunas reconhecidas do CSV de decisões de revisão.
 REVIEW_COLUMNS: frozenset[str] = frozenset({"company_domain_id", "decisao", "motivo_decisao"})
 
+IMPORT_BATCH_SIZE = 1000  # R14
+MAX_HEADER_BYTES = (
+    65_536  # teto da primeira linha; sem quebra de linha o arquivo não é lido inteiro
+)
+
+_LINE = "__line"
+_BLOCK = 1024 * 1024
 _BOM = b"\xef\xbb\xbf"
 _RADARLEAD_RECOGNIZED: frozenset[str] = RADARLEAD_USED_COLUMNS | {"id"}
 
@@ -80,7 +91,11 @@ def open_review_csv(path: Path) -> CsvSource:
 
 def _read_first_line(path: Path) -> bytes:
     with path.open("rb") as arquivo:
-        return arquivo.readline()
+        # Sem quebra de linha, `readline()` sem teto leria o arquivo inteiro (R15).
+        raw = arquivo.readline(MAX_HEADER_BYTES + 1)
+    if len(raw) > MAX_HEADER_BYTES:
+        raise ImportFileError(IMPORT_CSV_PARSE_ERROR) from None
+    return raw
 
 
 def _header_text(raw_line: bytes) -> str:
@@ -147,3 +162,62 @@ def _source(
         columns=columns,
         unknown_columns=unknown,
     )
+
+
+def iter_batches(
+    source: CsvSource, *, batch_size: int = IMPORT_BATCH_SIZE
+) -> Iterator[list[CsvRow]]:
+    """Lotes de até `batch_size` linhas (R14). Síncrono e bloqueante.
+
+    Leitura lazy sem cabeçalho (a primeira linha, com o BOM, já foi lida em `open_*`), todas as
+    colunas como texto, UTF-8 estrito, linha curta completada e longa truncada. Só as colunas lidas
+    saem do Polars (R27). Qualquer erro do Polars vira `ImportFileError`, sem causa nem mensagem.
+    """
+    names = [f"c{position}" for position in range(source.width)]
+    keep = [pl.col(f"c{position}").alias(name) for position, name in source.columns]
+    try:
+        frame = pl.scan_csv(
+            source.path,
+            has_header=False,
+            skip_lines=1,
+            separator=source.delimiter,
+            schema=dict.fromkeys(names, pl.String),
+            infer_schema=False,
+            encoding="utf8",
+            truncate_ragged_lines=True,
+            missing_columns="insert",
+            extra_columns="ignore",
+            row_index_name=_LINE,
+            row_index_offset=2,
+        ).select(pl.col(_LINE), *keep)
+        pending: list[CsvRow] = []
+        for chunk in frame.collect_batches(chunk_size=batch_size):
+            pending.extend(_rows(chunk))
+            while len(pending) >= batch_size:
+                yield pending[:batch_size]
+                pending = pending[batch_size:]
+        if pending:
+            yield pending
+    except pl.exceptions.PolarsError:
+        raise ImportFileError(_failure_code(source.path)) from None
+
+
+def _rows(chunk: pl.DataFrame) -> Iterator[CsvRow]:
+    """Linhas do pedaço; célula nula, vazia ou só com espaços não entra (R1)."""
+    for record in chunk.iter_rows(named=True):
+        line = record.pop(_LINE)
+        cells = {name: value for name, value in record.items() if value and value.strip()}
+        yield CsvRow(line=line, cells=cells)
+
+
+def _failure_code(path: Path) -> str:
+    """Escolhe o código sem ler a mensagem do Polars: nova decodificação em blocos de 1 MiB."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with path.open("rb") as arquivo:
+            while block := arquivo.read(_BLOCK):
+                decoder.decode(block)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return IMPORT_ENCODING_INVALID
+    return IMPORT_CSV_PARSE_ERROR

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -14,13 +15,17 @@ from app.services.ingestion.errors import (
     IMPORT_MISSING_REQUIRED_COLUMN,
     ImportFileError,
 )
+from app.services.ingestion.radarlead import RADARLEAD_USED_COLUMNS
 from app.services.ingestion.reader import (
     GENERIC_COLUMNS,
+    MAX_HEADER_BYTES,
     REVIEW_COLUMNS,
     CsvSource,
+    iter_batches,
     open_companies_csv,
     open_review_csv,
 )
+from app.services.ingestion.rows import CsvRow
 
 _FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "t1"
 _CABECALHO_REAL = _FIXTURES / "radarlead" / "cabecalho_real.csv"
@@ -371,3 +376,160 @@ def test_radarlead_header_error_message_hides_cell_content(tmp_path: Path) -> No
 
     assert str(erro.value) == IMPORT_DUPLICATE_COLUMN
     assert "MARCADOR-CABECALHO" not in str(erro.value)
+
+
+# --- cabeçalho sem quebra de linha: leitura limitada ---------------------------------------------
+
+
+@pytest.mark.parametrize("abrir", [open_companies_csv, open_review_csv])
+def test_header_without_line_break_above_the_limit_is_parse_error(
+    tmp_path: Path, abrir: Callable[[Path], CsvSource]
+) -> None:
+    caminho = _arquivo(tmp_path, b"cnpj," + b"x" * (MAX_HEADER_BYTES + 10))
+
+    with pytest.raises(ImportFileError) as erro:
+        abrir(caminho)
+
+    assert erro.value.code == IMPORT_CSV_PARSE_ERROR
+    assert str(erro.value) == IMPORT_CSV_PARSE_ERROR
+
+
+def test_header_exactly_at_the_limit_is_accepted(tmp_path: Path) -> None:
+    cabecalho = b"cnpj," + b"x" * (MAX_HEADER_BYTES - len(b"cnpj,") - 1)
+    fonte = open_companies_csv(_arquivo(tmp_path, cabecalho + b"\n"))
+
+    assert fonte.columns == ((0, "cnpj"),)
+
+
+# --- iter_batches (R14, R15, R27) --------------------------------------------------------------
+
+
+def _lotes(tmp_path: Path, conteudo: bytes, *, batch_size: int = 1000) -> list[list[CsvRow]]:
+    fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
+    return list(iter_batches(fonte, batch_size=batch_size))
+
+
+def test_three_rows_form_one_batch_numbered_from_two(tmp_path: Path) -> None:
+    lotes = _lotes(tmp_path, b"cnpj,uf\n1,SC\n2,PR\n3,RS\n")
+
+    assert len(lotes) == 1
+    assert [linha.line for linha in lotes[0]] == [2, 3, 4]
+    assert [dict(linha.cells) for linha in lotes[0]] == [
+        {"cnpj": "1", "uf": "SC"},
+        {"cnpj": "2", "uf": "PR"},
+        {"cnpj": "3", "uf": "RS"},
+    ]
+
+
+def test_cnpj_with_leading_zero_stays_text(tmp_path: Path) -> None:
+    lotes = _lotes(tmp_path, b"cnpj\n00123456000195\n")
+
+    assert lotes[0][0].cells["cnpj"] == "00123456000195"
+
+
+def test_empty_and_blank_cells_are_absent_and_edge_spaces_are_kept(tmp_path: Path) -> None:
+    lotes = _lotes(tmp_path, b"cnpj,uf,cidade\n1,,   \n2, SC ,Rio\n")
+
+    assert dict(lotes[0][0].cells) == {"cnpj": "1"}
+    assert dict(lotes[0][1].cells) == {"cnpj": "2", "uf": " SC ", "cidade": "Rio"}
+
+
+def test_quoted_field_with_delimiter_inside_is_one_value(tmp_path: Path) -> None:
+    lotes = _lotes(tmp_path, b'cnpj,razao_social\n1,"Exemplo, Um"\n')
+
+    assert lotes[0][0].cells["razao_social"] == "Exemplo, Um"
+
+
+def test_short_line_leaves_missing_fields_absent_and_long_line_drops_the_extra(
+    tmp_path: Path,
+) -> None:
+    lotes = _lotes(tmp_path, b"cnpj,uf,cidade\n1,SC\n2,PR,Rio,sobra,mais\n")
+
+    assert dict(lotes[0][0].cells) == {"cnpj": "1", "uf": "SC"}
+    assert dict(lotes[0][1].cells) == {"cnpj": "2", "uf": "PR", "cidade": "Rio"}
+
+
+def test_semicolon_bom_and_crlf_give_the_same_rows(tmp_path: Path) -> None:
+    base = _lotes(tmp_path, b"cnpj,uf\n1,SC\n2,PR\n")
+    outro = _lotes(tmp_path, _BOM + b"cnpj;uf\r\n1;SC\r\n2;PR\r\n")
+
+    assert outro == base
+    assert [linha.line for linha in outro[0]] == [2, 3]
+
+
+def test_2500_rows_come_in_batches_of_1000_1000_500_with_continuous_numbering(
+    tmp_path: Path,
+) -> None:
+    corpo = b"".join(b"%d,SC\n" % n for n in range(2500))
+    lotes = _lotes(tmp_path, b"cnpj,uf\n" + corpo, batch_size=1000)
+
+    assert [len(lote) for lote in lotes] == [1000, 1000, 500]
+    assert [linha.line for lote in lotes for linha in lote] == list(range(2, 2502))
+
+
+def test_header_only_file_has_no_batch(tmp_path: Path) -> None:
+    assert _lotes(tmp_path, b"cnpj,uf\n") == []
+    assert _lotes(tmp_path, b"cnpj,uf") == []
+
+
+def test_unread_radarlead_columns_never_reach_the_cells(tmp_path: Path) -> None:
+    nomes = _CABECALHO_REAL.read_text(encoding="utf-8-sig").splitlines()[0].split(",")
+    valores = ["NAO-LER"] * len(nomes)
+    valores[nomes.index("CNPJ")] = "11222333000181"
+    valores[nomes.index("UF")] = "SC"
+    conteudo = _BOM + (",".join(nomes) + "\r\n" + ",".join(valores) + "\r\n").encode("utf-8")
+    fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
+    lotes = list(iter_batches(fonte))
+
+    celulas = lotes[0][0].cells
+    assert set(celulas) <= RADARLEAD_USED_COLUMNS
+    assert celulas["cnpj"] == "11222333000181"
+    assert celulas["uf"] == "SC"
+    # As 11 lidas aparecem; só as duas acima têm valor útil, as outras nove levam NAO-LER.
+    assert len(celulas) == 11
+    nao_lidas = [n for n in nomes if n.strip().lower() not in RADARLEAD_USED_COLUMNS]
+    assert len(nao_lidas) == 23  # 34 colunas menos as 11 lidas
+    assert not any(nome.lower() in celulas for nome in nao_lidas)
+
+
+def test_radarlead_example_sc_has_ten_rows_and_line_eight_keeps_the_comma(tmp_path: Path) -> None:
+    fonte = open_companies_csv(_FIXTURES / "radarlead" / "exemplo-SC.csv")
+    linhas = [linha for lote in iter_batches(fonte) for linha in lote]
+
+    assert len(linhas) == 10
+    assert linhas[6].line == 8
+    assert linhas[6].cells["razão social"] == "Exemplo Sete Cabelos, Barba e Cia Ltda"
+
+
+def test_invalid_utf8_in_the_middle_is_encoding_error_without_leaking(tmp_path: Path) -> None:
+    linhas = [b"cnpj,razao_social"] + [b"%d,Nome" % n for n in range(1, 2000)]
+    linhas[1500] = b"1500,MARCADOR-LINHA \xff\xfe"
+    fonte = open_companies_csv(_arquivo(tmp_path, b"\n".join(linhas) + b"\n"))
+
+    with pytest.raises(ImportFileError) as erro:
+        list(iter_batches(fonte))
+
+    assert erro.value.code == IMPORT_ENCODING_INVALID
+    assert str(erro.value) == IMPORT_ENCODING_INVALID
+    assert erro.value.__cause__ is None
+    assert "MARCADOR-LINHA" not in repr(erro.value)
+
+
+def test_unclosed_quote_is_parse_error_or_plain_text(tmp_path: Path) -> None:
+    linhas = [b"cnpj,razao_social"] + [b"%d,Nome" % n for n in range(1, 300)]
+    linhas[150] = b'150,"aberta MARCADOR-LINHA'
+    fonte = open_companies_csv(_arquivo(tmp_path, b"\n".join(linhas) + b"\n"))
+
+    # Se o Polars ler como texto, não se força o erro (plano T1-14); se acusar, o erro é limpo.
+    capturado: list[ImportFileError] = []
+    lotes: list[list[CsvRow]] = []
+    try:
+        lotes = list(iter_batches(fonte))
+    except ImportFileError as erro:
+        capturado.append(erro)
+    assert capturado or lotes
+    for erro in capturado:
+        assert erro.code == IMPORT_CSV_PARSE_ERROR
+        assert str(erro) == IMPORT_CSV_PARSE_ERROR
+        assert erro.__cause__ is None
+        assert "MARCADOR-LINHA" not in repr(erro)
