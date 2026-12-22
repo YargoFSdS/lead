@@ -901,12 +901,12 @@ def _entao_gasto_limite(valor: str, t7: T7State, ctx: ScenarioState, run: Run) -
     assert _job(t7, ctx, run).spent_usd <= Decimal(valor)
 
 
-@then(parsers.re(r"a etapa DOMAIN_PAID foi executada (?P<n>\d+) vezes?"))
+@then(parsers.re(r"a etapa DOMAIN_PAID foi executada (?P<n>\d+) vez(?:es)?"))
 def _entao_busca_executada(n: str, t7: T7State) -> None:
     assert t7.handlers[BUSCA].executions() == int(n)
 
 
-@then(parsers.re(r'a etapa DOMAIN_PAID foi executada (?P<n>\d+) vezes? para "(?P<nome>[^"]*)"'))
+@then(parsers.re(r'a etapa DOMAIN_PAID foi executada (?P<n>\d+) vez(?:es)? para "(?P<nome>[^"]*)"'))
 def _entao_busca_executada_empresa(n: str, nome: str, t7: T7State) -> None:
     assert t7.handlers[BUSCA].executions(t7.empresas[nome]) == int(n)
 

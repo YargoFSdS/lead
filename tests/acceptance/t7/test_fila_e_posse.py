@@ -22,7 +22,7 @@ from app.repositories.models import JobItemRow
 from app.repositories.types import ClaimedItem
 from tests.acceptance.conftest import ScenarioState
 from tests.acceptance.t7 import _banco
-from tests.acceptance.t7._worker import T7State, ciclo, espera, novo_worker
+from tests.acceptance.t7._worker import T7State, ciclo, novo_worker
 from tests.fixtures.t7 import lotes
 from tests.fixtures.t7.handlers import BlockingHandler
 
@@ -370,6 +370,15 @@ def _dado_etapa_presa(t7: T7State) -> None:
     t7.handlers[Step.REGISTRY] = BlockingHandler(Step.REGISTRY, medidor=t7.medidor)
 
 
+async def _espera_so_presas(worker: Any, handler: BlockingHandler, base: int) -> None:
+    """Espera (com tempo real, há E/S) até só restarem tarefas presas no handler."""
+    for _ in range(1_000):
+        if len(worker._tasks) == handler.started - base:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("as tarefas de outras etapas não terminaram")
+
+
 @when("o worker processa o job")
 def _quando_processa_job_bloqueado(
     t7: T7State, ctx: ScenarioState, run: Callable[..., Any]
@@ -386,7 +395,8 @@ def _quando_processa_job_bloqueado(
             run(worker.drain())
             t7.extra["running"] = anotados
             return
-        espera(run, lambda b=base, d=disparados: handler.started - b >= d)
+        # itens de outras etapas (handlers rápidos) terminam sozinhos: sobram só os presos
+        run(_espera_so_presas(worker, handler, base))
         contagem = run(_banco.contagem_por_status(t7.deps.session_factory, ctx.job_id))
         anotados.append(contagem.get(JobItemStatus.RUNNING, 0))
         handler.release.set()

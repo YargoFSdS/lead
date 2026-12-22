@@ -436,7 +436,7 @@ def _entao_proxima(proxima: str, t7: T7State, ctx: ScenarioState, run: Callable[
         assert (t7.empresas["empresa"], Step[proxima]) in novos
 
 
-@then(parsers.re(rf"a etapa {ETAPA} foi executada (?P<n>\d+) vezes? para a empresa"))
+@then(parsers.re(rf"a etapa {ETAPA} foi executada (?P<n>\d+) vez(?:es)? para a empresa"))
 def _entao_executada(etapa: str, n: str, t7: T7State) -> None:
     assert t7.handlers[Step[etapa]].executions(t7.empresas["empresa"]) == int(n)
 

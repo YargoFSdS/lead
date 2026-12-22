@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import inspect
 import json
+import pkgutil
+import random
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from decimal import Decimal
@@ -14,18 +18,21 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import FrozenClock
 from app.core.errors import ConfigError
 from app.domain import constants
+from app.domain.counters import COUNTER_KEYS
 from app.domain.deps import Deps
-from app.domain.enums import JobItemStatus, JobStatus, Step
-from app.domain.models import JobOptions
+from app.domain.enums import JobItemStatus, JobStatus, Step, StepOutcome
+from app.domain.models import JobOptions, StepContext, StepResult
 from app.domain.ports import StepHandler
 from app.repositories import job_items as items_repo
 from app.repositories.models import JobItemRow, JobRow, ProviderUsageRow
-from app.worker import runner
+from app.worker import executor, runner
 from app.worker.runner import Worker
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
+from tests.fixtures.t7.handlers import BlockingHandler, ScriptedHandler
 from tests.fixtures.t7.lotes import cria_job, cria_lote, poe_itens
 
 Q = JobStatus.QUEUED
@@ -70,6 +77,13 @@ def _worker(deps: Deps, handlers: dict[Step, StepHandler], **kw: Any) -> Worker:
     import random
 
     return Worker(deps, handlers, rng=random.Random(0), **kw)
+
+
+def _worker_sem_reserva(deps: Deps, handlers: dict[Step, StepHandler]) -> Worker:
+    """Worker que semeia mas não dispara itens (`_remaining_items = 0`)."""
+    w = _worker(deps, handlers)
+    w._remaining_items = 0
+    return w
 
 
 def _limita_jobs(deps: Deps, n: int) -> Deps:
@@ -175,7 +189,7 @@ async def test_ciclo_semeia_uma_pagina_e_respeita_o_limiar(
 ) -> None:
     import_id, _ = await cria_lote(db_session, cnpj_factory, 1200, now=TEST_NOW)
     job_id = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
-    w = _worker(deps, handlers)
+    w = _worker_sem_reserva(deps, handlers)
     await w.start()
     assert await w.run_cycle() == 0
     assert w.last_cycle_seeded is True
@@ -195,7 +209,7 @@ async def test_ciclo_semeia_quando_fila_baixa(
 ) -> None:
     import_id, _ = await cria_lote(db_session, cnpj_factory, 1200, now=TEST_NOW)
     job_id = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
-    w = _worker(deps, handlers)
+    w = _worker_sem_reserva(deps, handlers)
     await w.run_cycle()
     await db_session.execute(
         update(JobItemRow)
@@ -221,7 +235,7 @@ async def test_so_semeia_jobs_abertos_e_nao_semeados(
     pausado = await cria_job(db_session, import_id, status=P, now=TEST_NOW)
     fila = await cria_job(db_session, import_id, status=Q, now=TEST_NOW)
     # o pausado sem finished_at ocupa a única vaga: o job da fila segue QUEUED
-    await _worker(deps, handlers).run_cycle()
+    await _worker_sem_reserva(deps, handlers).run_cycle()
     assert await _itens(db_session, cancelado) == []
     assert await _itens(db_session, fila) == []
     assert (await _job(db_session, fila)).status is Q
@@ -249,7 +263,7 @@ async def test_falha_de_coordenacao_derruba_so_o_job(
         return await original(d, job)
 
     monkeypatch.setattr(runner.seeding, "seed_next_page", _quebra)
-    await _worker(deps, handlers).run_cycle()
+    await _worker_sem_reserva(deps, handlers).run_cycle()
     ja = await _job(db_session, a)
     assert ja.status is JobStatus.FAILED
     assert ja.counters["worker.job_errors"] == 1
@@ -278,7 +292,7 @@ async def test_finaliza_e_admite_no_mesmo_ciclo(
         now=TEST_NOW,
     )
     novo = await cria_job(db_session, import_id, status=Q, now=TEST_NOW)
-    await _worker(deps, handlers).run_cycle()
+    await _worker_sem_reserva(deps, handlers).run_cycle()
     assert (await _job(db_session, velho)).status is JobStatus.COMPLETED
     assert (await _job(db_session, novo)).status is R
 
@@ -304,7 +318,7 @@ async def test_job_pausado_sem_etapas_gratuitas_libera_vaga_no_ciclo(
         now=TEST_NOW,
     )
     novo = await cria_job(db_session, import_id, status=Q, now=TEST_NOW)
-    await _worker(deps, handlers).run_cycle()
+    await _worker_sem_reserva(deps, handlers).run_cycle()
     job = await _job(db_session, pausado)
     assert job.status is P
     assert job.finished_at is not None
@@ -338,7 +352,7 @@ async def test_job_com_tarefa_em_andamento_nao_finaliza(
     assert (await _job(db_session, job_id)).status is R
     await w.drain()
     assert task.done()
-    w._tasks.clear()  # a saída da tarefa por callback é da T7-24
+    w._tasks.clear()  # tarefa posta à mão, sem o callback de saída
     await w.run_cycle()
     assert (await _job(db_session, job_id)).status is JobStatus.COMPLETED
 
@@ -348,24 +362,231 @@ async def test_drain_sem_tarefas_retorna(deps: Deps, handlers: dict[Step, StepHa
     await _worker(deps, handlers).drain()
 
 
-@pytest.mark.xfail(reason="a reserva (claim_items) entra na T7-24", strict=True)
 @db_test
 async def test_options_invalidas_falham_os_itens_e_o_outro_job_segue(
-    deps: Deps,
-    handlers: dict[Step, StepHandler],
-    db_session: AsyncSession,
-    cnpj_factory: CnpjFactory,
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
 ) -> None:
-    import_id, empresas = await cria_lote(db_session, cnpj_factory, 2, now=TEST_NOW)
-    ruim = await cria_job(db_session, import_id, status=R, seeded=True, now=TEST_NOW)
-    await db_session.execute(
-        update(JobRow).where(JobRow.id == ruim).values(options={"search_enabled": "talvez"})
-    )
-    await poe_itens(db_session, ruim, [c for c, _ in empresas], Step.REGISTRY, now=TEST_NOW)
-    outro = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
-    await _worker(deps, handlers).run_cycle()
-    itens = await _itens(db_session, ruim)
+    deps = _com_concorrencia(deps, 5, committed_session_factory)
+    async with committed_session_factory() as s:
+        import_id, empresas = await cria_lote(s, cnpj_factory, 2, now=TEST_NOW)
+        ruim = await cria_job(s, import_id, status=R, seeded=True, now=TEST_NOW)
+        await s.execute(
+            update(JobRow).where(JobRow.id == ruim).values(options={"search_enabled": "talvez"})
+        )
+        await poe_itens(s, ruim, [c for c, _ in empresas], Step.REGISTRY, now=TEST_NOW)
+        outro = await cria_job(s, import_id, status=R, now=TEST_NOW)
+        await s.commit()
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    w = Worker(deps, {Step.REGISTRY: handler}, rng=random.Random(0))
+    await w.run_cycle()
+    await w.drain()
+    itens = await _lê_itens(committed_session_factory, ruim)
     assert [i.status for i in itens] == [JobItemStatus.FAILED] * 2
     assert {i.error_code for i in itens} == {"UNEXPECTED"}
-    assert (await _job(db_session, ruim)).counters["worker.job_errors"] == 1
-    assert len(await _itens(db_session, outro)) == 2
+    async with committed_session_factory() as s:
+        assert (await _job(s, ruim)).counters["worker.job_errors"] == 1
+    assert len(await _lê_itens(committed_session_factory, outro)) == 2
+
+
+# ---------- reserva em rodízio, concorrência e disparo (T7-24) ----------
+# Tarefas de item rodam em paralelo com o teste: usam `committed_session_factory` (conexões reais).
+
+Fabrica = Any
+
+
+def _com_concorrencia(deps: Deps, n: int, fabrica: Fabrica) -> Deps:
+    return replace(
+        deps,
+        session_factory=fabrica,
+        settings=deps.settings.model_copy(update={"max_company_concurrency": n}),
+    )
+
+
+async def _lê_itens(fabrica: Fabrica, job_id: UUID) -> list[JobItemRow]:
+    async with fabrica() as s:
+        return await _itens(s, job_id)
+
+
+async def _prepara(
+    fabrica: Fabrica,
+    cnpj_factory: CnpjFactory,
+    empresas_n: int,
+    jobs_n: int,
+    *,
+    por_job: int | None = None,
+    vazios: int = 0,
+) -> tuple[list[UUID], list[UUID]]:
+    """`jobs_n` jobs `RUNNING` semeados (mais `vazios` sem itens); devolve `(jobs, vazios)`."""
+    async with fabrica() as s:
+        import_id, empresas = await cria_lote(s, cnpj_factory, empresas_n, now=TEST_NOW)
+        ids = [c for c, _ in empresas][:por_job]
+        jobs = []
+        for _ in range(jobs_n):
+            j = await cria_job(s, import_id, seeded=True, now=TEST_NOW)
+            await poe_itens(s, j, ids, Step.REGISTRY, now=TEST_NOW)
+            jobs.append(j)
+        sem_itens = [await cria_job(s, import_id, seeded=True, now=TEST_NOW) for _ in range(vazios)]
+        await s.commit()
+    return jobs, sem_itens
+
+
+_FIM = StepResult(outcome=StepOutcome.DONE, next_step=None)
+
+
+@db_test
+async def test_concorrencia_limita_a_reserva_as_vagas(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    deps = _com_concorrencia(deps, 3, committed_session_factory)
+    (job,), _ = await _prepara(committed_session_factory, cnpj_factory, 10, 1)
+    bloqueio = BlockingHandler(Step.REGISTRY)
+    w = Worker(deps, {Step.REGISTRY: bloqueio}, rng=random.Random(0))
+    assert await w.run_cycle() == 3
+    await asyncio.sleep(0.05)
+    itens = await _lê_itens(committed_session_factory, job)
+    assert sum(i.status is JobItemStatus.RUNNING for i in itens) == 3
+    assert await w.run_cycle() == 0
+    assert bloqueio.started == 3
+    bloqueio.release.set()
+    await w.drain()
+
+
+@pytest.mark.parametrize("njobs", [2, 3])
+@db_test
+async def test_rodizio_entre_jobs_com_concorrencia_1(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory, njobs: int
+) -> None:
+    deps = _com_concorrencia(deps, 1, committed_session_factory)
+    jobs, _ = await _prepara(
+        committed_session_factory, cnpj_factory, 3, njobs
+    )  # 3 itens: ninguém termina no meio
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    w = Worker(deps, {Step.REGISTRY: handler}, rng=random.Random(0))
+    for _ in range(2 * njobs):
+        assert await w.run_cycle() == 1
+        await w.drain()
+    # `created_at` é igual (relógio congelado): a ordem de `active_jobs` desempata por `id`
+    assert [c.job_id for c in handler.calls] == sorted(jobs) * 2
+
+
+@db_test
+async def test_job_sem_item_reservavel_nao_bloqueia_os_outros(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    deps = _com_concorrencia(deps, 2, committed_session_factory)
+    # o job vazio é criado depois do cheio, mas a vez dele vem no rodízio
+    (cheio,), (vazio,) = await _prepara(committed_session_factory, cnpj_factory, 3, 1, vazios=1)
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    w = Worker(deps, {Step.REGISTRY: handler}, rng=random.Random(0))
+    assert await w.run_cycle() == 2
+    await w.drain()
+    assert {c.job_id for c in handler.calls} == {cheio}
+    assert await _lê_itens(committed_session_factory, vazio) == []
+
+
+@db_test
+async def test_reserva_confirmada_antes_do_handler(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    deps = _com_concorrencia(deps, 1, committed_session_factory)
+    await _prepara(committed_session_factory, cnpj_factory, 1, 1)
+    vistos: list[JobItemStatus] = []
+
+    class Espiao:
+        async def handle(self, ctx: StepContext) -> StepResult:
+            async with committed_session_factory() as s:  # sessão nova: só vê o que foi confirmado
+                row = await s.get(JobItemRow, ctx.job_item_id)
+                assert row is not None
+                vistos.append(row.status)
+            return _FIM
+
+    w = Worker(deps, {Step.REGISTRY: Espiao()}, rng=random.Random(0))
+    await w.run_cycle()
+    await w.drain()
+    assert vistos == [JobItemStatus.RUNNING]
+
+
+@db_test
+async def test_drain_espera_e_excecao_na_tarefa_nao_derruba_o_ciclo(
+    deps: Deps,
+    committed_session_factory: Fabrica,
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deps = _com_concorrencia(deps, 2, committed_session_factory)
+    await _prepara(committed_session_factory, cnpj_factory, 2, 1)
+
+    async def quebra(*args: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(0.01)
+        raise RuntimeError("falha na tarefa")
+
+    monkeypatch.setattr(runner, "run_item", quebra)
+    w = Worker(deps, {}, rng=random.Random(0))
+    assert await w.run_cycle() == 2
+    assert len(w._tasks) == 2
+    await w.drain()
+    assert w._tasks == {}
+    assert await w.run_cycle() == 0  # os itens seguem RUNNING com posse; o ciclo não quebra
+
+
+@db_test
+async def test_remaining_items_limita_o_total_disparado(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    deps = _com_concorrencia(deps, 10, committed_session_factory)
+    await _prepara(committed_session_factory, cnpj_factory, 8, 1)
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    w = Worker(deps, {Step.REGISTRY: handler}, rng=random.Random(0))
+    w._remaining_items = 3
+    total = 0
+    for _ in range(4):
+        total += await w.run_cycle()
+        await w.drain()
+    assert total == 3
+    assert len(handler.calls) == 3
+    assert w._remaining_items == 0
+
+
+@db_test
+async def test_gravacao_quebrada_deixa_item_running_e_reexecuta_apos_a_posse(
+    deps: Deps,
+    clock: FrozenClock,
+    committed_session_factory: Fabrica,
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deps = _com_concorrencia(deps, 1, committed_session_factory)
+    (job,), _ = await _prepara(committed_session_factory, cnpj_factory, 1, 1)
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    w = Worker(deps, {Step.REGISTRY: handler}, rng=random.Random(0))
+
+    async def quebra(*args: Any, **kwargs: Any) -> tuple[bool, bool]:
+        raise RuntimeError("banco indisponível")
+
+    with monkeypatch.context() as m:
+        m.setattr(executor, "_write_outcome", quebra)
+        assert await w.run_cycle() == 1
+        await w.drain()
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.RUNNING
+    assert item.error_code is None
+    assert await w.run_cycle() == 0
+    clock.advance(421)
+    assert await w.run_cycle() == 1
+    await w.drain()
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.DONE
+    assert len(handler.calls) == 2
+
+
+def test_todo_counter_dos_modulos_do_worker_esta_em_counter_keys() -> None:
+    import app.worker as pacote
+
+    achados: set[str] = set()
+    for info in pkgutil.iter_modules(pacote.__path__):
+        mod = importlib.import_module(f"app.worker.{info.name}")
+        achados |= {
+            v for k, v in vars(mod).items() if k.startswith("COUNTER_") and isinstance(v, str)
+        }
+    assert achados
+    assert achados <= COUNTER_KEYS

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from collections.abc import Mapping
 from uuid import UUID
@@ -24,6 +25,7 @@ from app.repositories import jobs as jobs_repo
 from app.repositories.models import JobRow
 from app.repositories.types import ClaimedItem
 from app.worker import admission, seeding
+from app.worker.executor import run_item
 
 logger = get_logger(__name__)
 
@@ -354,6 +356,7 @@ class Worker:
         )
         self._tasks: dict[asyncio.Task[None], ClaimedItem] = {}
         self._remaining_items: int | None = None
+        self._rotation = 0  # ponteiro do rodízio entre jobs (R8), só em memória
         self.last_cycle_seeded = False
 
     async def start(self) -> None:
@@ -399,11 +402,68 @@ class Worker:
                 await seeding.seed_next_page(deps, job)
             except Exception as error:
                 await admission.fail_job(deps, job.id, error)
-        return 0  # a reserva em rodízio entra na T7-24
+        return await self._reserve_and_dispatch()
+
+    async def _reserve_and_dispatch(self) -> int:
+        """Reserva até `vagas` itens em rodízio entre os jobs ativos; uma tarefa por item."""
+        deps = self._deps
+        slots = deps.settings.max_company_concurrency - len(self._tasks)
+        if self._remaining_items is not None:
+            slots = min(slots, self._remaining_items)
+        jobs = await admission.active_jobs(deps)
+        if slots <= 0 or not jobs:
+            return 0
+        launched = 0
+        empty_turns = 0
+        while slots > 0 and empty_turns < len(jobs):
+            job = jobs[self._rotation % len(jobs)]
+            self._rotation = (self._rotation + 1) % len(jobs)
+            ask = min(slots, math.ceil(slots / len(jobs)))
+            async with deps.session_factory() as session:
+                claimed = await items_repo.claim_items(
+                    session, now=deps.clock.now(), limit=ask, job_id=job.id, allow_paid=True
+                )
+                await session.commit()  # a reserva é confirmada antes de qualquer handler (R4)
+            empty_turns = 0 if claimed else empty_turns + 1
+            for item in claimed:
+                self._launch(item)
+            slots -= len(claimed)
+            launched += len(claimed)
+            if self._remaining_items is not None:
+                self._remaining_items -= len(claimed)
+        return launched
+
+    def _launch(self, item: ClaimedItem) -> None:
+        task = asyncio.create_task(
+            run_item(
+                self._deps,
+                self._handlers,
+                item,
+                rng=self._rng,
+                step_timeout_seconds=self._step_timeout_seconds,
+            )
+        )
+        self._tasks[task] = item
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        item = self._tasks.pop(task, None)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:  # só o tipo é logado (privacidade)
+            logger.error(
+                "worker.task_error",
+                extra={
+                    "job_item_id": str(item.id) if item is not None else None,
+                    "exc_type": type(error).__name__,
+                },
+            )
 
     async def drain(self) -> None:
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        while pending := [t for t in self._tasks if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.sleep(0)  # deixa os callbacks de saída rodarem
 
     def request_shutdown(self, *, immediate: bool = False) -> None:
         raise NotImplementedError("T7: Worker.request_shutdown")

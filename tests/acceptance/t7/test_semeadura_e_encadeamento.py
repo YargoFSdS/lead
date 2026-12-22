@@ -706,7 +706,10 @@ def _entao_gratuitas_skipped(t7: T7State, ctx: ScenarioState, run: Callable[...,
     itens = [
         i for i in run(_banco.itens(t7.deps.session_factory, ctx.job_id)) if i.step in FREE_STEPS
     ]
-    assert len(itens) == 5 * len(FREE_STEPS)
+    # sem DOMAIN_PAID permitido, DOMAIN_FREE vai direto a VALIDATE_FREE (00 §5.5): sem CONTACTS
+    alcancadas = {Step.REGISTRY, Step.DOMAIN_FREE, Step.VALIDATE_FREE}
+    assert {i.step for i in itens} == alcancadas
+    assert len(itens) == 5 * len(alcancadas)
     assert all(i.status == JobItemStatus.SKIPPED for i in itens)
 
 

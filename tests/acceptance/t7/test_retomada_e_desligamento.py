@@ -346,6 +346,7 @@ def _dado_razao_social_com_contato(
     fabrica: Any,
     cnpj_factory: CnpjFactory,
     run: Callable[..., Any],
+    log_lines: list[str],  # a captura de log precisa começar antes do `Quando`
 ) -> None:
     empresas = _lote(t7, ctx, fabrica, cnpj_factory, run, 1)
     cid = empresas[0][0]
