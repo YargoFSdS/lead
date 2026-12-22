@@ -1,4 +1,4 @@
-"""Aplicação das decisões de revisão (stub da Fase 0; T8 substitui). Spec 00, §5.9."""
+"""Aplicação das decisões de revisão (spec 00, §5.9; T8-40). Delega a `applier.apply_decisions`."""
 
 from collections.abc import Sequence
 from datetime import datetime
@@ -6,9 +6,10 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.models import ReviewDecisionReport, ReviewDecisionRow
+from app.services.review.applier import apply_decisions
 
 
 async def apply_review_decisions(
     session: AsyncSession, rows: Sequence[ReviewDecisionRow], *, now: datetime
 ) -> ReviewDecisionReport:
-    raise NotImplementedError("T8: apply_review_decisions")
+    return await apply_decisions(session, rows, now=now)

@@ -1,0 +1,5 @@
+cnpj,razao_social,nome_fantasia,cidade,uf,website,email,telefone
+73183788000192,Empresa Alfa Ltda,Empresa Alfa,Niterói,RJ,https://alfa.example,contato@alfa.example,
+26125927000141,Empresa Beta Ltda,Empresa Beta,Niterói,RJ,https://beta.example,,
+31061392000122,Empresa Gama Ltda,Empresa Gama,Campos dos Goytacazes,RJ,https://gama.example,comercial@gama.example,
+12754110000128,Empresa Delta Ltda,Empresa Delta,Macaé,RJ,https://delta.example,,

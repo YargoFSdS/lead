@@ -1,35 +1,48 @@
-"""Rotas da API (stub da Fase 0; T8 substitui). Spec 00, §5.9."""
+"""Montagem do roteador da API (spec 08, §5.1). Sem prefixo: `create_app` põe `/api/v1`."""
 
 from __future__ import annotations
 
-import asyncio
+from fastapi import APIRouter, Request, Response
 
-from fastapi import APIRouter, Response
-from sqlalchemy import text
-
-from app.core.logging import get_logger
+from app.api.errors import api_error
+from app.api.route_class import ROUTE_FALLBACK, make_problem_route
+from app.api.routes import exports, health, imports, jobs, privacy
+from app.api.services import ApiServices
 from app.domain.deps import Deps
-
-logger = get_logger(__name__)
 
 HEALTH_TIMEOUT_SECONDS = 2.0
 
+_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
+
 
 def build_router(deps: Deps) -> APIRouter:
-    router = APIRouter()
+    return build_router_with(deps, ApiServices())
 
-    @router.get("/health")
-    async def health(response: Response) -> dict[str, str]:
-        async def ping() -> None:
-            async with deps.session_factory() as session:
-                await session.execute(text("SELECT 1"))
 
-        try:
-            await asyncio.wait_for(ping(), timeout=HEALTH_TIMEOUT_SECONDS)
-        except Exception as exc:
-            logger.warning("health.db_error", exc_info=exc)  # o formatter grava só o tipo
-            response.status_code = 503
-            return {"status": "degraded", "database": "error"}
-        return {"status": "ok", "database": "ok"}
-
+def build_router_with(deps: Deps, services: ApiServices) -> APIRouter:
+    router = APIRouter(route_class=make_problem_route(deps))
+    health.register(router, deps, HEALTH_TIMEOUT_SECONDS)
+    imports.register(router, deps, services)
+    jobs.register(router, deps, services)
+    exports.register(router, deps, services)
+    privacy.register(router, deps, services)
+    _register_fallback(router)
     return router
+
+
+def _register_fallback(router: APIRouter) -> None:
+    @router.api_route(
+        "/{resto:path}",
+        methods=_ALL_METHODS,
+        include_in_schema=False,
+        name=ROUTE_FALLBACK,
+    )
+    async def fallback(request: Request, resto: str) -> Response:
+        path = "/" + resto
+        for route in router.routes:
+            if getattr(route, "name", None) == ROUTE_FALLBACK:
+                continue
+            regex = getattr(route, "path_regex", None)
+            if regex is not None and regex.match(path):
+                raise api_error("API_METHOD_NOT_ALLOWED")
+        raise api_error("API_NOT_FOUND")

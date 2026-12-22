@@ -1,0 +1,127 @@
+[
+ {
+  "entrada": null,
+  "e164_phone": false,
+  "saida": ""
+ },
+ {
+  "entrada": "",
+  "e164_phone": false,
+  "saida": ""
+ },
+ {
+  "entrada": "Alfa Ltda",
+  "e164_phone": false,
+  "saida": "Alfa Ltda"
+ },
+ {
+  "entrada": "=1+1",
+  "e164_phone": false,
+  "saida": "'=1+1"
+ },
+ {
+  "entrada": "+1",
+  "e164_phone": false,
+  "saida": "'+1"
+ },
+ {
+  "entrada": "-1",
+  "e164_phone": false,
+  "saida": "'-1"
+ },
+ {
+  "entrada": "@x",
+  "e164_phone": false,
+  "saida": "'@x"
+ },
+ {
+  "entrada": "\t=1",
+  "e164_phone": false,
+  "saida": "' =1"
+ },
+ {
+  "entrada": "\r=1",
+  "e164_phone": false,
+  "saida": "' =1"
+ },
+ {
+  "entrada": "\n=1",
+  "e164_phone": false,
+  "saida": "' =1"
+ },
+ {
+  "entrada": "  -1",
+  "e164_phone": false,
+  "saida": "'  -1"
+ },
+ {
+  "entrada": "＝1",
+  "e164_phone": false,
+  "saida": "'＝1"
+ },
+ {
+  "entrada": "＋1",
+  "e164_phone": false,
+  "saida": "'＋1"
+ },
+ {
+  "entrada": "－1",
+  "e164_phone": false,
+  "saida": "'－1"
+ },
+ {
+  "entrada": "＠x",
+  "e164_phone": false,
+  "saida": "'＠x"
+ },
+ {
+  "entrada": "a=b",
+  "e164_phone": false,
+  "saida": "a=b"
+ },
+ {
+  "entrada": "a-b",
+  "e164_phone": false,
+  "saida": "a-b"
+ },
+ {
+  "entrada": "a@b.example",
+  "e164_phone": false,
+  "saida": "a@b.example"
+ },
+ {
+  "entrada": "a\r\nb\tc",
+  "e164_phone": false,
+  "saida": "a b c"
+ },
+ {
+  "entrada": "a\u0000b\u001bc",
+  "e164_phone": false,
+  "saida": "abc"
+ },
+ {
+  "entrada": "'=1",
+  "e164_phone": false,
+  "saida": "'=1"
+ },
+ {
+  "entrada": "+552133334444",
+  "e164_phone": true,
+  "saida": "+552133334444"
+ },
+ {
+  "entrada": "+552133334444",
+  "e164_phone": false,
+  "saida": "'+552133334444"
+ },
+ {
+  "entrada": "+55 21 3333-4444",
+  "e164_phone": true,
+  "saida": "'+55 21 3333-4444"
+ },
+ {
+  "entrada": "+1+1",
+  "e164_phone": true,
+  "saida": "'+1+1"
+ }
+]

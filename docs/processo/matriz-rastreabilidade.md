@@ -11,16 +11,16 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC01 | Importar e reimportar 1.000 empresas sem duplicação | `@AC01` | T1 `importacao_empresas.feature` ("importar e reimportar 1.000 empresas sem duplicação", "reimportação não apaga campos"); T1 `importacao_radarlead.feature` ("reexportar o mesmo nicho") | provado (T1, 2026-12-22) |
 | AC02 | Entradas inválidas sem derrubar o lote | `@AC02` | T1 `importacao_empresas.feature` ("entradas inválidas são relatadas sem derrubar o lote"); T1 `importacao_radarlead.feature` ("lead sem CNPJ é rejeitado sem derrubar o lote") | provado (T1, 2026-12-22) |
 | AC03 | Empresas não ativas encerradas sem chamada paga | `@AC03` | T2 `etapa_registry.feature` | especificado |
-| AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | especificado |
-| AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature`, T8 `api_jobs.feature` | especificado |
+| AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | verde (parte T8, 2026-12-22; estimativa real depende da T7) |
+| AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature`, T8 `api_jobs.feature` | verde (parte T8, 2026-12-22; custo real depende da T7) |
 | AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | especificado |
 | AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | especificado |
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
 | AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | parcial: verificação por e-mail provada pela T6 (2026-12-22); crawl por domínio pendente T4 |
-| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | parcial: importação provada na T1; exportação pendente T8 |
-| AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | parcial: departamento provado pela T5 (2026-12-22); exibição pendente T8 |
+| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | provado (importação T1; exportação e supressão T8, 2026-12-22; R20 corrigida no commit 871f8fe) — ver `docs/entregas/t8.md` |
+| AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | provado (departamento T5, exibição T8, 2026-12-22) |
 | AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature`, `validacao_telefone_etapa.py` | provado (T6, 2026-12-22) |
-| AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | especificado |
+| AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | verde (T8, 2026-12-22) |
 | AC14 | Precisão de domínio ≥ 95% na amostra rotulada | `@AC14` | T3 `avaliacao.feature` | especificado |
 | AC15 | Custo por contato útil medido antes de escalar | `@AC15`, `@AC15b` | F2 `metricas_piloto.feature` | especificado |
 

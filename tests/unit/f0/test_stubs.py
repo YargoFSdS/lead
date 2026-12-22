@@ -111,12 +111,6 @@ N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] =
         "T7",
         lambda f, d: f(d, import_id=uuid4(), max_companies=None, options=JobOptions()),
     ),
-    (
-        "app.services.review.decisions",
-        "apply_review_decisions",
-        "T8",
-        lambda f, d: f(None, (), now=NOW),
-    ),
 ]
 
 
@@ -157,11 +151,6 @@ def test_handler_registry_tem_etapa_registry() -> None:
 
 P_FABRICAS = [
     ("app.providers.http.factory", "build_page_fetcher", FakePageFetcher),
-    (
-        "app.services.compliance.suppression",
-        "build_suppression_checker",
-        FakeSuppressionChecker,
-    ),
     ("app.worker.limits", "build_rate_limits", FakeRateLimits),
 ]
 
@@ -174,8 +163,6 @@ def test_fabrica_de_passagem_devolve_o_fake(caminho: str, nome: str, tipo: type)
         fake = funcao(deps.settings, dns=deps.dns, rate_limits=deps.rate_limits, clock=deps.clock)
     elif nome == "build_rate_limits":
         fake = funcao(deps.settings, clock=deps.clock)
-    elif nome == "build_suppression_checker":
-        fake = funcao(deps.settings, session_factory=deps.session_factory)
     else:
         fake = funcao(deps.settings)
     assert isinstance(fake, tipo)
