@@ -1,6 +1,6 @@
 # Pedido t1-003: leitor de CSV da T1 sem Polars
 
-> Trilha: T1 · Data: 2026-12-22 · Status: aberto (aguarda o dono)
+> Trilha: T1 · Data: 2026-12-22 · Status: aprovado pelo dono (2026-12-22); aplicado. `polars` continua no `pyproject.toml`, porque a spec 02 (rascunho) o usa; o aviso dos riscos foi para a spec 02
 
 ## Arquivo(s)
 Texto: `README.md` (linha "Dados tabulares | Polars"), `docs/specs/01-ingestao.md` (R14 e trechos que citam `pl.scan_csv` e "único módulo que importa Polars"). Código já mudado na trilha: `app/services/ingestion/reader.py`. Dependência `polars` em `pyproject.toml` (congelado) fica sem uso em `app/`.

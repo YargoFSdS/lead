@@ -522,7 +522,7 @@ def test_unclosed_quote_is_parse_error_or_plain_text(tmp_path: Path) -> None:
     linhas[150] = b'150,"aberta MARCADOR-LINHA'
     fonte = open_companies_csv(_arquivo(tmp_path, b"\n".join(linhas) + b"\n"))
 
-    # Se o Polars ler como texto, não se força o erro (plano T1-14); se acusar, o erro é limpo.
+    # Se o leitor ler como texto, não se força o erro (plano T1-14); se acusar, o erro é limpo.
     capturado: list[ImportFileError] = []
     lotes: list[list[CsvRow]] = []
     try:

@@ -16,7 +16,7 @@ Entregar a importação em streaming de CSV de empresas — a lista exportada pe
 **Dentro:**
 
 - Os dois pontos de entrada de importação da spec 00: `import_companies` e `import_review_decisions` (chamados pela T8 em `POST /imports` e, o primeiro, por `app/cli.py`).
-- Leitura em lotes de CSV de empresas (README §6.1) com Polars, sem carregar o arquivo inteiro.
+- Leitura em lotes de CSV de empresas (README §6.1) com o módulo `csv` da stdlib em streaming, sem carregar o arquivo inteiro (pedido t1-003).
 - Validação de CNPJ numérico e alfanumérico com `app.core.normalize` (a T1 não tem validador próprio).
 - Limpeza de nomes, cidade e UF; remoção de CPF de razão social e nome fantasia.
 - Upsert de empresas por CNPJ; reimportação idempotente.
@@ -58,7 +58,7 @@ app/services/ingestion/
 ├── importer.py            # caminho fixo da spec 00: import_companies, import_review_decisions
 ├── runner.py              # execução com dependências injetáveis (sha256, imports, transação por lote)
 ├── text.py                # clean_text, normalize_uf (só texto; nada de CNPJ, e-mail, telefone ou domínio)
-├── reader.py              # único módulo que conhece Polars: cabeçalho, delimitador, lotes
+├── reader.py              # único módulo que lê o CSV: cabeçalho, delimitador, lotes
 ├── report.py              # relatório de rejeições ({line, reason}) e contagens para o log
 ├── companies.py           # regra por linha e por lote do CSV de empresas (funções puras)
 ├── radarlead.py           # ADR-0008: assinatura do cabeçalho, mapa de colunas, unprotect_cell, to_generic_row (funções puras)
@@ -327,11 +327,11 @@ Dois envios simultâneos do mesmo arquivo: o `ON CONFLICT` de `create_import` re
 
 ### R14 — Streaming e lotes
 
-- `reader.py` é o único módulo que importa Polars. Ele expõe um iterador de lotes de no máximo `IMPORT_BATCH_SIZE = 1000` linhas, cada linha como dicionário de textos mais o número da linha. Implementação: `pl.scan_csv(..., infer_schema=False, encoding="utf8", row_index_name=...)` com coleta em lotes (`LazyFrame.collect_batches(chunk_size=...)`, marcada como instável na documentação; confirme no Context7 a API da versão fixada no `pyproject.toml` e, se ela não existir nessa versão, use `LazyFrame.sink_batches` ou o leitor em lotes equivalente — a escolha fica isolada em `reader.py`).
+- `reader.py` é o único módulo que lê o CSV. Ele expõe um iterador de lotes de no máximo `IMPORT_BATCH_SIZE = 1000` linhas, cada linha como dicionário de textos mais o número da linha. Implementação (pedido t1-003, aceito pelo dono em 2026-12-22): `csv.reader` da stdlib sobre o temporário em streaming, com `strict=True`; tetos de 64 KiB por célula e por linha física, 64 KiB de cabeçalho e 8 MiB por lote; registro que ocupa mais de uma linha física, NUL nos dados ou aspas mal formadas recusam o arquivo (`IMPORT_CSV_PARSE_ERROR`); assinatura gzip, zstd ou zip no início recusa o arquivo (`IMPORT_ENCODING_INVALID`). O Polars 2.2.0 foi descartado: descomprime zlib sozinho e segura o arquivo inteiro na memória.
 - Cada lote: `plan_batch` (Python puro), consulta de supressão (R10, fora de transação), depois **uma transação curta** com as escritas do lote, nesta ordem: `bulk_upsert_companies`; leitura dos `id` por CNPJ; `upsert_contact`; `get_or_create_domain` + `propose_link`.
 - As contagens de `imports` são gravadas uma vez, por `finish_import`, ao fim do arquivo. Durante o processamento a linha fica `PROCESSING` com contagens zeradas.
 - Memória admitida: um lote, o conjunto de CNPJs já vistos no arquivo (R11) e o relatório limitado (R4). Nunca a lista de linhas do arquivo.
-- A leitura do Polars é bloqueante: cada avanço do iterador roda em `asyncio.to_thread`.
+- A leitura do arquivo é bloqueante: cada avanço do iterador roda em `asyncio.to_thread`.
 
 ### R15 — Defeito de arquivo
 
@@ -369,7 +369,7 @@ O comando é da Fase 0 (spec 00 §5.10): `python -m app.cli import-companies --f
 ### R17 — Arquivo bruto, nome e logs
 
 - `imports.filename` guarda só o nome-base (`Path(filename).name`), nunca o diretório. `imports.sha256` guarda o hash.
-- A T1 recebe um fluxo binário e cria **um** temporário (`tempfile`, permissão 0600) para o Polars ler, apagado em `finally`, inclusive em erro. Não copia, move nem apaga o arquivo de origem; nenhuma outra cópia existe.
+- A T1 recebe um fluxo binário e cria **um** temporário (`tempfile`, permissão 0600) para o leitor, apagado em `finally`, inclusive em erro. Não copia, move nem apaga o arquivo de origem; nenhuma outra cópia existe.
 - Log: só eventos com `import_id`, `kind`, contagens e duração (§10). Nunca valor de célula. Para depurar um contato use `mask()`.
 
 ### R18 — Leitura do CSV de decisões de revisão (contrato compartilhado com a T8)
@@ -1356,7 +1356,7 @@ Os pedidos originais foram atendidos pela spec 00 (com os nomes dela, adotados a
 - Os nomes de coluna do RadarLead aparecem só em `radarlead.py`; nenhuma referência às 22 colunas não lidas fora de `RADARLEAD_KNOWN_COLUMNS`; `ContactOrigin.REGISTRY` aparece só no caminho da lista do RadarLead.
 - `docs/provider-contracts.md`, seção "RadarLead — exportação CSV": os itens `A CONFIRMAR` continuam marcados assim até a resposta do Pedro; o agente não os resolve por suposição.
 - Cobertura de linhas ≥ 85% em `app/services/ingestion/`.
-- Polars importado só em `reader.py`; nenhuma importação de `httpx`, `dns` ou de provedores no pacote; nenhuma lógica de validação de decisão de revisão no pacote.
+- Nenhuma importação de `polars` no pacote; leitura do CSV só em `reader.py`; nenhuma importação de `httpx`, `dns` ou de provedores no pacote; nenhuma lógica de validação de decisão de revisão no pacote.
 - Nenhuma função de validação ou normalização de CNPJ, e-mail, telefone, domínio ou CPF definida no pacote (só chamadas a `app.core.normalize`); nenhum SQL de escrita fora de `app/repositories/`.
 - Nenhum valor de célula formatado em chamada de log ou em mensagem de exceção.
 - A T1 não faz chamada a terceiros; o único contrato externo é o layout do arquivo do RadarLead, já registrado em `docs/provider-contracts.md`.

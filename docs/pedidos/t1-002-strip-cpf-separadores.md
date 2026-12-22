@@ -1,6 +1,6 @@
 # Pedido t1-002: `strip_cpf` não remove CPF com separadores comuns
 
-> Trilha: T1 · Data: 2026-12-22 · Status: aberto (aguarda o dono)
+> Trilha: T1 · Data: 2026-12-22 · Status: aprovado pelo dono (2026-12-22); em execução
 
 ## Arquivo(s)
 `app/core/normalize.py` (`_CPF_FORMATTED`, `_CPF_ELEVEN`, `_CPF_LABEL`, `strip_cpf`) e o teste dele em `tests/unit/f0/`.

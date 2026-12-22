@@ -97,7 +97,7 @@ A busca externa roda no máximo `MAX_SEARCHES_PER_COMPANY` vezes por empresa. Se
 | E-mails | email-validator |
 | Telefones | phonenumbers |
 | Domínio registrável | Public Suffix List embutida (sem consulta à rede) |
-| Dados tabulares | Polars |
+| Dados tabulares | Polars (base da Receita, T2); importação de CSV da T1 com `csv` da stdlib em streaming (pedido t1-003) |
 | IA | SDK oficial do provedor atrás de `CompanyMatcher`, resposta estruturada |
 | Testes | pytest + respx |
 | Qualidade | Ruff + mypy |
