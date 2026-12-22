@@ -3,6 +3,7 @@
 T1-15: registro da importação, idempotência (R13) e defeito de cabeçalho (R15).
 T1-16: laço de lotes (R14), empresas, conclusão, log e defeito no meio do arquivo (R15).
 T1-17: contatos, supressão e vínculos (R7 a R10).
+T1-19: decisões de revisão (R15, R17 a R20).
 Nunca se loga valor de célula; o log do defeito leva só o código (via `exc_info`).
 """
 
@@ -14,6 +15,7 @@ import logging
 import os
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
@@ -24,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.normalize import is_free_email_domain
 from app.domain.deps import Deps
 from app.domain.enums import ContactOrigin, ContactType, ImportKind, ImportStatus
-from app.domain.models import ImportSummary
+from app.domain.models import ImportSummary, ReviewDecisionRow
 from app.repositories.companies import bulk_upsert_companies
 from app.repositories.company_domains import propose_link
 from app.repositories.contacts import upsert_contact
@@ -38,10 +40,16 @@ from app.services.ingestion.companies import (
     plan_batch,
     plan_radarlead_batch,
 )
-from app.services.ingestion.errors import ImportFileError
+from app.services.ingestion.errors import IMPORT_TOO_MANY_ROWS, ImportFileError
 from app.services.ingestion.radarlead import to_generic_row
-from app.services.ingestion.reader import CsvSource, iter_batches, open_companies_csv
+from app.services.ingestion.reader import (
+    CsvSource,
+    iter_batches,
+    open_companies_csv,
+    open_review_csv,
+)
 from app.services.ingestion.report import ImportReport, file_error
+from app.services.ingestion.review_decisions import ensure_row_limit, summarize, to_decision_row
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +102,7 @@ async def _fail(
     *,
     accepted: int = 0,
     rejected: int = 0,
+    row_count: int | None = None,
 ) -> None:
     """Grava FAILED em transação própria, confirmada antes de a exceção subir."""
     async with deps.session_factory() as session, session.begin():
@@ -101,7 +110,7 @@ async def _fail(
             session,
             import_id,
             status=ImportStatus.FAILED,
-            row_count=accepted + rejected,
+            row_count=accepted + rejected if row_count is None else row_count,
             accepted_count=accepted,
             rejected_count=rejected,
             rejected_report=file_error(error.code),
@@ -112,12 +121,14 @@ def _ms(deps: Deps, started: float) -> int:
     return int((deps.clock.monotonic() - started) * 1000)
 
 
-def _log_failed(deps: Deps, import_id: UUID, started: float, error: ImportFileError) -> None:
+def _log_failed(
+    deps: Deps, import_id: UUID, started: float, error: ImportFileError, kind: ImportKind
+) -> None:
     logger.error(
         "import.failed",
         extra={
             "import_id": str(import_id),
-            "kind": ImportKind.COMPANIES.value,
+            "kind": kind.value,
             "duration_ms": _ms(deps, started),
         },
         exc_info=error,
@@ -249,6 +260,52 @@ async def _process(
             close()
 
 
+@dataclass(frozen=True, slots=True)
+class _Opened:
+    """Resultado do preâmbulo comum (R13, R15, R17): temporário, cabeçalho e registro."""
+
+    path: Path
+    source: CsvSource | None
+    defect: ImportFileError | None
+    import_id: UUID
+    previous: ImportSummary | None
+
+
+async def _begin(
+    deps: Deps,
+    *,
+    stream: BinaryIO,
+    filename: str,
+    kind: ImportKind,
+    opener: Callable[[Path], CsvSource],
+    reprocess: bool,
+) -> _Opened:
+    """Copia para o temporário (SHA-256), lê o cabeçalho e registra a importação.
+
+    `reprocess` (revisão, R20): sem atalho por SHA-256, o registro existente é sempre reaberto.
+    Se algo levantar aqui, o temporário é apagado; senão, quem chama o apaga.
+    """
+    path, sha256 = await asyncio.to_thread(_spool, stream)
+    try:
+        defect: ImportFileError | None = None
+        source: CsvSource | None = None
+        try:
+            source = await asyncio.to_thread(opener, path)
+        except ImportFileError as exc:
+            defect = exc
+        import_id, previous = await _register(
+            deps,
+            kind=kind,
+            name=Path(filename).name,
+            sha256=sha256,
+            failed=defect is not None or reprocess,
+        )
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return _Opened(path, source, defect, import_id, previous)
+
+
 async def run_companies_import(
     deps: Deps,
     *,
@@ -257,23 +314,21 @@ async def run_companies_import(
     is_free_domain: Callable[[str], bool] = is_free_email_domain,
 ) -> ImportSummary:
     started = deps.clock.monotonic()
-    name = Path(filename).name
-    path, sha256 = await asyncio.to_thread(_spool, stream)
+    opened = await _begin(
+        deps,
+        stream=stream,
+        filename=filename,
+        kind=ImportKind.COMPANIES,
+        opener=open_companies_csv,
+        reprocess=False,
+    )
+    path, source, defect, import_id = opened.path, opened.source, opened.defect, opened.import_id
     try:
-        defect: ImportFileError | None = None
-        source: CsvSource | None = None
-        try:
-            source = await asyncio.to_thread(open_companies_csv, path)
-        except ImportFileError as exc:
-            defect = exc
-        import_id, previous = await _register(
-            deps, kind=ImportKind.COMPANIES, name=name, sha256=sha256, failed=defect is not None
-        )
-        if previous is not None:
-            return previous
+        if opened.previous is not None:
+            return opened.previous
         if defect is not None:
             await _fail(deps, import_id, defect)
-            _log_failed(deps, import_id, started, defect)
+            _log_failed(deps, import_id, started, defect, ImportKind.COMPANIES)
             raise defect
         if source is None:  # inalcançável: sem defeito há sempre fonte
             raise NotImplementedError("T1: run_companies_import")
@@ -292,7 +347,7 @@ async def run_companies_import(
         except ImportFileError as exc:
             done = report.counters().get(_ACCEPTED, 0)
             await _fail(deps, import_id, exc, accepted=done, rejected=report.rejected_count)
-            _log_failed(deps, import_id, started, exc)
+            _log_failed(deps, import_id, started, exc, ImportKind.COMPANIES)
             raise
         accepted = report.counters().get(_ACCEPTED, 0)
         rejected = report.rejected_count
@@ -327,5 +382,93 @@ async def run_companies_import(
         path.unlink(missing_ok=True)
 
 
+async def _read_decisions(source: CsvSource) -> list[ReviewDecisionRow]:
+    """Lê todas as linhas (R18); R20: para de ler ao passar do limite."""
+    rows: list[ReviewDecisionRow] = []
+    batches = iter_batches(source)
+    try:
+        while (batch := await asyncio.to_thread(next, batches, None)) is not None:
+            rows.extend(to_decision_row(r) for r in batch)
+            ensure_row_limit(len(rows))
+    except ImportFileError as exc:
+        raise _ReadFailed(exc, len(rows)) from exc
+    finally:
+        close = getattr(batches, "close", None)
+        if close is not None:
+            close()
+    return rows
+
+
+class _ReadFailed(Exception):
+    """Defeito de leitura com o número de linhas já lidas (só para o registro FAILED)."""
+
+    def __init__(self, error: ImportFileError, read: int) -> None:
+        super().__init__(error.code)
+        self.error = error
+        self.read = read
+
+
 async def run_review_import(deps: Deps, *, stream: BinaryIO, filename: str) -> ImportSummary:
-    raise NotImplementedError("T1: run_review_import")
+    kind = ImportKind.REVIEW_DECISIONS
+    started = deps.clock.monotonic()
+    opened = await _begin(
+        deps,
+        stream=stream,
+        filename=filename,
+        kind=kind,
+        opener=open_review_csv,
+        reprocess=True,
+    )
+    import_id = opened.import_id
+    try:
+        if opened.defect is not None:
+            await _fail(deps, import_id, opened.defect)
+            _log_failed(deps, import_id, started, opened.defect, kind)
+            raise opened.defect
+        if opened.source is None:  # inalcançável: sem defeito há sempre fonte
+            raise NotImplementedError("T1: run_review_import")
+        logger.info("import.started", extra={"import_id": str(import_id), "kind": kind.value})
+        try:
+            rows = await _read_decisions(opened.source)
+        except _ReadFailed as failed:
+            # estouro do limite: contagens 0 (R20); defeito no meio: só as linhas já lidas
+            read = 0 if failed.error.code == IMPORT_TOO_MANY_ROWS else failed.read
+            await _fail(deps, import_id, failed.error, row_count=read)
+            _log_failed(deps, import_id, started, failed.error, kind)
+            raise failed.error from None
+        async with deps.session_factory() as session, session.begin():
+            report = await deps.review_applier(session, rows, now=deps.clock.now())
+            accepted, rejected, rejected_report = summarize(report)
+            await finish_import(
+                session,
+                import_id,
+                status=ImportStatus.COMPLETED,
+                row_count=len(rows),
+                accepted_count=accepted,
+                rejected_count=rejected,
+                rejected_report=rejected_report,
+            )
+        counters = {
+            "import.review_applied": report.applied,
+            "import.review_unchanged": report.unchanged,
+            "import.review_skipped": report.skipped,
+            "import.rows_accepted": accepted,
+            "import.rows_rejected": rejected,
+        }
+        logger.info(
+            "import.completed",
+            extra={
+                "import_id": str(import_id),
+                "kind": kind.value,
+                "counters": {k: v for k, v in counters.items() if v > 0},
+                "duration_ms": _ms(deps, started),
+            },
+        )
+        return ImportSummary(
+            import_id=import_id,
+            row_count=len(rows),
+            accepted_count=accepted,
+            rejected_count=rejected,
+        )
+    finally:
+        opened.path.unlink(missing_ok=True)

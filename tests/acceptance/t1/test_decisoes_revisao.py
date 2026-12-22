@@ -313,7 +313,9 @@ def log_informa_decisoes(
 
 
 @then(
-    parsers.re(r"existem? exatamente (?P<n>\d+) importações? de decisões de revisão registradas?")
+    parsers.re(
+        r"existem? exatamente (?P<n>\d+) importaç(?:ão|ões) de decisões de revisão registradas?"
+    )
 )
 def importacoes_de_revisao_registradas(
     db_session: AsyncSession, run: Callable[..., Any], n: str

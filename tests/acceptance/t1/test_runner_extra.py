@@ -34,7 +34,8 @@ from app.repositories.suppression import add_suppression
 from app.repositories.types import LinkDecision
 from app.services.ingestion import errors, runner
 from app.services.ingestion.errors import ImportFileError
-from app.services.ingestion.runner import run_companies_import
+from app.services.ingestion.runner import run_companies_import, run_review_import
+from tests.conftest import Fakes
 
 BAD = b"razao_social;cidade\nEmpresa Ficticia;Itu\n"  # sem a coluna cnpj
 
@@ -646,3 +647,108 @@ def test_lista_com_coluna_extra_conta_unknown_columns(
     arq.write_bytes(extra.encode("utf-8-sig"))
     _importar_resumo(run, deps, arq, "extra.csv")
     assert _completed(log_lines)["counters"]["import.unknown_columns"] == 1
+
+
+# ---- T1-19: decisões de revisão (R15, R17 a R20) ----
+
+_UUID = "00000000-0000-4000-8000-{:012d}"
+REVISAO = (
+    "company_domain_id,decisao,motivo_decisao\n"
+    + "".join(f"{_UUID.format(i)},CONFIRMAR,\n" for i in range(1, 4))
+).encode()
+
+
+def _revisar(run: Callable[..., Any], deps: Deps, path: Path) -> ImportSummary:
+    async def go() -> ImportSummary:
+        with path.open("rb") as stream:
+            return await run_review_import(deps, stream=stream, filename="fila.csv")
+
+    return cast(ImportSummary, run(go()))
+
+
+def test_revisao_chama_o_aplicador_uma_vez_com_todas_as_linhas(
+    run: Callable[..., Any], deps: Deps, fakes: Fakes, tmp_path: Path, tmpdir_vazio: Path
+) -> None:
+    arq = tmp_path / "fila.csv"
+    arq.write_bytes(REVISAO)
+    resumo = _revisar(run, deps, arq)
+    assert len(fakes.review_applier.calls) == 1
+    assert [r.line for r in fakes.review_applier.calls[0]] == [2, 3, 4]
+    assert (resumo.row_count, resumo.accepted_count, resumo.rejected_count) == (3, 3, 0)
+    assert resumo.already_imported is False
+    assert list(tmpdir_vazio.iterdir()) == []
+
+
+def test_revisao_so_com_cabecalho_chama_o_aplicador_com_tupla_vazia(
+    run: Callable[..., Any], deps: Deps, fakes: Fakes, tmp_path: Path, tmpdir_vazio: Path
+) -> None:
+    arq = tmp_path / "fila.csv"
+    arq.write_bytes(b"company_domain_id,decisao,motivo_decisao\n")
+    resumo = _revisar(run, deps, arq)
+    assert fakes.review_applier.calls == [()]
+    assert (resumo.row_count, resumo.accepted_count, resumo.rejected_count) == (0, 0, 0)
+
+
+def test_revisao_com_defeito_no_meio_grava_failed_sem_chamar_o_aplicador(
+    run: Callable[..., Any],
+    deps: Deps,
+    fakes: Fakes,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arq = tmp_path / "fila.csv"
+    arq.write_bytes(REVISAO)
+    real = runner.iter_batches
+
+    def quebra(source: Any, **kw: Any) -> Iterator[list[Any]]:
+        yield from real(source, batch_size=2)
+        raise ImportFileError(errors.IMPORT_CSV_PARSE_ERROR)
+
+    monkeypatch.setattr(runner, "iter_batches", quebra)
+    with pytest.raises(ImportFileError):
+        _revisar(run, deps, arq)
+    (linha,) = _linhas(run, db_session)
+    assert linha.status == ImportStatus.FAILED
+    assert (linha.row_count, linha.accepted_count, linha.rejected_count) == (3, 0, 0)
+    assert linha.rejected_report == [{"line": 0, "reason": errors.IMPORT_CSV_PARSE_ERROR}]
+    assert fakes.review_applier.calls == []
+    assert list(tmpdir_vazio.iterdir()) == []
+
+
+def test_revisao_com_bytes_invalidos_na_linha_3_grava_failed(
+    run: Callable[..., Any],
+    deps: Deps,
+    fakes: Fakes,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+) -> None:
+    arq = tmp_path / "fila.csv"
+    cab = b"company_domain_id,decisao,motivo_decisao\n"
+    arq.write_bytes(cab + f"{_UUID.format(1)},CONFIRMAR,\n".encode() + b"\xff\xfe,x,y\n")
+    with pytest.raises(ImportFileError):
+        _revisar(run, deps, arq)
+    (linha,) = _linhas(run, db_session)
+    assert linha.status == ImportStatus.FAILED
+    assert (linha.row_count, linha.accepted_count, linha.rejected_count) == (0, 0, 0)
+    assert fakes.review_applier.calls == []
+
+
+def test_revisao_apaga_o_temporario_quando_o_aplicador_levanta(
+    run: Callable[..., Any],
+    deps: Deps,
+    fakes: Fakes,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+) -> None:
+    arq = tmp_path / "fila.csv"
+    arq.write_bytes(REVISAO)
+    fakes.review_applier.fail_next(RuntimeError("queda"))
+    with pytest.raises(RuntimeError):
+        _revisar(run, deps, arq)
+    assert list(tmpdir_vazio.iterdir()) == []
+    (linha,) = _linhas(run, db_session)
+    assert linha.status == ImportStatus.PROCESSING
