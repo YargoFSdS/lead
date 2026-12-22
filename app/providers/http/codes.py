@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import Final
 
 from app.domain.enums import FetchStatus
+from app.domain.fetching import RETRYABLE_HTTP_STATUSES
 from app.domain.models import FetchedPage
 
 
@@ -35,11 +36,46 @@ class FetchCode(StrEnum):
     ROBOTS_DELAY_EXCEEDED = "ROBOTS_DELAY_EXCEEDED"
 
 
-FETCH_STATUS_BY_CODE: Final[Mapping[FetchCode, FetchStatus]] = {}  # T4-04
+FETCH_STATUS_BY_CODE: Final[Mapping[FetchCode, FetchStatus]] = {
+    FetchCode.INVALID_URL: FetchStatus.BLOCKED_SSRF,
+    FetchCode.SCHEME_NOT_ALLOWED: FetchStatus.BLOCKED_SSRF,
+    FetchCode.CREDENTIALS_IN_URL: FetchStatus.BLOCKED_SSRF,
+    FetchCode.HOST_NOT_ALLOWED: FetchStatus.BLOCKED_SSRF,
+    FetchCode.PORT_NOT_ALLOWED: FetchStatus.BLOCKED_SSRF,
+    FetchCode.ADDRESS_BLOCKED: FetchStatus.BLOCKED_SSRF,
+    FetchCode.ADDRESS_MISMATCH: FetchStatus.BLOCKED_SSRF,
+    FetchCode.ROBOTS_DISALLOWED: FetchStatus.BLOCKED_ROBOTS,
+    FetchCode.ROBOTS_DELAY_EXCEEDED: FetchStatus.BLOCKED_ROBOTS,
+    FetchCode.DNS_ERROR: FetchStatus.NETWORK_ERROR,
+    FetchCode.CONNECT_ERROR: FetchStatus.NETWORK_ERROR,
+    FetchCode.PROTOCOL_ERROR: FetchStatus.NETWORK_ERROR,
+    FetchCode.DNS_NOT_FOUND: FetchStatus.NETWORK_ERROR,
+    FetchCode.TLS_ERROR: FetchStatus.NETWORK_ERROR,
+    FetchCode.TIMEOUT: FetchStatus.TIMEOUT,
+    FetchCode.ROBOTS_UNAVAILABLE: FetchStatus.TIMEOUT,
+    FetchCode.TOO_MANY_REDIRECTS: FetchStatus.TOO_MANY_REDIRECTS,
+    FetchCode.RESPONSE_TOO_LARGE: FetchStatus.TOO_LARGE,
+    FetchCode.MIME_NOT_ALLOWED: FetchStatus.UNSUPPORTED_MIME,
+    FetchCode.ENCODING_NOT_ALLOWED: FetchStatus.UNSUPPORTED_MIME,
+    FetchCode.HTTP_STATUS: FetchStatus.HTTP_ERROR,
+}
+
+# Retentáveis sem depender do status HTTP (R10). HTTP_STATUS é decidido por RETRYABLE_HTTP_STATUSES.
+_RETRYABLE_CODES: Final[frozenset[FetchCode]] = frozenset(
+    {
+        FetchCode.DNS_ERROR,
+        FetchCode.CONNECT_ERROR,
+        FetchCode.PROTOCOL_ERROR,
+        FetchCode.TIMEOUT,
+        FetchCode.ROBOTS_UNAVAILABLE,
+    }
+)
 
 
 def code_is_retryable(code: FetchCode, http_status: int | None) -> bool:
-    raise NotImplementedError("T4: code_is_retryable")
+    if code is FetchCode.HTTP_STATUS:
+        return http_status is not None and http_status in RETRYABLE_HTTP_STATUSES
+    return code in _RETRYABLE_CODES
 
 
 @dataclass(frozen=True, slots=True)
