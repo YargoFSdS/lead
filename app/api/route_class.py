@@ -67,6 +67,7 @@ def make_problem_route(deps: Deps) -> type[APIRoute]:
             async def handler(request: Request) -> Response:
                 started = time.perf_counter()
                 request_id = resolve_request_id(request.headers.get("x-request-id"))
+                request.state.request_id = request_id
                 limit = body_limit(name)
                 received = 0
                 exceeded = False

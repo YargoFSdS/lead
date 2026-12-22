@@ -1,11 +1,14 @@
 """Casos extras da exportação de contatos contra o Postgres (spec 08, R12, R13, R17).
 
-T8-35: leitura de uma página (`load_page`). Sem rede; dados fictícios.
+T8-35: leitura de uma página (`load_page`). T8-37: supressão, falha na segunda página,
+chamadas ao verificador e arquivo de referência. Sem rede; dados fictícios.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -25,11 +28,27 @@ from app.domain.enums import (
     Eligibility,
     EvidenceKind,
     PhoneLineType,
+    SuppressionReason,
 )
-from app.services.export.contacts import ContactExportFilters, load_page
+from app.repositories import contacts as contacts_repo
+from app.repositories import domains as domains_repo
+from app.repositories import suppression as suppression_repo
+from app.repositories.types import ContactUpsert
+from app.services.compliance.checker import PostgresSuppressionChecker
+from app.services.export.columns import CONTACT_EXPORT_COLUMNS
+from app.services.export.contacts import (
+    ContactExportFilters,
+    ExportStats,
+    iter_contact_rows,
+    load_page,
+)
+from app.services.export.csv_stream import encode_csv
 from app.services.export.rows import Candidate
 from tests.acceptance.t8 import factories as f
-from tests.fixtures.cnpj import CnpjFactory
+from tests.acceptance.t8.fakes import FakeScore
+from tests.fixtures.cnpj import VALID_NUMERIC_BRANCH, VALID_NUMERIC_HEAD, CnpjFactory
+
+OURO = Path(__file__).resolve().parents[2] / "fixtures" / "t8" / "export" / "contatos_esperado.csv"
 
 Run = Callable[..., Any]
 Sf = async_sessionmaker[AsyncSession]
@@ -327,3 +346,183 @@ def test_numero_de_comandos_nao_depende_do_tamanho_da_pagina(c: Cenario) -> None
     trinta = conta(page_size=30)
     assert uma == trinta
     assert uma > 0
+
+
+# ---------- T8-37: exportação de ponta a ponta ----------
+
+
+class VerificadorEspiao:
+    """`SuppressionChecker` que não suprime nada, anota as chamadas e pode falhar na N-ésima."""
+
+    def __init__(self, falha_na: int | None = None) -> None:
+        self.chamadas: list[list[tuple[Any, str]]] = []
+        self.falha_na = falha_na
+
+    async def filter_suppressed(self, pares: Any) -> set[tuple[Any, str]]:
+        self.chamadas.append(list(pares))
+        if self.falha_na == len(self.chamadas):
+            raise RuntimeError("falha do verificador")
+        return set()
+
+
+def exporta(
+    c: Cenario,
+    checker: Any,
+    *,
+    filtros: ContactExportFilters | None = None,
+    page_size: int = 10,
+    scorer: Any = None,
+    stats: ExportStats | None = None,
+    linhas: list[tuple[str, ...]] | None = None,
+) -> list[tuple[str, ...]]:
+    saida = linhas if linhas is not None else []
+
+    async def _go() -> None:
+        async for linha in iter_contact_rows(
+            c.sf,
+            checker,
+            scorer or FakeScore(),
+            FrozenClock(c.now),
+            filtros or ContactExportFilters(),
+            stats if stats is not None else ExportStats(),
+            page_size=page_size,
+        ):
+            saida.append(linha)
+
+    c.run(_go())
+    return saida
+
+
+def test_d8_4_evidencia_compartilhada_redigida_de_ponta_a_ponta(c: Cenario) -> None:
+    emp = c.empresa("Alfa")
+    c.vinculo(emp, "alfa.example")
+    primeiro, segundo = "primeiro@alfa.example", "segundo@alfa.example"
+    _, evidencia = c.site(primeiro, "alfa.example")
+    assert evidencia is not None
+    f.set_evidence(
+        c.run,
+        c.sf,
+        evidence_id=evidencia,
+        source_url=f"https://alfa.example/c/{primeiro}",
+        excerpt=f"Fale com {primeiro}",
+    )
+
+    async def _segundo() -> None:
+        async with c.sf() as s, s.begin():
+            dominio = await domains_repo.get_or_create_domain(s, "alfa.example")
+            await contacts_repo.upsert_contact(
+                s,
+                ContactUpsert(
+                    type=ContactType.EMAIL,
+                    normalized_value=segundo,
+                    origin=ContactOrigin.SITE,
+                    domain_id=dominio.id,
+                    evidence_id=evidencia,
+                ),
+                pepper=c.pepper,
+                now=c.now,
+            )
+
+    c.run(_segundo())
+
+    async def _suprime() -> None:
+        async with c.sf() as s, s.begin():
+            await suppression_repo.add_suppression(
+                s,
+                contact_type=ContactType.EMAIL,
+                normalized_value=primeiro,
+                reason=SuppressionReason.OPPOSITION,
+                pepper=c.pepper,
+                now=c.now,
+            )
+
+    c.run(_suprime())
+    stats = ExportStats()
+    checker = PostgresSuppressionChecker(c.sf, pepper=c.pepper)
+    linhas = exporta(c, checker, stats=stats)
+
+    cab = list(CONTACT_EXPORT_COLUMNS)
+    assert len(linhas) == 1
+    linha = dict(zip(cab, linhas[0], strict=True))
+    assert linha["valor"] == segundo
+    assert linha["url_evidencia"] == ""
+    assert linha["evidencia_em"] != ""
+    corpo = "\n".join(",".join(x) for x in linhas)
+    assert "about:suprimido" not in corpo
+    assert "[suprimido]" not in corpo
+    assert primeiro not in corpo
+    assert stats.excluded.get("missing_evidence", 0) == 0
+
+
+def test_falha_na_segunda_pagina_sobe_depois_das_linhas_da_primeira(c: Cenario) -> None:
+    for i in range(30):
+        c.contato(c.empresa(f"E{i}"), f"x{i}@alfa.example", ContactOrigin.IMPORT)
+    checker = VerificadorEspiao(falha_na=2)
+    linhas: list[tuple[str, ...]] = []
+    with pytest.raises(RuntimeError, match="falha do verificador"):
+        exporta(c, checker, page_size=10, linhas=linhas)
+    assert len(linhas) == 10
+    assert len(checker.chamadas) == 2
+
+
+def test_pagina_sem_pares_nao_chama_o_verificador(c: Cenario) -> None:
+    for i in range(3):
+        c.empresa(f"E{i}")
+    checker = VerificadorEspiao()
+    assert exporta(c, checker) == []
+    assert checker.chamadas == []
+
+
+def test_pagina_com_pares_chama_o_verificador_uma_vez(c: Cenario) -> None:
+    for i in range(3):
+        e = c.empresa(f"E{i}")
+        c.contato(e, f"x{i}@alfa.example", ContactOrigin.IMPORT)
+        c.contato(e, "+552122223333", ContactOrigin.REGISTRY)
+    checker = VerificadorEspiao()
+    linhas = exporta(c, checker, page_size=10)
+    assert len(linhas) == 6
+    assert len(checker.chamadas) == 1
+    assert len(checker.chamadas[0]) == 4  # pares distintos (tipo, valor)
+
+
+def test_arquivo_de_referencia(c: Cenario) -> None:
+    alfa = c.empresa("Alfa Ltda", cnpj=VALID_NUMERIC_HEAD)
+    beta = c.empresa('Beta, "Comércio" ME', cnpj=VALID_NUMERIC_BRANCH)
+    c.contato(alfa, "ok@alfa.example", ContactOrigin.IMPORT)
+    c.contato(alfa, "+552122223333", ContactOrigin.REGISTRY)
+    c.contato(beta, "=cmd@beta.example", ContactOrigin.IMPORT)
+    c.vinculo(alfa, "alfa.example")
+    c.site("contato@alfa.example", "alfa.example")
+    c.site(
+        "rh@alfa.example",
+        "alfa.example",
+        looks_personal=True,
+        department=Department.HUMAN_RESOURCES,
+        confidence=0.8,
+    )
+    f.contact_check(
+        c.run,
+        c.sf,
+        now=c.now,
+        valor="+552122223333",
+        status="FORMAT_VALID",
+        pepper=c.pepper,
+        line_type=PhoneLineType.FIXED,
+    )
+    f.contact_check(
+        c.run, c.sf, now=c.now, valor="ok@alfa.example", status="SYNTAX_INVALID", pepper=c.pepper
+    )
+    scorer = FakeScore(modo="confiança")
+    linhas = exporta(
+        c, VerificadorEspiao(), filtros=ContactExportFilters(include_invalid=True), scorer=scorer
+    )
+
+    async def _corpo() -> bytes:
+        async def _it() -> Any:
+            for linha in linhas:
+                yield linha
+
+        return b"".join([b async for b in encode_csv(CONTACT_EXPORT_COLUMNS, _it())])
+
+    corpo = asyncio.run(_corpo())
+    assert corpo == OURO.read_bytes()

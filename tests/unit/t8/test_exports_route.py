@@ -13,8 +13,10 @@ import httpx
 import pytest
 from fastapi import APIRouter, FastAPI
 
+from app.api.route_class import make_problem_route
 from app.api.routes import exports
 from app.api.services import ApiServices
+from app.core.settings import Settings
 from app.domain.enums import ContactOrigin, ContactType, Department
 from app.services.export.columns import CONTACT_EXPORT_COLUMNS
 from app.services.export.contacts import ContactExportFilters, ExportStats
@@ -29,6 +31,23 @@ def _app() -> FastAPI:
     app = FastAPI()
     app.include_router(router)
     return app
+
+
+def _post_com_rota(body: dict[str, Any]) -> httpx.Response:
+    chave = "chave-de-teste-0123456789abcdef0123"
+    settings = Settings(_env_file=None, api_key=chave)  # type: ignore[arg-type]
+    deps = make_deps(settings=settings)
+    router = APIRouter(route_class=make_problem_route(deps))
+    exports.register(router, deps, ApiServices())
+    app = FastAPI()
+    app.include_router(router)
+
+    async def go() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.post("/exports", json=body, headers={"X-API-Key": chave})
+
+    return asyncio.run(go())
 
 
 def _post(body: dict[str, Any]) -> httpx.Response:
@@ -147,3 +166,18 @@ def test_import_inexistente_404_antes_do_primeiro_byte(monkeypatch: pytest.Monke
         _post({"kind": "CONTACTS", "import_id": str(uuid4())})
 
     assert info.value.code == "API_IMPORT_NOT_FOUND"
+
+
+def test_request_id_do_log_e_o_da_resposta(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _fake(monkeypatch, [ROW], [])
+    caplog.set_level(logging.INFO)
+
+    resposta = _post_com_rota({"kind": "CONTACTS"})
+
+    rid = resposta.headers["X-Request-ID"]
+    por_evento = {r.getMessage(): r for r in caplog.records}
+    assert por_evento["export.started"].__dict__["request_id"] == rid
+    assert por_evento["export.completed"].__dict__["request_id"] == rid
+    assert por_evento["api.request"].__dict__["request_id"] == rid

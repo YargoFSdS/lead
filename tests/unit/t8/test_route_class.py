@@ -67,6 +67,10 @@ def _app(estado: Estado, chave: str = CHAVE) -> FastAPI:
         estado.chamadas += 1
         return {"n": len(await request.body())}
 
+    @router.get("/state-id", name="state_id")
+    async def state_id(request: Request) -> dict[str, str]:
+        return {"id": request.state.request_id}
+
     @router.get("/boom", name="boom")
     async def boom() -> None:
         raise RuntimeError("senha=segredo")
@@ -307,3 +311,10 @@ async def test_log_401_tem_auth_failed_e_nao_vaza_chave(
 def test_constantes_publicas() -> None:
     assert frozenset({"health", "fallback"}) == route_class.PUBLIC_ROUTES
     assert route_class.UPLOAD_ENVELOPE_SLACK == 4096
+
+
+async def test_request_id_fica_em_request_state(client: httpx.AsyncClient) -> None:
+    r = await client.get("/state-id", headers={**H, "X-Request-ID": RID})
+    assert r.json() == {"id": RID}
+    r2 = await client.get("/state-id", headers=H)
+    assert r2.json() == {"id": r2.headers["X-Request-ID"]}

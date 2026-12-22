@@ -42,7 +42,9 @@ def to_filters(body: ExportRequest) -> ContactExportFilters:
 def register(router: APIRouter, deps: Deps, services: ApiServices) -> None:
     @router.post("/exports", name="create_export")
     async def create_export(body: ExportRequest, request: Request) -> StreamingResponse:
-        request_id = resolve_request_id(request.headers.get("x-request-id"))
+        request_id = getattr(request.state, "request_id", None) or resolve_request_id(
+            request.headers.get("x-request-id")
+        )
         if body.kind is ExportKind.REVIEW_QUEUE:
             raise NotImplementedError("T8: REVIEW_QUEUE")
         if body.import_id is not None:
