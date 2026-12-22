@@ -123,3 +123,12 @@ async def test_health_timeout_trocado_no_modulo_vale_para_a_rota(
 
     assert resposta.status_code == 503
     assert resposta.json() == {"status": "degraded", "database": "error"}
+
+
+@pytest.mark.parametrize("metodo", ["TRACE", "CONNECT"])
+async def test_trace_e_connect_respondem_problem_json(metodo: str) -> None:
+    async with _client() as client:
+        r = await client.request(metodo, "/api/v1/jobs")
+    assert r.headers["content-type"].startswith("application/problem+json")
+    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["x-request-id"]

@@ -12,7 +12,7 @@ from app.domain.deps import Deps
 
 HEALTH_TIMEOUT_SECONDS = 2.0
 
-_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+_ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]
 
 
 def build_router(deps: Deps) -> APIRouter:

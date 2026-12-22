@@ -101,3 +101,15 @@ async def test_motivo_invalido_nao_ecoa_valor(monkeypatch: pytest.MonkeyPatch) -
     assert r.json()["errors"][0]["loc"] == ["body", "reason"]
     assert VALOR not in r.text
     assert chamadas == []
+
+
+@pytest.mark.parametrize("corpo", [b"\xff\xfe{", b"[" * 60000])
+async def test_corpo_ilegivel_vira_400_malformada(corpo: bytes) -> None:
+    async with _client() as client:
+        r = await client.post(
+            "/privacy/suppressions",
+            content=corpo,
+            headers={**H, "Content-Type": "application/json"},
+        )
+    assert r.status_code == 400
+    assert r.json()["code"] == "API_MALFORMED_REQUEST"

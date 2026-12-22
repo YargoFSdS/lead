@@ -151,3 +151,23 @@ async def test_tarifa_ausente_vira_503(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resposta.status_code == 503
     assert resposta.json()["code"] == "API_ESTIMATE_UNAVAILABLE"
     assert "segredo-interno" not in resposta.text
+
+
+def test_estimate_response_aceita_parcela_acima_de_um_milhao() -> None:
+    estimativa = JobEstimate(
+        companies=10_000_000,
+        by_step={Step.DOMAIN_FREE: 10_000_000},
+        estimated_cost_usd={
+            "search": Decimal("1000000.00"),
+            "llm": Decimal("2500000.126"),
+            "email_verification": Decimal("0"),
+            "total": Decimal("3500000.126"),
+        },
+        assumptions=(),
+    )
+
+    corpo = estimate_response(estimativa).model_dump(mode="json")
+
+    assert corpo["estimated_cost_usd"]["search"] == "1000000.00"
+    assert corpo["estimated_cost_usd"]["llm"] == "2500000.13"
+    assert corpo["estimated_cost_usd"]["total"] == "3500000.13"

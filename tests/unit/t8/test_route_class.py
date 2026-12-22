@@ -16,6 +16,8 @@ from pydantic import BaseModel
 from app.api import route_class
 from app.api.errors import api_error
 from app.api.route_class import body_limit, make_problem_route, resolve_request_id
+from app.core.errors import PermanentError
+from app.core.logging import JsonFormatter
 from app.core.settings import Settings
 from app.domain import constants
 from tests.unit.t8._dubles import make_deps
@@ -74,6 +76,10 @@ def _app(estado: Estado, chave: str = CHAVE) -> FastAPI:
     @router.get("/boom", name="boom")
     async def boom() -> None:
         raise RuntimeError("senha=segredo")
+
+    @router.get("/perm", name="perm")
+    async def perm() -> None:
+        raise PermanentError("segredo-na-mensagem-xyz", error_code="X_Y")
 
     @router.get("/stream", name="stream")
     async def stream() -> StreamingResponse:
@@ -318,3 +324,31 @@ async def test_request_id_fica_em_request_state(client: httpx.AsyncClient) -> No
     assert r.json() == {"id": RID}
     r2 = await client.get("/state-id", headers=H)
     assert r2.json() == {"id": r2.headers["X-Request-ID"]}
+
+
+async def test_erro_500_loga_api_error_com_tipo_e_codigo_sem_mensagem(
+    client: httpx.AsyncClient,
+) -> None:
+    import io
+
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    handler.setFormatter(JsonFormatter())
+    log = logging.getLogger("app.api.route_class")
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    try:
+        r = await client.get("/perm", headers=H)
+    finally:
+        log.removeHandler(handler)
+    assert r.status_code == 500
+    saida = buf.getvalue()
+    assert "segredo-na-mensagem-xyz" not in saida
+    import json
+
+    linhas = [json.loads(x) for x in saida.splitlines()]
+    [erro] = [x for x in linhas if x["event"] == "api.error"]
+    assert erro["error_code"] == "X_Y"
+    assert erro["exc_type"] == "PermanentError"
+    assert erro["request_id"] == r.headers["X-Request-ID"]
+    assert erro["route"] == "/perm"

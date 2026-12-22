@@ -75,6 +75,13 @@ Money = Annotated[
     PlainSerializer(_money_output, return_type=str),
 ]
 
+# Só saída: estimativa de custo, 2 casas, sem teto (max_companies chega a 10 milhões).
+CostAmount = Annotated[
+    Decimal,
+    Field(ge=0),
+    PlainSerializer(_money_output, return_type=str),
+]
+
 # Só saída (D8-3): 2 a 6 casas, sem notação científica.
 UsdAmount = Annotated[
     Decimal,
@@ -109,10 +116,10 @@ class JobAcceptedResponse(ApiModel):
 
 
 class EstimatedCost(ApiModel):
-    search: Money
-    llm: Money
-    email_verification: Money
-    total: Money
+    search: CostAmount
+    llm: CostAmount
+    email_verification: CostAmount
+    total: CostAmount
 
 
 class JobEstimateResponse(ApiModel):

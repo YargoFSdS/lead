@@ -234,3 +234,50 @@ def test_api_error_e_permanent_error_com_codigo_e_status() -> None:
     assert isinstance(erro, PermanentError)
     assert erro.code == "API_UNAUTHORIZED"
     assert erro.status == 401
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, "API_MALFORMED_REQUEST"),
+        (404, "API_NOT_FOUND"),
+        (405, "API_METHOD_NOT_ALLOWED"),
+        (413, "API_PAYLOAD_TOO_LARGE"),
+        (415, "API_UNSUPPORTED_MEDIA_TYPE"),
+        (422, "API_VALIDATION_ERROR"),
+    ],
+)
+def test_http_exception_4xx_vira_codigo_existente(status: int, code: str) -> None:
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    problem = to_problem(StarletteHTTPException(status, detail="texto livre"), RID)
+
+    assert problem.status == status
+    assert problem.code == code
+    assert "texto livre" not in problem_response(problem).body.decode()
+
+
+def test_http_exception_desconhecida_vira_500() -> None:
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    assert to_problem(StarletteHTTPException(418), RID).code == "API_INTERNAL_ERROR"
+
+
+def test_extra_forbidden_nao_ecoa_a_chave_do_cliente() -> None:
+    chave = "joao.pessoa@x.example"
+    exc = RequestValidationError(
+        [
+            {
+                "type": "extra_forbidden",
+                "loc": ("body", chave),
+                "msg": "Extra inputs are not permitted",
+                "input": "v",
+            }
+        ]
+    )
+
+    problem = to_problem(exc, RID)
+
+    assert problem.errors is not None
+    assert problem.errors[0].loc == ["body"]
+    assert chave not in problem_response(problem).body.decode()

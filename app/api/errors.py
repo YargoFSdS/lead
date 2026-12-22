@@ -8,6 +8,7 @@ from typing import Final
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError, InterfaceError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.schemas import ApiModel
 from app.core.errors import AppError, PermanentError
@@ -48,6 +49,16 @@ PROBLEMS: Final[dict[str, tuple[int, str]]] = {
     "API_INTERNAL_ERROR": (500, "Erro interno"),
     "API_SERVICE_UNAVAILABLE": (503, "Serviço indisponível"),
     "API_ESTIMATE_UNAVAILABLE": (503, "Estimativa indisponível"),
+}
+
+# 4xx lançado pelo framework (ex.: corpo ilegível = 400) -> código já existente da tabela.
+HTTP_STATUS_CODES: Final[dict[int, str]] = {
+    400: "API_MALFORMED_REQUEST",
+    404: "API_NOT_FOUND",
+    405: "API_METHOD_NOT_ALLOWED",
+    413: "API_PAYLOAD_TOO_LARGE",
+    415: "API_UNSUPPORTED_MEDIA_TYPE",
+    422: "API_VALIDATION_ERROR",
 }
 
 IMPORT_FILE_STATUS: Final = 422
@@ -98,6 +109,8 @@ def to_problem(exc: BaseException, request_id: str) -> Problem:
         return _build(exc.code, IMPORT_FILE_STATUS, IMPORT_FILE_TITLE, request_id)
     if isinstance(exc, RequestValidationError):
         return _from_validation_error(exc, request_id)
+    if isinstance(exc, StarletteHTTPException) and exc.status_code in HTTP_STATUS_CODES:
+        return _known(HTTP_STATUS_CODES[exc.status_code], request_id)
     if _is_service_unavailable(exc):
         return _known("API_SERVICE_UNAVAILABLE", request_id)
     return _known("API_INTERNAL_ERROR", request_id)
@@ -141,6 +154,8 @@ def _field_item(erro: Mapping[str, object]) -> ProblemFieldError:
     raw_loc = erro.get("loc")
     partes = raw_loc if isinstance(raw_loc, (tuple, list)) else ()
     loc: list[str | int] = [p if isinstance(p, str | int) else str(p) for p in partes]
+    if erro.get("type") == "extra_forbidden":
+        loc = loc[:-1]  # o último item é a chave enviada pelo cliente: não ecoar
     msg = str(erro.get("msg", ""))
     message = INVALID_VALUE_MESSAGE if _echoes_input(msg, erro.get("input")) else msg
     return ProblemFieldError(loc=loc, code=str(erro.get("type", "value_error")), message=message)

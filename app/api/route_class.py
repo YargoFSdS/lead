@@ -100,7 +100,15 @@ def make_problem_route(deps: Deps) -> type[APIRoute]:
                                 "route": template,
                             },
                         )
-                    response = problem_response(to_problem(error, request_id))
+                    problem = to_problem(error, request_id)
+                    if problem.status >= 500:
+                        # JsonFormatter grava só exc_type e error_code; sem mensagem nem traceback.
+                        logger.error(
+                            "api.error",
+                            exc_info=error,
+                            extra={"request_id": request_id, "route": template},
+                        )
+                    response = problem_response(problem)
                 status = response.status_code
                 response.headers["X-Request-ID"] = request_id
                 response.headers["Cache-Control"] = "no-store"
