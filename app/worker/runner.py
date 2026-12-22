@@ -9,8 +9,9 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from app.core.errors import AppError, BudgetExceededError
+from app.core.errors import AppError, BudgetExceededError, ConfigError
 from app.core.logging import get_logger
+from app.domain import constants
 from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS, PAID_STEPS, SEED_PAGE_SIZE
 from app.domain.deps import Deps
 from app.domain.enums import JobItemStatus, JobStatus, Step, StepOutcome
@@ -22,6 +23,7 @@ from app.repositories import job_items as items_repo
 from app.repositories import jobs as jobs_repo
 from app.repositories.models import JobRow
 from app.repositories.types import ClaimedItem
+from app.worker import admission, seeding
 
 logger = get_logger(__name__)
 
@@ -319,7 +321,7 @@ async def run_worker(
 
 
 class Worker:
-    """Worker real da T7 (spec 07 §5). Hoje só o esqueleto: todo método levanta."""
+    """Worker real da T7 (spec 07 §5). Partida e ciclo sem reserva (T7-23); o resto vem depois."""
 
     def __init__(
         self,
@@ -333,19 +335,75 @@ class Worker:
     ) -> None:
         self._deps = deps
         self._handlers = handlers
-        self._rng = rng
-        self._step_timeout_seconds = step_timeout_seconds
-        self._shutdown_grace_seconds = shutdown_grace_seconds
-        self._idle_sleep_seconds = idle_sleep_seconds
+        self._rng = rng if rng is not None else random.Random()  # noqa: S311  jitter não é criptográfico
+        # durações lidas na construção (D7-3); medidas pelo tempo do laço, não pelo Clock
+        self._step_timeout_seconds = (
+            step_timeout_seconds
+            if step_timeout_seconds is not None
+            else constants.STEP_TIMEOUT_SECONDS
+        )
+        self._shutdown_grace_seconds = (
+            shutdown_grace_seconds
+            if shutdown_grace_seconds is not None
+            else constants.SHUTDOWN_GRACE_SECONDS
+        )
+        self._idle_sleep_seconds = (
+            idle_sleep_seconds
+            if idle_sleep_seconds is not None
+            else constants.WORKER_IDLE_SLEEP_SECONDS
+        )
+        self._tasks: dict[asyncio.Task[None], ClaimedItem] = {}
+        self._remaining_items: int | None = None
+        self.last_cycle_seeded = False
 
     async def start(self) -> None:
-        raise NotImplementedError("T7: Worker.start")
+        """Recuperação de partida (R23): confere as constantes e liquida reservas órfãs."""
+        if (
+            self._step_timeout_seconds >= constants.JOB_ITEM_LEASE_SECONDS
+            or constants.STEP_TIMEOUT_SECONDS >= constants.JOB_ITEM_LEASE_SECONDS
+        ):
+            raise ConfigError(
+                "STEP_TIMEOUT_SECONDS deve ser menor que JOB_ITEM_LEASE_SECONDS",
+                error_code="CONFIG_ERROR",
+            )
+        async with self._deps.session_factory() as session:
+            settled = await jobs_repo.settle_orphan_reservations(
+                session, now=self._deps.clock.now()
+            )
+            await session.commit()
+        for job_id, amount in settled:
+            logger.info("budget.orphan_settled", extra={"job_id": str(job_id), "cost": str(amount)})
+        logger.info("worker.start")
 
     async def run_cycle(self) -> int:
-        raise NotImplementedError("T7: Worker.run_cycle")
+        """Um ciclo (spec 07 §6, com a ordem do plano D1): varre, finaliza, admite, semeia."""
+        deps = self._deps
+        self.last_cycle_seeded = False
+        await admission.sweep(deps)
+        busy = {item.job_id for item in self._tasks.values()}
+        for job in await admission.active_jobs(deps):
+            try:
+                await admission.finish_job(deps, job, busy=job.id in busy)
+            except Exception as error:
+                await admission.fail_job(deps, job.id, error)
+        await admission.admit_jobs(deps)
+        for job in await admission.active_jobs(deps):
+            if job.seeded_at is not None:
+                continue
+            try:
+                async with deps.session_factory() as session:
+                    pending = await items_repo.count_pending(session, job.id, Step.REGISTRY)
+                if pending >= SEED_PAGE_SIZE:
+                    continue
+                self.last_cycle_seeded = True
+                await seeding.seed_next_page(deps, job)
+            except Exception as error:
+                await admission.fail_job(deps, job.id, error)
+        return 0  # a reserva em rodízio entra na T7-24
 
     async def drain(self) -> None:
-        raise NotImplementedError("T7: Worker.drain")
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
 
     def request_shutdown(self, *, immediate: bool = False) -> None:
         raise NotImplementedError("T7: Worker.request_shutdown")

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.domain.enums import JobItemStatus, JobStatus, Step
 from tests.acceptance.t7 import _banco
-from tests.acceptance.t7._worker import T7State, novo_worker
+from tests.acceptance.t7._worker import T7State
 from tests.fixtures.cnpj import CnpjFactory
 from tests.fixtures.t7 import lotes
 from tests.fixtures.t7.sessions import SerialSessionFactory
@@ -93,8 +93,3 @@ def test_fabrica_lento_devolve_a_fabrica_com_commit(
 
 def test_fabrica_comum_devolve_a_serial(fabrica: Any) -> None:
     assert isinstance(fabrica, SerialSessionFactory)
-
-
-def test_novo_worker_ainda_nao_implementado(t7: T7State, run: Callable[..., Any]) -> None:
-    with pytest.raises(NotImplementedError, match=r"T7: Worker\.start"):
-        novo_worker(run, t7)

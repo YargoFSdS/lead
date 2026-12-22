@@ -1,0 +1,371 @@
+"""Worker I: partida e ciclo sem itens (T7-23; spec 07 R2, R3, R15, R16, R23). Banco real."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+import pytest
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import ConfigError
+from app.domain import constants
+from app.domain.deps import Deps
+from app.domain.enums import JobItemStatus, JobStatus, Step
+from app.domain.models import JobOptions
+from app.domain.ports import StepHandler
+from app.repositories import job_items as items_repo
+from app.repositories.models import JobItemRow, JobRow, ProviderUsageRow
+from app.worker import runner
+from app.worker.runner import Worker
+from tests.conftest import TEST_NOW
+from tests.fixtures.cnpj import CnpjFactory
+from tests.fixtures.t7.lotes import cria_job, cria_lote, poe_itens
+
+Q = JobStatus.QUEUED
+R = JobStatus.RUNNING
+P = JobStatus.PAUSED_BUDGET
+X = JobStatus.CANCELLED
+
+
+def db_test(fn: Callable[..., Awaitable[None]]) -> Callable[..., None]:
+    """Roda o teste async no laço da fixture `run` (a mesma da conexão de `db_session`)."""
+    sig = inspect.signature(fn)
+    extra = inspect.Parameter("run", inspect.Parameter.KEYWORD_ONLY)
+
+    def wrapper(*args: Any, run: Callable[[Awaitable[None]], None], **kwargs: Any) -> None:
+        run(fn(*args, **kwargs))
+
+    wrapper.__signature__ = sig.replace(parameters=[*sig.parameters.values(), extra])  # type: ignore[attr-defined]
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+async def _job(db: AsyncSession, id_: UUID) -> JobRow:
+    row = await db.scalar(
+        select(JobRow).where(JobRow.id == id_).execution_options(populate_existing=True)
+    )
+    assert row is not None
+    return row
+
+
+async def _itens(db: AsyncSession, job_id: UUID) -> list[JobItemRow]:
+    rows = await db.scalars(
+        select(JobItemRow)
+        .where(JobItemRow.job_id == job_id)
+        .order_by(JobItemRow.seq)
+        .execution_options(populate_existing=True)
+    )
+    return list(rows)
+
+
+def _worker(deps: Deps, handlers: dict[Step, StepHandler], **kw: Any) -> Worker:
+    import random
+
+    return Worker(deps, handlers, rng=random.Random(0), **kw)
+
+
+def _limita_jobs(deps: Deps, n: int) -> Deps:
+    return replace(deps, settings=deps.settings.model_copy(update={"max_concurrent_jobs": n}))
+
+
+# ---------- construtor e start ----------
+
+
+@db_test
+async def test_start_liquida_reserva_orfa(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+    log_lines: list[str],
+) -> None:
+    from app.repositories import provider_usage as usage_repo
+    from app.repositories.types import ProviderUsageCreate
+
+    import_id, _ = await cria_lote(db_session, cnpj_factory, 1, now=TEST_NOW)
+    job_id = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
+    await db_session.execute(
+        update(JobRow).where(JobRow.id == job_id).values(reserved_usd=Decimal("0.005"))
+    )
+    usage_id = await usage_repo.record_usage(
+        db_session,
+        ProviderUsageCreate(
+            job_id=job_id,
+            provider="brave",
+            operation="search",
+            units=1,
+            estimated_cost_usd=Decimal("0.005"),
+        ),
+        now=TEST_NOW,
+    )
+    await db_session.flush()
+    before = await _job(db_session, job_id)
+    spent_before = before.spent_usd
+
+    await _worker(deps, handlers).start()
+
+    job = await _job(db_session, job_id)
+    assert job.reserved_usd == 0
+    assert job.spent_usd == spent_before + Decimal("0.005")
+    rows = (
+        await db_session.scalars(
+            select(ProviderUsageRow)
+            .where(ProviderUsageRow.job_id == job_id)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].id == usage_id
+    assert rows[0].actual_cost_usd == Decimal("0.005")
+    assert rows[0].metadata_minimized["outcome"] == "orphan"
+    eventos = [json.loads(line)["event"] for line in log_lines]
+    assert "budget.orphan_settled" in eventos
+    assert "worker.start" in eventos
+
+
+@db_test
+async def test_start_recusa_timeout_injetado_incoerente(
+    deps: Deps, handlers: dict[Step, StepHandler]
+) -> None:
+    with pytest.raises(ConfigError):
+        await _worker(deps, handlers, step_timeout_seconds=500).start()
+
+
+@db_test
+async def test_start_recusa_constante_incoerente(
+    deps: Deps, handlers: dict[Step, StepHandler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(constants, "STEP_TIMEOUT_SECONDS", 420)
+    with pytest.raises(ConfigError):
+        await _worker(deps, handlers).start()
+
+
+def test_durações_none_leem_as_constantes_na_construcao(
+    deps: Deps, handlers: dict[Step, StepHandler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(constants, "STEP_TIMEOUT_SECONDS", 7)
+    w = Worker(deps, handlers)
+    monkeypatch.setattr(constants, "STEP_TIMEOUT_SECONDS", 9)
+    assert w._step_timeout_seconds == 7
+    assert w._shutdown_grace_seconds == constants.SHUTDOWN_GRACE_SECONDS
+    assert w._idle_sleep_seconds == constants.WORKER_IDLE_SLEEP_SECONDS
+    assert w._rng is not None
+    assert w._tasks == {}
+    assert w._remaining_items is None
+    assert w.last_cycle_seeded is False
+
+
+# ---------- semeadura no ciclo ----------
+
+
+@db_test
+async def test_ciclo_semeia_uma_pagina_e_respeita_o_limiar(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    import_id, _ = await cria_lote(db_session, cnpj_factory, 1200, now=TEST_NOW)
+    job_id = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
+    w = _worker(deps, handlers)
+    await w.start()
+    assert await w.run_cycle() == 0
+    assert w.last_cycle_seeded is True
+    assert len(await _itens(db_session, job_id)) == 500
+    # 500 REGISTRY PENDING: o limiar (< SEED_PAGE_SIZE) impede a página seguinte
+    assert await w.run_cycle() == 0
+    assert w.last_cycle_seeded is False
+    assert len(await _itens(db_session, job_id)) == 500
+
+
+@db_test
+async def test_ciclo_semeia_quando_fila_baixa(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    import_id, _ = await cria_lote(db_session, cnpj_factory, 1200, now=TEST_NOW)
+    job_id = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
+    w = _worker(deps, handlers)
+    await w.run_cycle()
+    await db_session.execute(
+        update(JobItemRow)
+        .where(JobItemRow.id.in_([i.id for i in (await _itens(db_session, job_id))[:10]]))
+        .values(status=JobItemStatus.DONE)
+    )
+    await db_session.flush()
+    await w.run_cycle()
+    assert w.last_cycle_seeded is True
+    assert len(await _itens(db_session, job_id)) == 1000
+
+
+@db_test
+async def test_so_semeia_jobs_abertos_e_nao_semeados(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    deps = _limita_jobs(deps, 1)
+    import_id, _ = await cria_lote(db_session, cnpj_factory, 3, now=TEST_NOW)
+    cancelado = await cria_job(db_session, import_id, status=X, now=TEST_NOW)
+    pausado = await cria_job(db_session, import_id, status=P, now=TEST_NOW)
+    fila = await cria_job(db_session, import_id, status=Q, now=TEST_NOW)
+    # o pausado sem finished_at ocupa a única vaga: o job da fila segue QUEUED
+    await _worker(deps, handlers).run_cycle()
+    assert await _itens(db_session, cancelado) == []
+    assert await _itens(db_session, fila) == []
+    assert (await _job(db_session, fila)).status is Q
+    assert len(await _itens(db_session, pausado)) == 3
+
+
+@db_test
+async def test_falha_de_coordenacao_derruba_so_o_job(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.worker import seeding
+
+    import_id, _ = await cria_lote(db_session, cnpj_factory, 3, now=TEST_NOW)
+    a = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
+    b = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
+    original = seeding.seed_next_page
+
+    async def _quebra(d: Deps, job: JobRow) -> bool:
+        if job.id == a:
+            raise RuntimeError("falha")
+        return await original(d, job)
+
+    monkeypatch.setattr(runner.seeding, "seed_next_page", _quebra)
+    await _worker(deps, handlers).run_cycle()
+    ja = await _job(db_session, a)
+    assert ja.status is JobStatus.FAILED
+    assert ja.counters["worker.job_errors"] == 1
+    assert len(await _itens(db_session, b)) == 3
+
+
+# ---------- finalização antes da admissão (D1) ----------
+
+
+@db_test
+async def test_finaliza_e_admite_no_mesmo_ciclo(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    deps = _limita_jobs(deps, 1)
+    import_id, empresas = await cria_lote(db_session, cnpj_factory, 1, now=TEST_NOW)
+    velho = await cria_job(db_session, import_id, status=R, seeded=True, now=TEST_NOW)
+    await poe_itens(
+        db_session,
+        velho,
+        [empresas[0][0]],
+        Step.REGISTRY,
+        status=JobItemStatus.DONE,
+        now=TEST_NOW,
+    )
+    novo = await cria_job(db_session, import_id, status=Q, now=TEST_NOW)
+    await _worker(deps, handlers).run_cycle()
+    assert (await _job(db_session, velho)).status is JobStatus.COMPLETED
+    assert (await _job(db_session, novo)).status is R
+
+
+@db_test
+async def test_job_pausado_sem_etapas_gratuitas_libera_vaga_no_ciclo(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    deps = _limita_jobs(deps, 1)
+    import_id, empresas = await cria_lote(db_session, cnpj_factory, 1, now=TEST_NOW)
+    pausado = await cria_job(
+        db_session, import_id, status=P, seeded=True, options=JobOptions(), now=TEST_NOW
+    )
+    await poe_itens(
+        db_session,
+        pausado,
+        [empresas[0][0]],
+        Step.DOMAIN_PAID,
+        status=JobItemStatus.WAITING_BUDGET,
+        now=TEST_NOW,
+    )
+    novo = await cria_job(db_session, import_id, status=Q, now=TEST_NOW)
+    await _worker(deps, handlers).run_cycle()
+    job = await _job(db_session, pausado)
+    assert job.status is P
+    assert job.finished_at is not None
+    assert (await _job(db_session, novo)).status is R
+
+
+@db_test
+async def test_job_com_tarefa_em_andamento_nao_finaliza(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    import_id, _ = await cria_lote(db_session, cnpj_factory, 1, now=TEST_NOW)
+    job_id = await cria_job(db_session, import_id, status=R, seeded=True, now=TEST_NOW)
+    import asyncio
+
+    w = _worker(deps, handlers)
+    item = None
+    async with deps.session_factory() as s:
+        empresas = (await cria_lote(s, cnpj_factory, 1, now=TEST_NOW))[1]
+        await items_repo.enqueue_items(s, job_id, [empresas[0][0]], Step.REGISTRY, now=TEST_NOW)
+        (item,) = await items_repo.claim_items(s, now=TEST_NOW, limit=1, job_id=job_id)
+        await s.commit()
+    await db_session.execute(
+        update(JobItemRow).where(JobItemRow.job_id == job_id).values(status=JobItemStatus.DONE)
+    )
+    task: asyncio.Task[None] = asyncio.ensure_future(asyncio.sleep(0.05))
+    w._tasks[task] = item
+    await w.run_cycle()
+    assert (await _job(db_session, job_id)).status is R
+    await w.drain()
+    assert task.done()
+    w._tasks.clear()  # a saída da tarefa por callback é da T7-24
+    await w.run_cycle()
+    assert (await _job(db_session, job_id)).status is JobStatus.COMPLETED
+
+
+@db_test
+async def test_drain_sem_tarefas_retorna(deps: Deps, handlers: dict[Step, StepHandler]) -> None:
+    await _worker(deps, handlers).drain()
+
+
+@pytest.mark.xfail(reason="a reserva (claim_items) entra na T7-24", strict=True)
+@db_test
+async def test_options_invalidas_falham_os_itens_e_o_outro_job_segue(
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    import_id, empresas = await cria_lote(db_session, cnpj_factory, 2, now=TEST_NOW)
+    ruim = await cria_job(db_session, import_id, status=R, seeded=True, now=TEST_NOW)
+    await db_session.execute(
+        update(JobRow).where(JobRow.id == ruim).values(options={"search_enabled": "talvez"})
+    )
+    await poe_itens(db_session, ruim, [c for c, _ in empresas], Step.REGISTRY, now=TEST_NOW)
+    outro = await cria_job(db_session, import_id, status=R, now=TEST_NOW)
+    await _worker(deps, handlers).run_cycle()
+    itens = await _itens(db_session, ruim)
+    assert [i.status for i in itens] == [JobItemStatus.FAILED] * 2
+    assert {i.error_code for i in itens} == {"UNEXPECTED"}
+    assert (await _job(db_session, ruim)).counters["worker.job_errors"] == 1
+    assert len(await _itens(db_session, outro)) == 2

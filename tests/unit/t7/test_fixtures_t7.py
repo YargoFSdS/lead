@@ -193,8 +193,5 @@ def test_stubs_de_producao_levantam_not_implemented() -> None:
             asyncio.run(_roda())
 
     w = runner.Worker(None, {})  # type: ignore[arg-type]
-    chama("Worker.start", w.start)
-    chama("Worker.run_cycle", w.run_cycle)
-    chama("Worker.drain", w.drain)
     chama("Worker.request_shutdown", w.request_shutdown)
     chama("Worker.shutdown", w.shutdown)
