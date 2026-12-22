@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import FrozenClock
@@ -23,10 +24,14 @@ from app.domain.enums import (
     Eligibility,
     SuppressionReason,
 )
+from app.domain.models import ReviewDecisionRow
 from app.repositories import suppression as suppression_repo
+from app.repositories.models import CompanyDomainRow, CompanyRow
+from app.services.review.applier import apply_decisions
 from app.services.review.columns import REVIEW_QUEUE_COLUMNS
 from app.services.review.queue import iter_review_queue
 from tests.acceptance.t8 import factories as f
+from tests.acceptance.t8._banco import em_tx
 from tests.fixtures.cnpj import CnpjFactory
 
 Run = Callable[..., Any]
@@ -221,3 +226,128 @@ def test_empresa_nao_eligible_com_vinculo_em_revisao_aparece(c: Cenario) -> None
     linhas = c.fila()
 
     assert [x["dominio"] for x in linhas] == ["fora.example"]
+
+
+# ---------- T8-39: decisões de revisão contra o Postgres (R21, R22) ----------
+
+
+def _linha(
+    n: int, link_id: UUID, decisao: str = "CONFIRMAR", nota: str | None = None
+) -> ReviewDecisionRow:
+    return ReviewDecisionRow(
+        line=n, company_domain_id=str(link_id), decision_raw=decisao, note=nota
+    )
+
+
+def _aplica(c: Cenario, linhas: list[ReviewDecisionRow], *, commit: bool = True) -> Any:
+    async def _fn(s: AsyncSession) -> Any:
+        return await apply_decisions(s, linhas, now=c.now)
+
+    if commit:
+        return em_tx(c.run, c.sf, _fn)
+
+    async def _sem_commit() -> Any:
+        async with c.sf() as s:  # sem `begin`: ao fechar, a sessão desfaz
+            return await _fn(s)
+
+    return c.run(_sem_commit())
+
+
+def _le_vinculo(c: Cenario, link_id: UUID) -> CompanyDomainRow:
+    async def _fn(s: AsyncSession) -> CompanyDomainRow:
+        return (
+            await s.execute(select(CompanyDomainRow).where(CompanyDomainRow.id == link_id))
+        ).scalar_one()
+
+    return em_tx(c.run, c.sf, _fn)
+
+
+def _estado(c: Cenario, company_id: UUID) -> Any:
+    async def _fn(s: AsyncSession) -> Any:
+        return (
+            await s.execute(select(CompanyRow.domain_state).where(CompanyRow.id == company_id))
+        ).scalar_one()
+
+    return em_tx(c.run, c.sf, _fn)
+
+
+def _grava_motivos(c: Cenario, link_id: UUID, motivos: list[str]) -> None:
+    async def _fn(s: AsyncSession) -> None:
+        await s.execute(
+            update(CompanyDomainRow).where(CompanyDomainRow.id == link_id).values(reasons=motivos)
+        )
+
+    em_tx(c.run, c.sf, _fn)
+
+
+def _vinculo_novo(c: Cenario, nome: str, fqdn: str) -> Any:
+    empresa = c.empresa(nome, import_id=c.importacao())
+    return empresa, c.vinculo_em_revisao(empresa, fqdn)
+
+
+def test_nota_com_controles_e_dez_motivos_nao_levanta_value_error(c: Cenario) -> None:
+    _, vinculo = _vinculo_novo(c, "Alfa", "alfa.example")
+    _grava_motivos(c, vinculo.id, [f"motivo_{i}" for i in range(10)])
+
+    relatorio = _aplica(c, [_linha(2, vinculo.id, nota="a\nb\tc\x00d")])
+
+    assert relatorio.applied == 1
+    motivos = list(_le_vinculo(c, vinculo.id).reasons)
+    assert len(motivos) <= 10
+    assert "manual_review" in motivos
+    assert "manual_note: a b cd" in motivos
+    assert not any(ch in m for m in motivos for ch in "\n\t\x00")
+
+    # correção da própria decisão: rejeitar depois de confirmar, sem ValueError
+    corrigido = _aplica(c, [_linha(2, vinculo.id, "REJEITAR", "corrigi\n")])
+    assert corrigido.applied == 1
+    final = _le_vinculo(c, vinculo.id)
+    assert final.status == DomainLinkStatus.REJECTED
+    assert len(final.reasons) <= 10
+    assert final.reasons.count("manual_review") == 1
+    assert sum(m.startswith("manual_note: ") for m in final.reasons) == 1
+
+
+def test_nota_de_400_caracteres_grava_200(c: Cenario) -> None:
+    _, vinculo = _vinculo_novo(c, "Alfa", "alfa.example")
+
+    _aplica(c, [_linha(2, vinculo.id, nota="x" * 400)])
+
+    notas = [m for m in _le_vinculo(c, vinculo.id).reasons if m.startswith("manual_note: ")]
+    assert notas == ["manual_note: " + "x" * 200]
+
+
+def test_reaplicar_o_mesmo_conjunto_nao_muda_datas(c: Cenario) -> None:
+    _, vinculo = _vinculo_novo(c, "Alfa", "alfa.example")
+    linhas = [_linha(2, vinculo.id, nota="ok")]
+    _aplica(c, linhas)
+    antes = _le_vinculo(c, vinculo.id)
+
+    c.now = c.now + timedelta(hours=1)
+    relatorio = _aplica(c, linhas)
+
+    depois = _le_vinculo(c, vinculo.id)
+    assert relatorio.unchanged == 1
+    assert relatorio.applied == 0
+    assert (depois.checked_at, depois.updated_at) == (antes.checked_at, antes.updated_at)
+
+
+def test_tres_vinculos_de_tres_empresas_recalculam_tres_estados(c: Cenario) -> None:
+    pares = [_vinculo_novo(c, f"E{i}", f"dom{i}.example") for i in range(3)]
+    for empresa, _ in pares:
+        assert _estado(c, empresa.id) == "REVIEW_REQUIRED"
+
+    relatorio = _aplica(c, [_linha(i + 2, v.id) for i, (_, v) in enumerate(pares)])
+
+    assert relatorio.applied == 3
+    assert [_estado(c, e.id) for e, _ in pares] == ["CONFIRMED"] * 3
+
+
+def test_a_funcao_nao_confirma(c: Cenario) -> None:
+    empresa, vinculo = _vinculo_novo(c, "Alfa", "alfa.example")
+
+    relatorio = _aplica(c, [_linha(2, vinculo.id)], commit=False)
+
+    assert relatorio.applied == 1
+    assert _le_vinculo(c, vinculo.id).status == DomainLinkStatus.REVIEW_REQUIRED
+    assert _estado(c, empresa.id) == "REVIEW_REQUIRED"
