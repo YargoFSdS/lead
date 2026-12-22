@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
+import pytest
+
 from app.core.clock import FrozenClock
+from app.core.errors import RetryableError
 from app.core.hashing import value_hash
 from app.domain.deps import Deps
 from app.domain.enums import (
@@ -27,6 +31,7 @@ from app.domain.enums import (
     StepOutcome,
     SuppressionReason,
 )
+from app.domain.models import JobOptions, StepContext
 from app.domain.ports import StepHandler
 from app.repositories.domains import (
     get_domain_by_fqdn,
@@ -40,9 +45,11 @@ from app.services.email_validation.free_checks import resolve_domain_mx
 from tests.acceptance.conftest import ScenarioState
 from tests.acceptance.t6._etapa import (
     cadastra_empresa,
+    confirma_dominio,
     gravar_contato,
     gravar_verificacao,
     ler_verificacao,
+    publica_contato_no_site,
     roda_etapa,
 )
 from tests.conftest import Fakes
@@ -517,3 +524,398 @@ def test_log_nao_traz_telefone_nem_contador_t6(
     assert "5511999998888" not in texto
     assert "99999-8888" not in texto
     assert not any(k.startswith("t6.") for k in resultado.counters)
+
+
+# --- ValidateFreeHandler: ramo de e-mail (T6-14) -----------------------------------------------
+
+
+def _valor(
+    deps: Deps, db_session: Any, run: Callable[..., Any], tipo: ContactType, valor: str
+) -> Any:
+    """Linha de `contact_checks` do valor (atalho para as asserções de e-mail)."""
+    return ler_verificacao(deps, db_session, run, tipo, valor)
+
+
+def test_tres_emails_do_mesmo_dominio_fazem_uma_consulta(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    emails = ["contato@exemplo.example", "vendas@exemplo.example", "rh@exemplo.example"]
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [(ContactType.EMAIL, e, ContactOrigin.IMPORT) for e in emails],
+    )
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert fakes.dns.mx_calls == [DOMINIO]
+    for email in emails:
+        linha = _valor(deps, db_session, run, ContactType.EMAIL, email)
+        assert linha is not None
+        assert linha.status == EmailCheckStatus.NOT_CHECKED
+        assert linha.provider == "local"
+        assert linha.metadata_minimized == {"stage": "free_passed"}
+    assert resultado.counters == {"email.status.not_checked": 3}
+    assert resultado.outcome == StepOutcome.DONE
+    assert resultado.next_step == Step.VALIDATE_PAID
+
+
+def test_origens_diferentes_do_mesmo_dominio_geram_linhas_iguais(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [
+            (ContactType.EMAIL, "cadastro@exemplo.example", ContactOrigin.REGISTRY),
+            (ContactType.EMAIL, "vendas@exemplo.example", ContactOrigin.IMPORT),
+        ],
+    )
+    publica_contato_no_site(
+        deps, db_session, run, "joao.silva@exemplo.example", DOMINIO, looks_personal=True
+    )
+    publica_contato_no_site(
+        deps, db_session, run, "ana@exemplo.example", DOMINIO, deobfuscated=True
+    )
+    confirma_dominio(deps, db_session, run, ctx.companies[EMPRESA], DOMINIO)
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    # cada leitura invalida as linhas anteriores (expire_all): guarda os campos já lidos
+    campos = []
+    for valor in [
+        "cadastro@exemplo.example",
+        "vendas@exemplo.example",
+        "joao.silva@exemplo.example",
+        "ana@exemplo.example",
+    ]:
+        linha = _valor(deps, db_session, run, ContactType.EMAIL, valor)
+        assert linha is not None
+        campos.append((linha.provider, linha.expires_at, frozenset(linha.metadata_minimized)))
+    assert len({provider for provider, _, _ in campos}) == 1
+    assert len({expira for _, expira, _ in campos}) == 1
+    assert len({chaves for _, _, chaves in campos}) == 1
+    assert fakes.dns.mx_calls == [DOMINIO]
+    assert resultado.counters == {"email.status.not_checked": 4}
+
+
+def test_mesmo_valor_registry_e_site_confirmado_vira_uma_linha(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    valor = "contato@exemplo.example"
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [(ContactType.EMAIL, valor, ContactOrigin.REGISTRY)],
+    )
+    publica_contato_no_site(deps, db_session, run, valor, DOMINIO)
+    confirma_dominio(deps, db_session, run, ctx.companies[EMPRESA], DOMINIO)
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert _valor(deps, db_session, run, ContactType.EMAIL, valor) is not None
+    assert resultado.counters == {"email.status.not_checked": 1}
+
+
+def test_sintaxe_invalida_grava_so_o_estagio_syntax_sem_dns(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [(ContactType.EMAIL, "sem-arroba", ContactOrigin.IMPORT)],
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    linha = _valor(deps, db_session, run, ContactType.EMAIL, "sem-arroba")
+    assert linha is not None
+    assert linha.status == EmailCheckStatus.SYNTAX_INVALID
+    assert linha.metadata_minimized == {"stage": "syntax"}
+    assert fakes.dns.mx_calls == []
+    assert resultado.counters == {"email.status.syntax_invalid": 1}
+
+
+@pytest.mark.parametrize(
+    ("dominio", "mx", "motivo"),
+    [("nullmx.example", MxStatus.NULL_MX, "null_mx"), ("vazio.example", MxStatus.NO_MX, "no_mx")],
+)
+def test_mx_sem_entrega_grava_domain_invalid_com_motivo(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    dominio: str,
+    mx: MxStatus,
+    motivo: str,
+) -> None:
+    valor = f"contato@{dominio}"
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.EMAIL, valor, ContactOrigin.IMPORT)]
+    )
+    fakes.dns.set_mx_status(dominio, mx)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    linha = _valor(deps, db_session, run, ContactType.EMAIL, valor)
+    assert linha is not None
+    assert linha.status == EmailCheckStatus.DOMAIN_INVALID
+    assert linha.metadata_minimized == {"stage": "domain", "reason": motivo}
+    assert resultado.counters == {"email.status.domain_invalid": 1}
+
+
+def test_dominio_recusado_pelo_repositorio_vira_domain_invalid_sem_dns(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `normalize_fqdn` recusa só nomes fora de convenção de teste; o dublê recusa o nome
+    # como o repositório faria (ValueError), sem depender de TLD real.
+    from app.services.email_validation import free_checks
+
+    original = free_checks.get_or_create_domain
+
+    async def recusa(session: Any, raw: str) -> Any:
+        if raw == "recusado.example":
+            raise ValueError("invalid fqdn")
+        return await original(session, raw)
+
+    monkeypatch.setattr(free_checks, "get_or_create_domain", recusa)
+    valor = "contato@recusado.example"
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.EMAIL, valor, ContactOrigin.IMPORT)]
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    linha = _valor(deps, db_session, run, ContactType.EMAIL, valor)
+    assert linha is not None
+    assert linha.status == EmailCheckStatus.DOMAIN_INVALID
+    assert linha.metadata_minimized == {"stage": "domain", "reason": "no_mx"}
+    assert fakes.dns.mx_calls == []
+    assert resultado.counters == {"email.status.domain_invalid": 1}
+
+
+def test_dns_temporario_grava_o_outro_dominio_e_so_depois_pede_nova_tentativa(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [
+            (ContactType.EMAIL, "contato@instavel.example", ContactOrigin.IMPORT),
+            (ContactType.EMAIL, "vendas@exemplo.example", ContactOrigin.IMPORT),
+        ],
+    )
+    fakes.dns.set_mx_status("instavel.example", MxStatus.TEMPORARY_ERROR)
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    roda_etapa(Step.VALIDATE_FREE, EMPRESA, ctx, deps, handlers, db_session, run)
+
+    assert isinstance(ctx.error, RetryableError)
+    assert ctx.error.code == "DNS_TEMPORARY_ERROR"
+    assert ctx.result is None
+    instavel = _valor(deps, db_session, run, ContactType.EMAIL, "contato@instavel.example")
+    assert instavel is not None
+    assert instavel.status == EmailCheckStatus.TEMPORARY_ERROR
+    assert instavel.metadata_minimized == {"stage": "dns"}
+    assert instavel.expires_at == clock.now()
+    vendas = _valor(deps, db_session, run, ContactType.EMAIL, "vendas@exemplo.example")
+    assert vendas is not None
+    assert vendas.status == EmailCheckStatus.NOT_CHECKED
+
+
+def test_expires_at_segue_a_tabela_da_validade(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [
+            (ContactType.EMAIL, "sem-arroba", ContactOrigin.IMPORT),
+            (ContactType.EMAIL, "contato@nullmx.example", ContactOrigin.IMPORT),
+            (ContactType.EMAIL, "contato@exemplo.example", ContactOrigin.IMPORT),
+        ],
+    )
+    fakes.dns.set_mx_status("nullmx.example", MxStatus.NULL_MX)
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    _etapa(ctx, deps, handlers, db_session, run)
+
+    validade = clock.now() + timedelta(days=deps.settings.email_check_ttl_days)
+    for valor in ["sem-arroba", "contato@nullmx.example", "contato@exemplo.example"]:
+        linha = _valor(deps, db_session, run, ContactType.EMAIL, valor)
+        assert linha is not None
+        assert linha.expires_at == validade
+
+
+def test_segunda_execucao_logo_depois_pula_sem_consulta_nem_escrita(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [(ContactType.EMAIL, "contato@exemplo.example", ContactOrigin.IMPORT)],
+    )
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+    _etapa(ctx, deps, handlers, db_session, run)
+    consultas = list(fakes.dns.mx_calls)
+    exclusivos = len(_exclusivos(fakes))
+
+    contexto = StepContext(
+        job_id=ctx.job_id,
+        job_item_id=uuid.uuid4(),
+        company_id=ctx.companies[EMPRESA],
+        step=Step.VALIDATE_FREE,
+        options=JobOptions(),
+        attempt=1,
+    )
+    segunda = run(handlers[Step.VALIDATE_FREE].handle(contexto))
+
+    assert segunda.outcome == StepOutcome.SKIPPED
+    assert segunda.counters == {}
+    assert fakes.dns.mx_calls == consultas
+    assert len(_exclusivos(fakes)) == exclusivos
+
+
+def test_verificacao_paga_expirada_volta_a_not_checked(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    valor = "contato@exemplo.example"
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.EMAIL, valor, ContactOrigin.IMPORT)]
+    )
+    gravar_verificacao(
+        deps,
+        db_session,
+        run,
+        ContactCheckUpsert(
+            type=ContactType.EMAIL,
+            normalized_value=valor,
+            status=EmailCheckStatus.DELIVERABLE,
+            provider="fake",
+            expires_at=clock.now() - timedelta(days=1),
+            metadata_minimized={"stage": "provider"},
+        ),
+        clock.now() - timedelta(days=91),
+    )
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    linha = _valor(deps, db_session, run, ContactType.EMAIL, valor)
+    assert linha is not None
+    assert linha.status == EmailCheckStatus.NOT_CHECKED
+    assert linha.provider == "local"
+    assert resultado.outcome == StepOutcome.DONE
+    assert resultado.counters == {"email.status.not_checked": 1}
+
+
+def test_log_nao_traz_o_email_nem_a_parte_local(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    log_lines: list[str],
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [(ContactType.EMAIL, "contato@exemplo.example", ContactOrigin.IMPORT)],
+    )
+    fakes.dns.set_mx_status(DOMINIO, MxStatus.HAS_MX)
+
+    _etapa(ctx, deps, handlers, db_session, run)
+
+    texto = "\n".join(log_lines)
+    assert "contato@exemplo.example" not in texto
+    assert "contato" not in texto
