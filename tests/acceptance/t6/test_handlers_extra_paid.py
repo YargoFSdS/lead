@@ -42,6 +42,7 @@ from app.domain.enums import (
     SuppressionReason,
 )
 from app.domain.models import JobOptions, StepContext, StepResult
+from app.providers.fakes import FakeRateLimits
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories.models import CompanyRow, ContactCheckRow, DomainRow, SuppressionRow
@@ -78,6 +79,11 @@ class _Cenario:
         self.job_id = uuid.uuid4()
 
     def contato(self, valor: str, origem: ContactOrigin = ContactOrigin.IMPORT) -> None:
+        self.contato_de(self.company_id, valor, origem)
+
+    def contato_de(
+        self, company_id: uuid.UUID, valor: str, origem: ContactOrigin = ContactOrigin.IMPORT
+    ) -> None:
         gravar_contato(
             self.deps,
             self.session,
@@ -86,7 +92,7 @@ class _Cenario:
                 type=ContactType.EMAIL,
                 normalized_value=valor,
                 origin=origem,
-                company_id=self.company_id,
+                company_id=company_id,
             ),
         )
 
@@ -833,3 +839,90 @@ def test_atalho_de_catch_all_recusado_nao_conta(
     assert "email.status.catch_all" not in resultado.counters
     assert "email.catch_all_cached" not in resultado.counters
     assert len(_eventos(log_lines, "t6.paid.write_skipped")) == 1
+
+
+# --- Concorrência (R11, T6-22) -------------------------------------------------------------------
+
+
+def _duas_empresas_ao_mesmo_tempo(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    make_company: MakeCompany,
+    committed_session_factory: Any,
+    db_connection: Any,
+    rate_limits: Any,
+) -> list[StepResult]:
+    """Mesmo e-mail aprovado em duas empresas; dois `handle` em `asyncio.gather`."""
+    cenario.pronto(EMAIL_A)
+    outra = make_company().id
+    cenario.contato_de(outra, EMAIL_A)
+    verificador.respond(EMAIL_A, EmailCheckStatus.DELIVERABLE, units=1)
+    cenario.run(cenario.session.commit())
+    cenario.run(db_connection.commit())
+    deps2 = dataclasses.replace(
+        cenario.deps, session_factory=committed_session_factory, rate_limits=rate_limits
+    )
+    handler = ValidatePaidHandler(deps2)
+    contextos = [
+        StepContext(
+            job_id=cenario.job_id,
+            job_item_id=uuid.uuid4(),
+            company_id=cid,
+            step=Step.VALIDATE_PAID,
+            options=JobOptions(email_verification_enabled=True),
+            attempt=1,
+        )
+        for cid in (cenario.company_id, outra)
+    ]
+
+    async def _gather() -> list[StepResult]:
+        return list(await asyncio.gather(*(handler.handle(c) for c in contextos)))
+
+    resultados = cenario.run(_gather())
+    cenario.session.expire_all()
+    return resultados
+
+
+def test_mesmo_valor_em_duas_empresas_ao_mesmo_tempo_e_pago_uma_vez(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    make_company: MakeCompany,
+    committed_session_factory: Any,
+    db_connection: Any,
+) -> None:
+    """R11: com exclusão por valor, uma chamada, uma linha DELIVERABLE e uma cobrança."""
+    _duas_empresas_ao_mesmo_tempo(
+        cenario,
+        verificador,
+        make_company,
+        committed_session_factory,
+        db_connection,
+        LockingRateLimits(),
+    )
+
+    assert len(verificador.calls) == 1
+    assert cenario.linha(EMAIL_A).status == EmailCheckStatus.DELIVERABLE
+    assert len(fakes.budget.charges) == 1
+
+
+def test_sem_exclusao_o_mesmo_valor_e_pago_duas_vezes(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    make_company: MakeCompany,
+    committed_session_factory: Any,
+    db_connection: Any,
+) -> None:
+    """Contraprova: sem exclusão (`FakeRateLimits`) há duas chamadas; o teste mede a exclusão."""
+    _duas_empresas_ao_mesmo_tempo(
+        cenario,
+        verificador,
+        make_company,
+        committed_session_factory,
+        db_connection,
+        FakeRateLimits(),
+    )
+
+    assert len(verificador.calls) == 2
+    assert len(fakes.budget.charges) == 2

@@ -4,17 +4,20 @@ Ativa os 21 cenários de `verificacao_email_paga.feature` sem a tag `@R18`, liga
 Os cenários `@R18` ficam em `test_adaptador_millionverifier.py` (T6-16).
 
 Steps de uso exclusivo deste arquivo. O step de tarifa do Background e os de empresa, contato,
-job, supressão, etapa e log estão no `conftest.py` da T6. Os dois passos que dependem de
-ferramentas ainda não entregues (T6-21 e T6-22) levantam `NotImplementedError` de propósito.
+job, supressão, etapa e log estão no `conftest.py` da T6. O passo que depende de
+ferramenta ainda não entregue (T6-21) levanta `NotImplementedError` de propósito.
 """
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import re
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 from pytest_bdd import given, parsers, scenario, then, when
 
@@ -32,11 +35,14 @@ from app.domain.enums import (
     ContactType,
     EmailCheckStatus,
     MxStatus,
+    Step,
     SuppressionReason,
 )
+from app.domain.models import JobOptions, StepContext
 from app.repositories import domains as domains_repo
 from app.repositories.models import SuppressionRow
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
+from app.services.email_validation.paid_handler import ValidatePaidHandler
 from tests.acceptance.t6._etapa import (
     empresa_da_vez,
     gravar_contato,
@@ -44,6 +50,7 @@ from tests.acceptance.t6._etapa import (
     ler_verificacao,
 )
 from tests.conftest import Fakes
+from tests.fixtures.t6.limits import LockingRateLimits
 from tests.fixtures.t6.verifier import ScriptedEmailVerifier
 
 _FEATURE = "t6/verificacao_email_paga.feature"
@@ -297,10 +304,40 @@ def _email_entra_na_supressao_durante_a_chamada(
 
 
 @when(parsers.re(r"a etapa VALIDATE_PAID roda ao mesmo tempo para as duas empresas"))
-def _quando_roda_ao_mesmo_tempo() -> None:
-    raise NotImplementedError(
-        "T6-22: asyncio.gather com LockingRateLimits e committed_session_factory"
+def _quando_roda_ao_mesmo_tempo(
+    ctx: Any,
+    deps: Deps,
+    db_session: Any,
+    db_connection: Any,
+    committed_session_factory: Any,
+    run: Callable[..., Any],
+) -> None:
+    """R11: dois `handle` em `asyncio.gather`, sessões com commit real e exclusão por valor."""
+    # Os dados dos `Dado` precisam ficar visíveis às outras conexões.
+    run(db_session.commit())
+    run(db_connection.commit())
+    deps2 = dataclasses.replace(
+        deps, session_factory=committed_session_factory, rate_limits=LockingRateLimits()
     )
+    handler = ValidatePaidHandler(deps2)
+    contextos = [
+        StepContext(
+            job_id=ctx.job_id,
+            job_item_id=uuid4(),
+            company_id=company_id,
+            step=Step.VALIDATE_PAID,
+            options=JobOptions(email_verification_enabled=True),
+            attempt=1,
+        )
+        for company_id in ctx.companies.values()
+    ]
+    assert len(contextos) == 2, "preparação inválida: o cenário exige duas empresas"
+
+    async def _ao_mesmo_tempo() -> None:
+        await asyncio.gather(*(handler.handle(c) for c in contextos))
+
+    run(_ao_mesmo_tempo())
+    db_session.expire_all()
 
 
 # --- Então: verificador e custo -----------------------------------------------------------------
