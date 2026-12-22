@@ -507,3 +507,49 @@ def test_sem_job_liquida_so_o_uso(
         assert (reservado, gasto) == (0, 0)
 
     run(_go())
+
+
+def test_cancelamento_na_entrada_nao_deixa_reserva_nem_entra_no_bloco(
+    gate: PostgresBudgetGate,
+    make_job: MakeJob,
+    db_session: AsyncSession,
+    run: Run,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R14: cancelar a entrada do `charge` não deixa reserva aberta (shield na entrada)."""
+    from app.repositories import provider_usage as usage_repo
+
+    job_id = make_job()
+    original = usage_repo.record_usage
+
+    async def _lento(*args: Any, **kwargs: Any) -> Any:
+        dentro.set()
+        await liberar.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(usage_repo, "record_usage", _lento)
+
+    async def _go() -> None:
+        entrou_no_bloco: list[bool] = []
+
+        async def _corpo() -> None:
+            async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+                entrou_no_bloco.append(True)
+
+        tarefa = asyncio.create_task(_corpo())
+        await dentro.wait()
+        tarefa.cancel()
+        await asyncio.sleep(0)
+        tarefa.cancel()
+        liberar.set()
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+        assert entrou_no_bloco == []
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, 0)
+        assert [(u.units, u.actual_cost_usd) for u in usos] == [(0, 0)]
+        assert current_charge.get() is None
+
+    dentro = asyncio.Event()
+    liberar = asyncio.Event()
+    run(_go())

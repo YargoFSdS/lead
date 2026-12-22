@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -185,10 +185,36 @@ def _log_fields(item: ClaimedItem, **extra: object) -> dict[str, object]:
     return fields
 
 
+async def _shielded(coro: Coroutine[Any, Any, None]) -> None:
+    """Roda `coro` até o fim mesmo com cancelamentos; relança o cancelamento ao terminar."""
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            if task.done():
+                break
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def record_outcome(
     deps: Deps, item: ClaimedItem, plan: OutcomePlan, *, duration_ms: int | None = None
 ) -> None:
-    """Grava o desfecho numa transação por tentativa (R5, R7, R15, R26). Nunca levanta."""
+    """Grava o desfecho numa transação por tentativa (R5, R7, R15, R26). Nunca levanta.
+
+    A gravação é protegida de cancelamento (como `give_back`): um cancelamento no fim do prazo
+    de graça só é relançado depois que o desfecho foi gravado.
+    """
+    await _shielded(_record_outcome(deps, item, plan, duration_ms))
+
+
+async def _record_outcome(
+    deps: Deps, item: ClaimedItem, plan: OutcomePlan, duration_ms: int | None
+) -> None:
     paused = False
     try:
         for attempt in range(1, _OUTCOME_ATTEMPTS + 1):
@@ -306,12 +332,10 @@ async def give_back(deps: Deps, item: ClaimedItem) -> None:
 
 async def _give_back_shielded(deps: Deps, item: ClaimedItem) -> None:
     """Espera a devolução terminar mesmo que o `await` seja cancelado de novo."""
-    task = asyncio.ensure_future(give_back(deps, item))
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
+    try:
+        await _shielded(give_back(deps, item))
+    except asyncio.CancelledError:
+        return  # o chamador relança o cancelamento
 
 
 async def run_item(

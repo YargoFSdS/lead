@@ -225,6 +225,11 @@ class Worker:
         self._tasks[task] = item
         task.add_done_callback(self._task_done)
 
+    def _forget_done(self) -> None:
+        """Descarta do conjunto as tarefas concluídas, sem depender do callback de saída."""
+        for task in [t for t in self._tasks if t.done()]:
+            self._tasks.pop(task, None)
+
     def _task_done(self, task: asyncio.Task[None]) -> None:
         item = self._tasks.pop(task, None)
         if task.cancelled():
@@ -242,7 +247,7 @@ class Worker:
     async def drain(self) -> None:
         while pending := [t for t in self._tasks if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.sleep(0)  # deixa os callbacks de saída rodarem
+        self._forget_done()
 
     def request_shutdown(self, *, immediate: bool = False) -> None:
         """R22: para de admitir, semear e reservar; `immediate` cancela tudo sem esperar."""
@@ -261,5 +266,5 @@ class Worker:
             task.cancel()
         if pending:
             await asyncio.wait(pending)  # a devolução do item é rápida (executor, com shield)
-        await asyncio.sleep(0)  # deixa os callbacks de saída rodarem
+        self._forget_done()
         logger.info("worker.stop")

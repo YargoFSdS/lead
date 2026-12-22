@@ -826,6 +826,66 @@ async def test_run_until_idle_cancelado_devolve_o_item_e_propaga(
     assert item.locked_until is None
 
 
+def test_runner_nao_chama_asyncio_sleep() -> None:
+    """Spec 07 §6: o Worker nunca chama `asyncio.sleep` (só `timeout` e `wait`)."""
+    texto = (Path(__file__).resolve().parents[3] / "app/worker/runner.py").read_text()
+    assert "asyncio.sleep" not in texto
+
+
+@db_test
+async def test_drain_e_shutdown_deixam_tasks_vazio(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    w, handler, _ = await _worker_preso(deps, committed_session_factory, cnpj_factory)
+    handler.release.set()
+    await asyncio.wait_for(w.drain(), 5)
+    assert w._tasks == {}
+    w2, _, _ = await _worker_preso(
+        deps, committed_session_factory, cnpj_factory, shutdown_grace_seconds=0.01
+    )
+    w2.request_shutdown()
+    await asyncio.wait_for(w2.shutdown(), 5)
+    assert w2._tasks == {}
+
+
+async def _run_worker_preso(
+    deps: Deps, fabrica: Fabrica, cnpj_factory: CnpjFactory
+) -> tuple[asyncio.Task[None], asyncio.Event, UUID]:
+    deps = _com_concorrencia(deps, 1, fabrica)
+    async with fabrica() as s:
+        job, _ = await _job_com_itens(s, cnpj_factory, 1)
+        await s.commit()
+    handler = BlockingHandler(Step.REGISTRY, default=_FIM)
+    stop = asyncio.Event()
+    tarefa = asyncio.create_task(runner.run_worker(deps, {Step.REGISTRY: handler}, stop=stop))
+    await _espera_handler(handler, 1)
+    return tarefa, stop, job
+
+
+@pytest.mark.parametrize("acionar_stop", [True, False])
+@db_test
+async def test_run_worker_segundo_sinal_devolve_o_item_e_propaga(
+    acionar_stop: bool,
+    deps: Deps,
+    committed_session_factory: Fabrica,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    """R22: stop e depois cancelamento (ou só cancelamento) devolvem a tentativa e propagam."""
+    tarefa, stop, job = await _run_worker_preso(deps, committed_session_factory, cnpj_factory)
+    if acionar_stop:
+        stop.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not tarefa.done()  # esperando o prazo de graça
+    tarefa.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(tarefa, 5)
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.locked_until is None
+
+
 @db_test
 async def test_run_worker_fila_vazia_retorna_ao_acionar_stop(
     deps: Deps, clock: FrozenClock, monkeypatch: pytest.MonkeyPatch

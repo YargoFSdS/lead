@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -55,6 +55,60 @@ class PostgresBudgetGate:
             raise ValueError("units deve ser pelo menos 1")
         now = self._clock.now()
         estimated = self._tariffs.cost(provider, operation, units, now.date())
+        usage_id, cancelled = await self._open(job_id, provider, operation, units, estimated, now)
+        logger.info(
+            "budget.charged",
+            extra={"provider": provider, "operation": operation, "cost": str(estimated)},
+        )
+        charge = Charge(
+            provider=provider, operation=operation, units=units, estimated_cost_usd=estimated
+        )
+        if cancelled:  # cancelado durante a entrada: devolve a reserva e não entra no bloco
+            await self._close(charge, job_id, usage_id, now.date(), failed=True)
+            raise asyncio.CancelledError
+        token = current_charge.set(charge)
+        failed = False
+        try:
+            yield charge
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            current_charge.reset(token)
+            await self._close(charge, job_id, usage_id, now.date(), failed=failed)
+
+    async def _open(
+        self,
+        job_id: UUID | None,
+        provider: str,
+        operation: str,
+        units: int,
+        estimated: Decimal,
+        now: datetime,
+    ) -> tuple[UUID, bool]:
+        """Reserva e registra o uso numa tarefa própria; devolve `(usage_id, cancelado)`."""
+        task = asyncio.ensure_future(
+            self._write_open(job_id, provider, operation, units, estimated, now)
+        )
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+                if task.done():
+                    break
+        return task.result(), cancelled
+
+    async def _write_open(
+        self,
+        job_id: UUID | None,
+        provider: str,
+        operation: str,
+        units: int,
+        estimated: Decimal,
+        now: datetime,
+    ) -> UUID:
         async with self._session_factory() as session:
             if job_id is not None and not await jobs_repo.reserve_budget(
                 session, job_id, estimated
@@ -77,23 +131,7 @@ class PostgresBudgetGate:
                 now=now,
             )
             await session.commit()
-        logger.info(
-            "budget.charged",
-            extra={"provider": provider, "operation": operation, "cost": str(estimated)},
-        )
-        charge = Charge(
-            provider=provider, operation=operation, units=units, estimated_cost_usd=estimated
-        )
-        token = current_charge.set(charge)
-        failed = False
-        try:
-            yield charge
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            current_charge.reset(token)
-            await self._close(charge, job_id, usage_id, now.date(), failed=failed)
+        return usage_id
 
     async def _close(
         self, charge: Charge, job_id: UUID | None, usage_id: UUID, day: date, *, failed: bool

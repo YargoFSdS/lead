@@ -580,8 +580,89 @@ def test_give_back_nao_levanta_quando_o_repositorio_falha(
     _, item = _setup(run, deps, cnpj_factory)
 
     async def _boom(*args: Any, **kwargs: Any) -> bool:
-        raise RuntimeError("falha")
+        raise RuntimeError("contato@exemplo.example")
 
     monkeypatch.setattr(items_repo, "schedule_retry", _boom)
     run(give_back(deps, item))
+    assert "worker.give_back_failed" in _events(log_lines)
     assert any(json.loads(x).get("exc_type") == "RuntimeError" for x in log_lines)
+    assert all("contato@exemplo.example" not in line for line in log_lines)
+
+
+def _lenta(
+    monkeypatch: pytest.MonkeyPatch, nome: str, dentro: asyncio.Event, liberar: asyncio.Event
+) -> None:
+    original = getattr(items_repo, nome)
+
+    async def _espera(*args: Any, **kwargs: Any) -> Any:
+        dentro.set()
+        await liberar.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(items_repo, nome, _espera)
+
+
+def test_dois_cancelamentos_durante_a_devolucao_nao_a_interrompem(
+    deps: Deps,
+    db_session: AsyncSession,
+    run: Any,
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R22: o segundo sinal não interrompe `give_back` (shield em laço)."""
+    job_id, item = _setup(run, deps, cnpj_factory)
+    dentro, liberar = asyncio.Event(), asyncio.Event()
+    _lenta(monkeypatch, "schedule_retry", dentro, liberar)
+    handler = _Handler(block=True)
+
+    async def _go() -> None:
+        task = asyncio.create_task(
+            run_item(
+                deps, {item.step: handler}, item, rng=random.Random(1), step_timeout_seconds=30
+            )
+        )
+        await handler.started.wait()
+        task.cancel()
+        await dentro.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        liberar.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run(_go())
+    (row,) = _rows(run, db_session, job_id)
+    assert row.status is JobItemStatus.PENDING
+    assert row.attempt_count == 0
+
+
+def test_cancelamento_durante_a_gravacao_do_desfecho_nao_deixa_o_item_running(
+    deps: Deps,
+    db_session: AsyncSession,
+    run: Any,
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5, R22: cancelar no fim do prazo não perde o desfecho já decidido (shield)."""
+    job_id, item = _setup(run, deps, cnpj_factory)
+    dentro, liberar = asyncio.Event(), asyncio.Event()
+    _lenta(monkeypatch, "complete_item", dentro, liberar)
+
+    async def _go() -> None:
+        task = asyncio.create_task(
+            run_item(
+                deps, {item.step: _Handler()}, item, rng=random.Random(1), step_timeout_seconds=30
+            )
+        )
+        await dentro.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        liberar.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run(_go())
+    (row,) = _rows(run, db_session, job_id)
+    assert row.status is JobItemStatus.DONE
