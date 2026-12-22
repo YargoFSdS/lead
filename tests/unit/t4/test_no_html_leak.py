@@ -3,16 +3,38 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import logging
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
 
-from app.domain.enums import PageKind
+from app.core.clock import FrozenClock
+from app.core.settings import Settings
+from app.domain.enums import PageKind, Step
+from app.domain.models import JobOptions, StepContext
 from app.providers.http.body import decode_body
 from app.services.contact_extraction import ExtractionResult, extract_contacts
+from app.services.crawling import handler
+from app.services.crawling.crawler import CrawledPage
+from app.services.crawling.handler import ContactsStepHandler
+from tests.unit.t4._handler_fakes import (
+    FakeClassifier,
+    FakeCrawler,
+    FakeSuppression,
+    Recorder,
+    make_contacts_repo,
+    make_deps,
+    make_domains_repo,
+    make_evidence_repo,
+    make_queries,
+    result,
+    target,
+)
 
 SENTINELA = "SENTINELA-HTML-NAO-PERSISTIR"
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "t4"
@@ -74,3 +96,58 @@ def test_decode_body_de_bytes_invalidos_equivale_a_utf8_replace() -> None:
     dados = (FIXTURES / "malicioso" / "bytes_invalidos.html").read_bytes()
 
     assert decode_body(dados, "text/html") == dados.decode("utf-8", errors="replace")
+
+
+async def test_sentinela_nao_sai_da_etapa_nem_dos_repositorios_nem_dos_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    clock: FrozenClock,
+    settings: Settings,
+) -> None:
+    """R12, R28: o HTML (com a sentinela) passa pelo extrator real e não sobra em lugar nenhum."""
+    rec = Recorder()
+    alvo = target("empresa.example")
+    evidencias = make_evidence_repo(rec)
+    contatos = make_contacts_repo(rec)
+    monkeypatch.setattr(handler, "queries", make_queries(rec, (alvo,)))
+    monkeypatch.setattr(handler, "domains_repo", make_domains_repo(rec))
+    monkeypatch.setattr(handler, "evidence_repo", evidencias)
+    monkeypatch.setattr(handler, "contacts_repo", contatos)
+    paginas = tuple(
+        CrawledPage(
+            url="https://empresa.example/" + arq.stem,
+            kind=PageKind.HOME,
+            html=arq.read_bytes().decode("utf-8", errors="replace"),
+            fetched_at=CAPTURED,
+        )
+        for arq in sorted((FIXTURES / "sites" / "site_normal").glob("*.html"))
+    )
+    assert any(SENTINELA in p.html for p in paginas)
+    deps = make_deps(
+        rec,
+        clock,
+        settings,
+        suppression=FakeSuppression(rec),
+        classifier=FakeClassifier(rec),
+    )
+    h = ContactsStepHandler(deps)
+    h._crawler = FakeCrawler(rec, {"empresa.example": result(pages=paginas)})  # type: ignore[assignment]
+    ctx = StepContext(
+        job_id=uuid4(),
+        job_item_id=uuid4(),
+        company_id=uuid4(),
+        step=Step.CONTACTS,
+        options=JobOptions(),
+        attempt=1,
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        resultado = await h.handle(ctx)
+
+    assert contatos.calls, "a fixture deve gerar contatos"
+    assert not any(SENTINELA in t for t in _textos(resultado))
+    recebidos = [d for d, _ in evidencias.calls] + [d for d, _, _ in contatos.calls]
+    assert not any(SENTINELA in t for d in recebidos for t in _textos(d))
+    assert not any(SENTINELA in t for e in rec.events for t in _textos(e))
+    for registro in caplog.records:
+        assert SENTINELA not in json.dumps(registro.__dict__, default=str)

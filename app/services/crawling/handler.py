@@ -4,6 +4,7 @@
 `build_handler` continua devolvendo o stub até a T4-42.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Final
@@ -76,11 +77,29 @@ class ContactsStepHandler:
         failures: list[queries.DomainTarget] = []
         retry_after: list[float] = []
         crawled = 0
-        for target in eligible.targets:
-            done = await self._crawl_one(target)
+        done_count = 0
+        total = len(eligible.targets)
+        started = deps.clock.monotonic()
+        for index, target in enumerate(eligible.targets, start=1):
+            domain_started = deps.clock.monotonic()
+            try:
+                done = await self._crawl_one(target)
+            except asyncio.CancelledError:
+                self._log_interrupted(ctx, target, done_count, total, started)
+                raise
             if done is None:  # fresco na releitura
+                done_count += 1
                 continue
-            result, contact_counters = done
+            result, contact_counters, extras = done
+            self._log_summary(
+                ctx,
+                target,
+                result,
+                extras,
+                index=index,
+                total=total,
+                elapsed=deps.clock.monotonic() - domain_started,
+            )
             for chave, valor in contact_counters.items():
                 _add(counters, chave, valor)
             if result.status is CrawlStatus.TEMPORARY_FAILURE:
@@ -88,6 +107,7 @@ class ContactsStepHandler:
                 if result.retry_after_seconds is not None:
                     retry_after.append(result.retry_after_seconds)
                 continue
+            done_count += 1
             crawled += 1
             _add(counters, "crawl.domains", 1)
             _add(counters, "crawl.needs_js", int(result.needs_js))
@@ -117,7 +137,7 @@ class ContactsStepHandler:
 
     async def _crawl_one(
         self, target: queries.DomainTarget
-    ) -> tuple[CrawlResult, dict[str, int]] | None:
+    ) -> tuple[CrawlResult, dict[str, int], dict[str, int]] | None:
         """R30: exclusão, releitura, crawl sem transação e gravação final (`None` = fresco)."""
         deps = self._deps
         async with deps.rate_limits.exclusive(f"crawl:{target.domain_id}"):
@@ -128,21 +148,31 @@ class ContactsStepHandler:
                 return None
             result = await self._crawler.crawl(target.fqdn)
             if result.status is CrawlStatus.TEMPORARY_FAILURE:
-                return result, {}
+                return result, {}, {}
             # R33: juntar -> teto -> supressão -> classificação, tudo fora de transação.
+            extractions = [
+                extract_contacts(
+                    p.html,
+                    page_url=p.url,
+                    page_kind=p.kind,
+                    site_fqdn=target.fqdn,
+                    captured_at=p.fetched_at,
+                )
+                for p in result.pages
+            ]
             merged = merge_contacts(
-                [
-                    extract_contacts(
-                        p.html,
-                        page_url=p.url,
-                        page_kind=p.kind,
-                        site_fqdn=target.fqdn,
-                        captured_at=p.fetched_at,
-                    ).contacts
-                    for p in result.pages
-                ],
-                cap_per_type=MAX_CONTACTS_PER_TYPE,
+                [e.contacts for e in extractions], cap_per_type=MAX_CONTACTS_PER_TYPE
             )
+            extras = {
+                "technical_discarded": sum(
+                    e.counters.get("technical_emails_skipped", 0) for e in extractions
+                ),
+                "contacts_truncated": merged.truncated
+                + sum(e.counters.get("contacts_truncated", 0) for e in extractions),
+                "obfuscated_skipped": sum(
+                    e.counters.get("obfuscated_skipped", 0) for e in extractions
+                ),
+            }
             counters: dict[str, int] = {}
             ready: list[tuple[SiteContact, ContactClassification]] = []
             for item in merged.contacts:
@@ -154,12 +184,67 @@ class ContactsStepHandler:
             now = deps.clock.now()
             async with deps.session_factory() as session, session.begin():
                 known = await queries.site_contact_keys(session, target.domain_id)
+                extras["contacts_new"] = sum(
+                    (i.contact.type, i.contact.normalized_value) not in known for i, _ in ready
+                )
                 for item, verdict in ready:
                     await self._save(session, target, item, verdict, known, now, counters)
                 if result.needs_js:
                     await domains_repo.mark_needs_js(session, target.domain_id)
                 await domains_repo.mark_crawled(session, target.domain_id, now=now)
-            return result, counters
+            return result, counters, extras
+
+    def _log_summary(
+        self,
+        ctx: StepContext,
+        target: queries.DomainTarget,
+        result: CrawlResult,
+        extras: dict[str, int],
+        *,
+        index: int,
+        total: int,
+        elapsed: float,
+    ) -> None:
+        """R35: só inteiros, ids e o status; nunca URL, caminho, trecho ou contato."""
+        logger.info(
+            "crawl.summary",
+            extra={
+                "job_id": str(ctx.job_id),
+                "company_id": str(ctx.company_id),
+                "domain_id": str(target.domain_id),
+                "crawl_status": result.status.value,
+                "home_unavailable": int(result.status is CrawlStatus.HOME_UNAVAILABLE),
+                "pages_offsite_discarded": result.counters.get("pages_offsite_discarded", 0),
+                "contacts_new": extras.get("contacts_new", 0),
+                "technical_discarded": extras.get("technical_discarded", 0),
+                "contacts_truncated": extras.get("contacts_truncated", 0),
+                "obfuscated_skipped": extras.get("obfuscated_skipped", 0),
+                "elapsed_ms": round(elapsed * 1000),
+                "domain_index": index,
+                "domains_eligible": total,
+            },
+        )
+
+    def _log_interrupted(
+        self,
+        ctx: StepContext,
+        target: queries.DomainTarget,
+        done: int,
+        total: int,
+        started: float,
+    ) -> None:
+        """R34 (V13): o corte do worker chega como cancelamento; nada é gravado aqui."""
+        logger.warning(
+            "crawl.interrupted",
+            extra={
+                "job_id": str(ctx.job_id),
+                "company_id": str(ctx.company_id),
+                "domain_id": str(target.domain_id),
+                "domains_done": done,
+                "domains_eligible": total,
+                "elapsed_ms": round((self._deps.clock.monotonic() - started) * 1000),
+            },
+        )
 
     def _classify(self, item: SiteContact, target: queries.DomainTarget) -> ContactClassification:
         """R32: exceção do classificador vira UNKNOWN; o log não leva o valor."""

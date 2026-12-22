@@ -657,11 +657,11 @@ def _entao_contato_existe_n_vezes(
     db_session: AsyncSession,
     run: Callable[..., Any],
 ) -> None:
-    dominio = _dominio(db_session, run, fqdn)
+    dominio_id = _dominio(db_session, run, fqdn).id
     linhas = [
         c
         for c in run(banco.contatos_do_valor(db_session, ContactType[tipo], valor))
-        if c.domain_id == dominio.id
+        if c.domain_id == dominio_id
     ]
     assert len(linhas) == int(n)
     if linhas:
@@ -706,11 +706,11 @@ def _entao_um_contato_importado(
 def _entao_um_contato_do_site(
     tipo: str, valor: str, fqdn: str, db_session: AsyncSession, run: Callable[..., Any]
 ) -> None:
-    dominio = _dominio(db_session, run, fqdn)
+    dominio_id = _dominio(db_session, run, fqdn).id
     linhas = [
         c
         for c in run(banco.contatos_do_valor(db_session, ContactType[tipo], valor))
-        if c.domain_id == dominio.id and c.origin == ContactOrigin.SITE
+        if c.domain_id == dominio_id and c.origin == ContactOrigin.SITE
     ]
     assert len(linhas) == 1
 

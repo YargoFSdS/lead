@@ -73,6 +73,8 @@ def build(monkeypatch: pytest.MonkeyPatch, clock: FrozenClock, settings: Setting
         boom: set[str] | None = None,
         none_for: set[str] | None = None,
         extracted: dict[str, tuple[SiteContact, ...]] | None = None,
+        extraction_counters: dict[str, int] | None = None,
+        takes: float = 0.0,
         **kw: Any,
     ) -> tuple[ContactsStepHandler, Recorder, FakeCrawler]:
         rec = Recorder()
@@ -85,7 +87,7 @@ def build(monkeypatch: pytest.MonkeyPatch, clock: FrozenClock, settings: Setting
             handler,
             "extract_contacts",
             lambda html, *, page_url, **_: ExtractionResult(
-                contacts=por_url.get(page_url, ()), counters={}
+                contacts=por_url.get(page_url, ()), counters=extraction_counters or {}
             ),
         )
         deps = make_deps(
@@ -96,7 +98,7 @@ def build(monkeypatch: pytest.MonkeyPatch, clock: FrozenClock, settings: Setting
             classifier=FakeClassifier(rec, classes, boom),
         )
         h = ContactsStepHandler(deps)
-        crawler = FakeCrawler(rec, plan)
+        crawler = FakeCrawler(rec, plan, clock=clock, takes=takes)
         h._crawler = crawler  # type: ignore[assignment]
         return h, rec, crawler
 
@@ -642,3 +644,155 @@ async def test_cancelamento_no_crawl_nao_grava_contatos(build: Build) -> None:
     with pytest.raises(asyncio.CancelledError):
         await h.handle(_ctx())
     assert _kinds(rec, "upsert_contact") == []
+
+
+# --- T4-41: resumo, tempo da etapa, privacidade ----------------------------------------------
+
+_INTEIROS_R35 = (
+    "home_unavailable",
+    "pages_offsite_discarded",
+    "contacts_new",
+    "technical_discarded",
+    "contacts_truncated",
+    "obfuscated_skipped",
+)
+
+
+async def test_dois_dominios_de_40s_geram_duas_linhas_de_resumo(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R34 (V13), R35: tempo por domínio, índice e total de elegíveis."""
+    a, b = target("a.example"), target("b.example")
+    h, _, _ = build((a, b), {"a.example": result(), "b.example": result()}, takes=40)
+    ctx = _ctx()
+    with caplog.at_level(logging.INFO):
+        await h.handle(ctx)
+    linhas = _log(caplog, "crawl.summary")
+    assert len(linhas) == 2
+    assert [r.elapsed_ms for r in linhas] == [40000, 40000]  # type: ignore[attr-defined]
+    assert [r.domain_index for r in linhas] == [1, 2]  # type: ignore[attr-defined]
+    assert {r.domains_eligible for r in linhas} == {2}  # type: ignore[attr-defined]
+    for r, alvo in zip(linhas, (a, b), strict=True):
+        assert r.domain_id == str(alvo.domain_id)  # type: ignore[attr-defined]
+        assert r.job_id == str(ctx.job_id)  # type: ignore[attr-defined]
+        assert r.company_id == str(ctx.company_id)  # type: ignore[attr-defined]
+        assert r.crawl_status == "CRAWLED"  # type: ignore[attr-defined]
+        for campo in _INTEIROS_R35:
+            assert type(getattr(r, campo)) is int
+
+
+async def test_resumo_traz_contadores_internos_so_no_log(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    a = target("a.example")
+    novo, velho = site_contact("novo@a.example"), site_contact("velho@a.example")
+    h, _, _ = build(
+        (a,),
+        {
+            "a.example": result(
+                CrawlStatus.HOME_UNAVAILABLE,
+                counters={"pages_offsite_discarded": 2},
+                pages=(page(A_URL),),
+            )
+        },
+        extracted={A_URL: (novo, velho)},
+        extraction_counters={
+            "technical_emails_skipped": 3,
+            "contacts_truncated": 4,
+            "obfuscated_skipped": 5,
+            "junk_skipped": 9,
+        },
+        existing={(ContactType.EMAIL, "velho@a.example")},
+    )
+    with caplog.at_level(logging.INFO):
+        res = await h.handle(_ctx())
+    (r,) = _log(caplog, "crawl.summary")
+    assert r.home_unavailable == 1  # type: ignore[attr-defined]
+    assert r.pages_offsite_discarded == 2  # type: ignore[attr-defined]
+    assert r.contacts_new == 1  # type: ignore[attr-defined]
+    assert r.technical_discarded == 3  # type: ignore[attr-defined]
+    assert r.contacts_truncated == 4  # type: ignore[attr-defined]
+    assert r.obfuscated_skipped == 5  # type: ignore[attr-defined]
+    assert not hasattr(r, "junk_skipped")
+    assert not any("obfuscated" in k or "truncated" in k for k in res.counters)
+
+
+async def test_cancelamento_no_segundo_dominio_loga_interrompida(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R34 (V13): 1º gravado, 2º cortado; uma linha `crawl.interrupted`; relança."""
+    a, b = target("a.example"), target("b.example")
+    h, rec, _ = build(
+        (a, b),
+        {"a.example": result(), "b.example": asyncio.CancelledError()},
+        takes=40,
+    )
+    ctx = _ctx()
+    with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
+        await h.handle(ctx)
+    assert [e[1] for e in _kinds(rec, "mark_crawled")] == [a.domain_id]
+    (r,) = _log(caplog, "crawl.interrupted")
+    assert r.domains_done == 1  # type: ignore[attr-defined]
+    assert r.domains_eligible == 2  # type: ignore[attr-defined]
+    assert r.domain_id == str(b.domain_id)  # type: ignore[attr-defined]
+    assert r.job_id == str(ctx.job_id)  # type: ignore[attr-defined]
+    assert r.company_id == str(ctx.company_id)  # type: ignore[attr-defined]
+    assert r.elapsed_ms == 80000  # type: ignore[attr-defined]
+    assert len(_log(caplog, "crawl.summary")) == 1
+
+
+async def test_nova_execucao_nao_chama_o_crawler_do_primeiro(
+    build: Build, clock: FrozenClock
+) -> None:
+    a, b = target("a.example"), target("b.example")
+    h, _, crawler = build(
+        (a, b),
+        {"b.example": result()},
+        crawled_at={a.domain_id: clock.now()},
+    )
+    await h.handle(_ctx())
+    assert crawler.calls == ["b.example"]
+
+
+async def test_skipped_loga_motivo_e_ids(build: Build, caplog: pytest.LogCaptureFixture) -> None:
+    h, _, _ = build((), {}, confirmed=0)
+    ctx = _ctx()
+    with caplog.at_level(logging.INFO):
+        await h.handle(ctx)
+    (r,) = _log(caplog, "crawl.skipped")
+    assert r.reason == "NO_CONFIRMED_DOMAIN"  # type: ignore[attr-defined]
+    assert r.job_id == str(ctx.job_id)  # type: ignore[attr-defined]
+    assert r.company_id == str(ctx.company_id)  # type: ignore[attr-defined]
+
+
+async def test_nenhuma_linha_de_log_tem_url_caminho_trecho_ou_contato(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R35: privacidade dos logs da etapa, inclusive nos caminhos de erro e cancelamento."""
+    a, b = target("a.example"), target("b.example")
+    c = site_contact("secreto@a.example", excerpt="TRECHO-SECRETO")
+    t = site_contact("+5511988887777", type=ContactType.PHONE)
+    h, _, _ = build(
+        (a, b),
+        {"a.example": result(pages=(page(A_URL),)), "b.example": asyncio.CancelledError()},
+        extracted={A_URL: (c, t)},
+        boom={"secreto@a.example"},
+        suppressed={"+5511988887777"},
+    )
+    with caplog.at_level(logging.DEBUG), pytest.raises(asyncio.CancelledError):
+        await h.handle(_ctx())
+    assert caplog.records
+    for r in caplog.records:
+        texto = json.dumps(
+            {**r.__dict__, "msg": r.getMessage(), "args": None}, default=str, ensure_ascii=False
+        )
+        for proibido in (
+            "secreto",
+            "5511988887777",
+            "TRECHO-SECRETO",
+            "https://",
+            "http://",
+            A_URL,
+            "/contato",
+        ):
+            assert proibido not in texto

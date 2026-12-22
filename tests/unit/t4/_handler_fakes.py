@@ -111,15 +111,26 @@ def result(
 class FakeCrawler:
     """Devolve `CrawlResult` prontos (ou levanta) por fqdn; confere que não há transação aberta."""
 
-    def __init__(self, recorder: Recorder, plan: dict[str, CrawlResult | BaseException]) -> None:
+    def __init__(
+        self,
+        recorder: Recorder,
+        plan: dict[str, CrawlResult | BaseException],
+        *,
+        clock: FrozenClock | None = None,
+        takes: float = 0.0,
+    ) -> None:
         self._rec = recorder
         self._plan = plan
+        self._clock = clock
+        self._takes = takes  # segundos que cada crawl consome do relógio falso
         self.calls: list[str] = []
 
     async def crawl(self, fqdn: str, **_: Any) -> CrawlResult:
         assert self._rec.open_tx == 0, "nenhuma transação aberta durante o crawl"
         self.calls.append(fqdn)
         self._rec.events.append(("crawl", fqdn))
+        if self._clock is not None and self._takes:
+            self._clock.advance(self._takes)
         outcome = self._plan[fqdn]
         if isinstance(outcome, BaseException):
             raise outcome
