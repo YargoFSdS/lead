@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final
+from urllib.parse import urlsplit
 
 from app.domain.enums import FetchStatus
 from app.domain.fetching import RETRYABLE_HTTP_STATUSES
@@ -78,8 +79,19 @@ def code_is_retryable(code: FetchCode, http_status: int | None) -> bool:
     return code in _RETRYABLE_CODES
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class FetchOutcome:
-    page: FetchedPage
+    page: FetchedPage = field(repr=False)
     code: FetchCode | None
     hop: int = 0
+
+    def __repr__(self) -> str:
+        """R12: só código, salto, status e host; nunca caminho, query nem corpo."""
+        try:
+            host = urlsplit(self.page.final_url).hostname
+        except ValueError:
+            host = None
+        return (
+            f"FetchOutcome(code={self.code}, hop={self.hop}, status={self.page.status.value}, "
+            f"http_status={self.page.http_status}, host={host})"
+        )

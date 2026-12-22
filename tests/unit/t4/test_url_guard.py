@@ -162,3 +162,26 @@ def test_nunca_levanta(text: str) -> None:
 @given(st.text(alphabet="http:/\\@[]%.0123456789xf-ü。ab ?#", max_size=60))
 def test_nunca_levanta_alfabeto_hostil(text: str) -> None:
     assert isinstance(guard_url(text), GuardedUrl | FetchCode)
+
+
+@pytest.mark.parametrize(
+    ("entrada", "caminho"),
+    [
+        ("/public/../private/x", "/private/x"),
+        ("/./private/x", "/private/x"),
+        ("/%23/../private/x", "/private/x"),
+        ("/a/b/../../c?q=1", "/c?q=1"),
+        ("/../x", "/x"),
+        ("/a/.", "/a/"),
+        ("/a/..", "/"),
+    ],
+)
+def test_dot_segments_sao_removidos_do_caminho(entrada: str, caminho: str) -> None:
+    guarded = guard_url(f"https://empresa.example{entrada}")
+    assert isinstance(guarded, GuardedUrl)
+    assert guarded.path_and_query == caminho
+
+
+@pytest.mark.parametrize("url", ["https://empresa.example/\ud800", "https://\ud800.example/"])
+def test_surrogate_solto_e_url_invalida(url: str) -> None:
+    assert guard_url(url) is C.INVALID_URL

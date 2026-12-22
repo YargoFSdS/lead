@@ -31,15 +31,43 @@ def parse_mime(content_type: str | None) -> str | None:
     return mime or None
 
 
+# Lista fechada (R7): o charset vem do site e codecs como punycode (quadrático), idna e
+# undefined (levantam UnicodeError) não podem ser escolhidos por ele.
+_ALLOWED_CHARSETS: Final = (
+    "utf-8",
+    "us-ascii",
+    *(f"iso-8859-{n}" for n in range(1, 17) if n != 12),
+    *(f"windows-{n}" for n in range(1250, 1259)),
+    "shift_jis",
+    "euc-jp",
+    "iso-2022-jp",
+    "gb18030",
+    "gbk",
+    "big5",
+    "euc-kr",
+)
+
+
+def _canonical_allowed() -> frozenset[str]:
+    names: set[str] = set()
+    for name in _ALLOWED_CHARSETS:
+        try:
+            names.add(codecs.lookup(name).name)
+        except LookupError:  # pragma: no cover - codec ausente nesta build
+            continue
+    return frozenset(names)
+
+
+_ALLOWED_CODECS: Final = _canonical_allowed()
+
+
 def _known_text_codec(name: str) -> str | None:
-    """Nome do codec só se existir e for de texto (barra rot13, zlib, hex...)."""
+    """Nome canônico do codec só se estiver na lista fechada; senão None (cai em UTF-8)."""
     try:
         info = codecs.lookup(name.strip())
     except (LookupError, ValueError):
         return None
-    if not getattr(info, "_is_text_encoding", True):
-        return None
-    return info.name
+    return info.name if info.name in _ALLOWED_CODECS else None
 
 
 def _header_charset(content_type: str | None) -> str | None:
@@ -66,7 +94,10 @@ def decode_body(data: bytes, content_type: str | None) -> str:
     charset = _header_charset(content_type) or _meta_charset(data) or "utf-8"
     if charset == "utf-8":
         charset = "utf-8-sig"
-    return data.decode(charset, errors="replace")
+    try:
+        return data.decode(charset, errors="replace")
+    except (LookupError, UnicodeError):
+        return data.decode("utf-8-sig", errors="replace")
 
 
 async def read_limited(
@@ -86,19 +117,24 @@ async def read_limited(
 
     out = bytearray()
     received_any = False
+    raw_total = 0
     async for chunk in chunks:
         received_any = received_any or bool(chunk)
+        raw_total += len(chunk)
+        if raw_total > max_bytes:  # R8: o teto vale também para os bytes brutos
+            return FetchCode.RESPONSE_TOO_LARGE
         if decomp is None:
             out += chunk
             if len(out) > max_bytes:
                 return FetchCode.RESPONSE_TOO_LARGE
-        elif not decomp.eof:
-            # Depois do fim do fluxo, o resto é ignorado (nunca descomprimido).
+        else:
             failure = _inflate(decomp, chunk, out, max_bytes)
             if failure is not None:
                 return failure
         if expired():
             return FetchCode.TIMEOUT
+        if decomp is not None and decomp.eof:
+            break  # depois do fim do fluxo, o resto nem é lido
     if decomp is not None and received_any and not decomp.eof:
         return FetchCode.PROTOCOL_ERROR
     return bytes(out)

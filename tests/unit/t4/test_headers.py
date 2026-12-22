@@ -76,3 +76,9 @@ def test_retry_after_data_http_no_passado_vira_zero() -> None:
     passado = NOW - timedelta(seconds=90)
     data = passado.strftime("%a, %d %b %Y %H:%M:%S GMT")
     assert parse_retry_after(data, now=NOW) == 0.0
+
+
+@pytest.mark.parametrize("valor", ["Bot\u00e9", "Bot\ud800", "Bot\u2603"])
+def test_user_agent_nao_ascii_levanta_erro_de_configuracao(valor: str) -> None:
+    with pytest.raises(ConfigError):
+        validate_user_agent(valor)

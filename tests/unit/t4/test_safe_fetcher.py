@@ -725,9 +725,12 @@ async def test_endereco_remoto_diferente_no_robots_tambem_barra_a_pagina(
     assert out.code is FetchCode.ADDRESS_MISMATCH
     assert out.page.text is None
     assert all(not s.body_started for s in net.sent)
+    assert net.pages() == []  # a página não é enviada à conexão desviada
     # nada do robots foi guardado: a próxima chamada pergunta de novo
+    assert (await fetcher.robots_policy(ORIGIN)).status == "UNAVAILABLE"
     await fetcher.fetch(URL)
-    assert len(robots_requests(net)) == 2
+    assert len(robots_requests(net)) == 3
+    assert net.pages() == []
 
 
 # --- T4-14: ritmo (R14) e prazo total (R7) --------------------------------------------------------
@@ -1031,3 +1034,121 @@ async def test_cada_codigo_e_produzido(
     assert out.code is codigo
     assert out.page.status is FETCH_STATUS_BY_CODE[codigo]
     assert out.page.text is None
+
+
+# --- revisão de segurança do marco 1 ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("charset", ["undefined", "idna", "punycode"])
+async def test_charset_malicioso_nao_levanta(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make, charset: str
+) -> None:
+    net.serve(IP, HOST, html("<p>ola</p>", content_type=f"text/html; charset={charset}"))
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code is None
+    assert out.page.text == "<p>ola</p>"
+
+
+@pytest.mark.parametrize("linha", ["Crawl-delay: \u00b2", "Crawl-delay: " + "9" * 4400])
+async def test_robots_com_valor_numerico_hostil_nao_levanta(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make, linha: str
+) -> None:
+    net.serve(IP, HOST, html())
+    net.robots(HOST, texto(f"User-agent: *\n{linha}\n"))
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code in (None, FetchCode.ROBOTS_UNAVAILABLE)
+
+
+@pytest.mark.parametrize(
+    "caminho", ["/public/../privado/x", "/./privado/x", "/%23/../privado/x", "//privado/x"]
+)
+async def test_dot_segments_nao_furam_o_robots(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make, caminho: str
+) -> None:
+    net.serve(IP, HOST, html())
+    net.robots(HOST, texto(PROIBE_PRIVADO))
+    out = await make_fetcher(dns=dns).fetch_detailed(f"{ORIGIN}{caminho}")
+    assert out.code is FetchCode.ROBOTS_DISALLOWED
+    assert net.pages() == []
+
+
+async def test_caminho_checado_e_o_enviado(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    net.serve(IP, HOST, html())
+    out = await make_fetcher(dns=dns).fetch_detailed(f"{ORIGIN}/a/../b/c?q=1")
+    assert out.code is None
+    assert out.page.final_url == f"{ORIGIN}/b/c?q=1"
+    assert net.pages()[0].path == "/b/c?q=1"
+
+
+async def test_url_com_surrogate_solto_e_invalida_sem_levantar(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    out = await make_fetcher(dns=dns).fetch_detailed(f"{ORIGIN}/\ud800")
+    assert out.code is FetchCode.INVALID_URL
+    assert net.sent == []
+
+
+async def test_url_invalida_nao_ecoa_caminho_nem_query_no_resultado(
+    make_fetcher: Make, dns: FakeDnsResolver
+) -> None:
+    out = await make_fetcher(dns=dns).fetch_detailed("ftp://empresa.example/segredo?token=abc")
+    assert "segredo" not in out.page.requested_url
+    assert "token" not in out.page.final_url
+    assert out.page.requested_url in ("", "ftp://empresa.example")
+
+
+async def test_content_length_nao_ascii_nao_levanta(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    base = html()
+    # o httpx real entrega o valor como str latin-1 ("²"); a fixture aceita bytes
+    net.serve(
+        IP, HOST, Reply(**{**vars(base), "headers": {**base.headers, "content-length": b"\xb2"}})
+    )
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code is None
+
+
+async def test_content_length_gigante_nao_levanta(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    net.serve(IP, HOST, html(content_length="9" * 5000))
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code is None
+
+
+async def test_content_type_longo_e_truncado(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    net.serve(IP, HOST, html(content_type="text/html; x=" + "a" * 5000))
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code is None
+    assert out.page.content_type is not None
+    assert len(out.page.content_type) <= 255
+
+
+async def test_repr_do_desfecho_nao_traz_caminho_query_nem_corpo(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    net.serve(IP, HOST, html("<p>corpo-sigiloso-77</p>"))
+    out = await make_fetcher(dns=dns).fetch_detailed(f"{ORIGIN}/caminho-sigiloso?q=token-88")
+    assert out.code is None
+    texto_repr = repr(out)
+    for segredo in ("corpo-sigiloso-77", "caminho-sigiloso", "token-88"):
+        assert segredo not in texto_repr
+    assert HOST in texto_repr
+    assert "200" in texto_repr
+
+
+def test_loggers_do_httpx_ficam_em_warning_ou_acima() -> None:
+    import logging
+
+    from app.core.logging import configure_logging
+
+    for nome in ("httpx", "httpcore"):
+        assert logging.getLogger(nome).getEffectiveLevel() >= logging.WARNING
+    configure_logging()
+    for nome in ("httpx", "httpcore"):
+        assert logging.getLogger(nome).getEffectiveLevel() >= logging.WARNING

@@ -142,3 +142,15 @@ def test_cache_evicts_oldest_beyond_limit() -> None:
     assert cache.get("https://h0.example", now=T0) is None
     assert cache.get("https://h1.example", now=T0) is not None
     assert cache.get(f"https://h{ROBOTS_CACHE_MAX_ORIGINS}.example", now=T0) is not None
+
+
+@pytest.mark.parametrize(
+    "linha",
+    ["Crawl-delay: ²", "Crawl-delay: " + "9" * 4400, "Request-rate: ²/³", "Request-rate: 1/²"],
+)
+def test_valores_numericos_nao_ascii_nao_levantam(linha: str) -> None:
+    policy = _ok(f"User-agent: *\n{linha}\nDisallow: /privado\n")
+    assert policy.status in ("OK", "UNAVAILABLE")
+    if policy.status == "OK":
+        assert policy.crawl_delay == 0.0
+        assert policy.allows("https://x.example/privado") is False

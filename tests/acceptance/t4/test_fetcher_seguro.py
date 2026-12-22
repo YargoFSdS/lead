@@ -254,7 +254,8 @@ def _entao_pagina_sem_texto(t4: T4World) -> None:
 
 @then("o corpo da resposta não foi lido")
 def _entao_corpo_nao_lido(t4: T4World) -> None:
-    assert _ultima_pagina(t4).body_started is False
+    # Vale também quando nenhuma página foi requisitada (ADDRESS_MISMATCH no robots).
+    assert all(not s.body_started for s in t4.net.sent)
 
 
 @then(parsers.re(r"no máximo (?P<n>\d+) bytes do corpo foram lidos"))

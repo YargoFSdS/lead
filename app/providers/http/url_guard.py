@@ -90,13 +90,30 @@ def _host_refusal(host: str) -> FetchCode | None:
     return None
 
 
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 5.2.4 (também para "%2e"): robots, final_url e o fio usam a mesma string."""
+    segments = path.split("/")[1:]
+    out: list[str] = []
+    for index, segment in enumerate(segments):
+        norm = segment.lower().replace("%2e", ".")
+        if norm in (".", ".."):
+            if norm == ".." and out:
+                out.pop()
+            if index == len(segments) - 1:
+                out.append("")
+        else:
+            out.append(segment)
+    return "/" + "/".join(out)
+
+
 def guard_url(url: str) -> GuardedUrl | FetchCode:
     """Valida a URL sem rede. Ordem: esquema, credenciais, host, porta. Nunca levanta."""
     if not url.strip() or len(url) > MAX_URL_LENGTH or _has_forbidden_char(url):
         return FetchCode.INVALID_URL
     try:
+        url.encode("utf-8")
         parts = urlsplit(url)
-    except ValueError:
+    except (ValueError, UnicodeEncodeError):
         return FetchCode.INVALID_URL
     scheme = parts.scheme
     guarded_scheme: Literal["http", "https"]
@@ -127,7 +144,7 @@ def guard_url(url: str) -> GuardedUrl | FetchCode:
         return FetchCode.INVALID_URL
     if port is not None and port != default_port:
         return FetchCode.PORT_NOT_ALLOWED
-    path = parts.path or "/"
+    path = _remove_dot_segments(parts.path or "/")
     path_and_query = f"{path}?{parts.query}" if parts.query else path
     return GuardedUrl(
         scheme=guarded_scheme, host=host, port=default_port, path_and_query=path_and_query

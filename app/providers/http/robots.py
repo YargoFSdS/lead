@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final, Literal
+from urllib.parse import unquote, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 ROBOTS_MAX_BYTES: Final = 512_000
 ROBOTS_CACHE_SECONDS: Final = 3_600
 ROBOTS_UNAVAILABLE_CACHE_SECONDS: Final = 60
 ROBOTS_CACHE_MAX_ORIGINS: Final = 2_048
+
+_NUMBER_RE: Final = re.compile(r"[0-9]{1,9}")
+_SLASHES_RE: Final = re.compile(r"/{2,}")
 
 
 def product_token(user_agent: str) -> str:
@@ -34,7 +39,12 @@ class RobotsPolicy:
         if self.status == "ABSENT":
             return True
         if self.status == "OK" and self.parser is not None:
-            return self.parser.can_fetch(self.agent, url)
+            try:
+                parts = urlsplit(url)
+                collapsed = urlunsplit(parts._replace(path=_SLASHES_RE.sub("/", parts.path)))
+                return self.parser.can_fetch(self.agent, collapsed)
+            except ValueError:
+                return False
         return False
 
 
@@ -45,6 +55,29 @@ def _is_html(content_type: str | None) -> bool:
     return mime in {"text/html", "application/xhtml+xml"}
 
 
+def _numeric_line_ok(key: str, value: str) -> bool:
+    """O parser do CPython faz int() em str.isdigit() (aceita "²"): só ASCII curto passa."""
+    if key == "crawl-delay":
+        return _NUMBER_RE.fullmatch(value.strip()) is not None
+    parts = value.split("/")
+    return len(parts) == 2 and all(_NUMBER_RE.fullmatch(p.strip()) for p in parts)
+
+
+def _sanitized_lines(text: str) -> list[str]:
+    kept: list[str] = []
+    for line in text.splitlines():
+        key, sep, value = line.split("#", 1)[0].partition(":")
+        name = key.strip().lower()
+        if (
+            sep
+            and name in ("crawl-delay", "request-rate")
+            and not _numeric_line_ok(name, unquote(value.strip()))
+        ):
+            continue
+        kept.append(line)
+    return kept
+
+
 def policy_from_response(
     *, http_status: int, content_type: str | None, text: str, agent: str
 ) -> RobotsPolicy:
@@ -52,12 +85,14 @@ def policy_from_response(
         if not text.strip() or _is_html(content_type):
             return RobotsPolicy("ABSENT", 0.0)
         parser = RobotFileParser()
-        parser.parse(text.splitlines())
         try:
+            parser.parse(_sanitized_lines(text))
             raw = parser.crawl_delay(agent)
             delay = float(raw) if raw is not None else 0.0
         except (TypeError, ValueError):
             delay = 0.0
+        except Exception:  # nunca propaga: a mensagem pode trazer trecho do robots.txt
+            return unavailable()
         return RobotsPolicy("OK", delay, parser, agent)
     if http_status in (401, 403):
         return RobotsPolicy("FORBIDDEN", 0.0)

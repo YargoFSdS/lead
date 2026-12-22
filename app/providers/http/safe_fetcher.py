@@ -41,7 +41,7 @@ from app.providers.http.robots import (
     product_token,
     unavailable,
 )
-from app.providers.http.url_guard import GuardedUrl, guard_url
+from app.providers.http.url_guard import MAX_URL_LENGTH, GuardedUrl, guard_url
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,8 @@ for _noisy in ("httpx", "httpcore"):
 
 _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECTS: Final = 3
+_MAX_CONTENT_TYPE_CHARS: Final = 255
+_MAX_DECLARED_LENGTH_DIGITS: Final = 18
 
 
 class _NoCookies(CookiePolicy):
@@ -137,13 +139,17 @@ class _Exchange:
 
 
 def _redact_url(url: str) -> str:
-    """URL sem `userinfo`; nunca levanta."""
+    """URL sem `userinfo`; se `guard_url` a recusa, só `esquema://host` (ou ""). Nunca levanta."""
     try:
+        if isinstance(guard_url(url), GuardedUrl):
+            parts = urlsplit(url)
+            return urlunsplit(parts)[:MAX_URL_LENGTH]
         parts = urlsplit(url)
-        if "@" in parts.netloc:
-            parts = parts._replace(netloc=parts.netloc.rsplit("@", 1)[1])
-        return urlunsplit(parts)
-    except ValueError:
+        host = parts.hostname
+        if not parts.scheme or not host:
+            return ""
+        return f"{parts.scheme}://{host}"[:MAX_URL_LENGTH]
+    except (ValueError, UnicodeError):
         return ""
 
 
@@ -297,6 +303,16 @@ class SafeHttpFetcher:
                     call, url, logical, ip, hop=hop, guarded=guarded, ex=_Exchange()
                 )
             policy = await self._robots(call, guarded, ip)  # passo 3
+            if guarded.host in call.mismatched:
+                return self._finish(  # R5: nada vai à conexão que terminou em outro IP
+                    call,
+                    url,
+                    logical,
+                    FetchCode.ADDRESS_MISMATCH,
+                    hop=hop,
+                    guarded=guarded,
+                    ex=_Exchange(),
+                )
             if policy.status == "UNAVAILABLE":
                 return self._finish(
                     call,
@@ -379,7 +395,7 @@ class SafeHttpFetcher:
         if guarded.host in call.mismatched:
             # Conexão do robots.txt terminou em outro IP: o corpo não foi lido, nada é guardado
             # e a página da origem não passa (ver `_run`).
-            return RobotsPolicy("ABSENT", 0.0)
+            return unavailable()
         self._robots_cache.put(origin, policy, now=self._clock.now())
         return policy
 
@@ -440,6 +456,8 @@ class SafeHttpFetcher:
                 return _Exchange(code=FetchCode.TIMEOUT)
             except httpx.HTTPError as error:  # a mensagem original pode conter URL: descartada
                 return _Exchange(code=_map_http_error(error))
+            except (httpx.InvalidURL, UnicodeError):
+                return _Exchange(code=FetchCode.PROTOCOL_ERROR)
             finally:
                 self._pacer.mark(host, now=self._clock.now())
 
@@ -463,6 +481,8 @@ class SafeHttpFetcher:
         self, call: _Call, response: httpx.Response, ip: str, *, robots: bool
     ) -> _Exchange:
         content_type = response.headers.get("content-type")
+        if content_type is not None:
+            content_type = content_type[:_MAX_CONTENT_TYPE_CHARS]
         base = _Exchange(
             http_status=response.status_code,
             content_type=content_type,
@@ -484,7 +504,12 @@ class SafeHttpFetcher:
             return replace(base, code=FetchCode.MIME_NOT_ALLOWED)
         max_bytes = ROBOTS_MAX_BYTES if robots else self._settings.crawl_max_response_bytes
         declared = response.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > max_bytes:
+        if (
+            declared.isascii()
+            and declared.isdigit()
+            and len(declared) <= _MAX_DECLARED_LENGTH_DIGITS
+            and int(declared) > max_bytes
+        ):
             return replace(base, code=FetchCode.RESPONSE_TOO_LARGE)
         data = await read_limited(
             response.aiter_raw(READ_CHUNK_BYTES),

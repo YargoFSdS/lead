@@ -11,14 +11,14 @@ from app.core.errors import ConfigError
 
 RETRY_AFTER_MAX_SECONDS: Final = 3600.0
 
-_CONTROL_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
+_PRINTABLE_ASCII_RE: Final = re.compile(r"[\x20-\x7e]+")
 _DELTA_SECONDS_RE: Final = re.compile(r"[0-9]+")
 _PAGE_ACCEPT: Final = "text/html,application/xhtml+xml;q=0.9"
 _ROBOTS_ACCEPT: Final = "text/plain,*/*;q=0.1"
 
 
 def validate_user_agent(user_agent: str) -> str:
-    if not user_agent.strip() or _CONTROL_RE.search(user_agent):
+    if not user_agent.strip() or _PRINTABLE_ASCII_RE.fullmatch(user_agent) is None:
         raise ConfigError("", error_code="FETCH_USER_AGENT_NOT_CONFIGURED")
     return user_agent
 

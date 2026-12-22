@@ -236,3 +236,38 @@ def test_content_type_without_charset_param_uses_meta() -> None:
 
 def test_meta_utf16_is_treated_as_utf8() -> None:
     assert decode_body(b'<meta charset="utf-16">ola', None).endswith("ola")
+
+
+# --- revisão de segurança: charset fechado, teto bruto e parada no fim do gzip ----------------
+
+
+@pytest.mark.parametrize("charset", ["undefined", "idna", "punycode", "rot13", "unicode_escape"])
+def test_charset_fora_da_lista_cai_em_utf8_sem_levantar(charset: str) -> None:
+    corpo = "olá".encode()
+    assert decode_body(corpo, f"text/html; charset={charset}") == "olá"
+    assert decode_body(b'<meta charset="' + charset.encode() + b'">ola', None).endswith("ola")
+
+
+def test_charset_permitido_continua_valendo() -> None:
+    assert decode_body("olá".encode("iso-8859-1"), "text/html; charset=ISO-8859-1") == "olá"
+    assert decode_body("olá".encode("cp1252"), "text/html; charset=windows-1252") == "olá"
+
+
+def test_decode_de_punycode_grande_e_rapido() -> None:
+    import time
+
+    inicio = time.monotonic()
+    decode_body(b"a-" + b"b" * 600_000, "text/html; charset=punycode")
+    assert time.monotonic() - inicio < 1.0
+
+
+def test_bytes_comprimidos_acima_do_teto_sao_recusados() -> None:
+    result, _ = read([b"\x1f\x8b" + b"x" * (LIMIT + 10)], encoding="gzip")
+    assert result is FetchCode.RESPONSE_TOO_LARGE
+
+
+def test_leitura_para_no_fim_do_gzip() -> None:
+    blocos = [gzip.compress(b"ola")] + [b"lixo" * 250] * 50
+    result, src = read(blocos, encoding="gzip", limit=100_000)
+    assert result == b"ola"
+    assert src.pulled == 1
