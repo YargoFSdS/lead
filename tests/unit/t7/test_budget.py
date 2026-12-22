@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
@@ -15,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import FrozenClock
 from app.core.errors import BudgetExceededError, TariffNotFoundError
 from app.core.tariffs import Tariffs, load_tariffs
-from app.core.usage import current_charge
+from app.core.usage import current_charge, report_usage
 from app.domain.enums import ImportKind, JobStatus
 from app.domain.models import JobOptions
 from app.repositories import imports as imports_repo
@@ -284,3 +285,225 @@ def test_remaining_de_job_inexistente_e_zero(gate: PostgresBudgetGate, run: Run)
 def test_remaining_nunca_e_negativo(gate: PostgresBudgetGate, make_job: MakeJob, run: Run) -> None:
     job_id = make_job(budget="0.10", spent="0.10", reserved="0.05")
     assert run(gate.remaining(job_id)) == Decimal("0")
+
+
+# ---------------------------------------------------------------- T7-18: liquidação (R14)
+
+
+async def _estado(
+    session: AsyncSession, job_id: uuid.UUID
+) -> tuple[Decimal, Decimal, list[ProviderUsageRow]]:
+    job = await _job(session, job_id)
+    return job.reserved_usd, job.spent_usd, await _usage(session, job_id)
+
+
+def test_saida_normal_sem_report_liquida_pelo_estimado(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+            pass
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, UM_CENTAVO)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (1, UM_CENTAVO)
+
+    run(_go())
+
+
+def test_report_units_zero_liquida_zero(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+            report_usage(units=0)
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, 0)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (0, 0)
+
+    run(_go())
+
+
+def test_report_units_menor_que_reservado_cobra_so_o_real(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search", units=3):
+            report_usage(units=2)
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, Decimal("0.0100"))
+        assert (usos[0].units, usos[0].actual_cost_usd) == (2, Decimal("0.0100"))
+
+    run(_go())
+
+
+def test_report_actual_cost(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+            report_usage(actual_cost_usd=Decimal("0.0007"))
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, Decimal("0.0007"))
+        assert usos[0].units == 1
+
+    run(_go())
+
+
+def test_excecao_sem_report_libera_e_relanca(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        erro = KeyError("x")
+        with pytest.raises(KeyError) as info:
+            async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+                raise erro
+        assert info.value is erro
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, 0)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (0, 0)
+
+    run(_go())
+
+
+def test_excecao_depois_de_report_liquida_o_reportado(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async def _corpo() -> None:
+            async with gate.charge(
+                job_id=job_id, provider="fake-search", operation="search", units=3
+            ):
+                report_usage(units=1)
+                raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            await _corpo()
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, UM_CENTAVO)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (1, UM_CENTAVO)
+
+    run(_go())
+
+
+def test_cancelled_error_libera_mesmo_com_segundo_cancel(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        entrou = asyncio.Event()
+
+        async def _corpo() -> None:
+            async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+                entrou.set()
+                await asyncio.sleep(30)
+
+        tarefa = asyncio.create_task(_corpo())
+        await entrou.wait()
+        tarefa.cancel()
+        await asyncio.sleep(0)
+        tarefa.cancel()  # segundo cancel durante a saída
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+        reservado, gasto, usos = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, 0)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (0, 0)
+        assert current_charge.get() is None
+
+    run(_go())
+
+
+def test_apos_o_bloco_charge_esta_liquidada(
+    gate: PostgresBudgetGate, make_job: MakeJob, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search") as c:
+            assert c.settled is False
+        assert c.settled is True
+        with pytest.raises(RuntimeError):
+            c.report(units=1)
+
+    run(_go())
+
+
+def test_metadata_decimal_vira_str(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search"):
+            report_usage(metadata={"credits": Decimal("1.5"), "model": "m", "input_tokens": 3})
+        meta = (await _usage(db_session, job_id))[0].metadata_minimized
+        assert meta == {"credits": "1.5", "model": "m", "input_tokens": 3}
+
+    run(_go())
+
+
+def test_dois_reports_somam_unidades(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=job_id, provider="fake-search", operation="search", units=3):
+            report_usage(units=1)
+            report_usage(units=1)
+        usos = await _usage(db_session, job_id)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (2, Decimal("0.0100"))
+
+    run(_go())
+
+
+def test_current_charge_restaurado_e_tarefas_isoladas(
+    gate: PostgresBudgetGate, make_job: MakeJob, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        vistos: list[object] = []
+
+        async def _t(units: int) -> None:
+            async with gate.charge(
+                job_id=job_id, provider="fake-search", operation="search", units=units
+            ) as c:
+                await asyncio.sleep(0)
+                vistos.append((current_charge.get() is c, c.units))
+
+        # sequenciais: a sessão de teste compartilha uma conexão (sem concorrência real)
+        await asyncio.create_task(_t(1))
+        await asyncio.create_task(_t(2))
+        assert sorted(vistos) == [(True, 1), (True, 2)]  # type: ignore[type-var]
+        assert current_charge.get() is None
+
+    run(_go())
+
+
+def test_sem_job_liquida_so_o_uso(
+    gate: PostgresBudgetGate, make_job: MakeJob, db_session: AsyncSession, run: Run
+) -> None:
+    job_id = make_job()
+
+    async def _go() -> None:
+        async with gate.charge(job_id=None, provider="fake-search", operation="search"):
+            pass
+        usos = await _usage(db_session, None)
+        assert (usos[0].units, usos[0].actual_cost_usd) == (1, UM_CENTAVO)
+        reservado, gasto, _ = await _estado(db_session, job_id)
+        assert (reservado, gasto) == (0, 0)
+
+    run(_go())
