@@ -140,6 +140,15 @@ Funcionalidade: Crawl educado de um domínio confirmado
     Então nenhum contato foi extraído de "outra-empresa.example"
     E o resultado do crawl conta 1 página descartada por sair do site
 
+  # novo 2026-12-22 (auditoria, D4-3): aguardando aprovação do dono
+  @R19
+  Cenário: página cuja URL final passa de 300 caracteres é descartada sem extração
+    Dado "https://empresa.example/contato" redireciona para uma URL de "empresa.example" com caminho de 320 caracteres
+    Quando o crawler percorre o domínio "empresa.example"
+    Então o resultado do crawl é CRAWLED
+    E nenhuma página do resultado tem URL com mais de 300 caracteres
+    E o resultado do crawl conta 1 página com falha
+
   @R17
   Cenário: no máximo MAX_PAGES_PER_DOMAIN páginas por domínio
     Dado a home de "empresa.example" é a fixture "site_muitos_links/home.html"

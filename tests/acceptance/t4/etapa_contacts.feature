@@ -68,6 +68,29 @@ Funcionalidade: Etapa CONTACTS do pipeline
     E o domínio "empresa.example" continua sem crawled_at
     E nenhum contato foi gravado
 
+  # novo 2026-12-22 (auditoria, D4-1): aguardando aprovação do dono
+  @R34 @R30
+  Cenário: falha temporária na última tentativa não interrompe a cadeia da empresa
+    Dado "https://empresa.example/" e "http://empresa.example/" respondem status 503
+    Quando a etapa CONTACTS roda para a empresa "matriz" na tentativa 3
+    Então a etapa termina DONE
+    E a próxima etapa proposta é VALIDATE_FREE
+    E o domínio "empresa.example" continua sem crawled_at
+    E nenhum contato foi gravado
+    E o log registra o evento "crawl.gave_up"
+
+  # novo 2026-12-22 (auditoria, D4-1): aguardando aprovação do dono
+  @R34 @R10
+  Cenário: domínio confirmado que não resolve no DNS desiste na última tentativa e a empresa segue
+    Dado uma empresa ativa "so-email" com vínculo CONFIRMED ao domínio "semsite.example"
+    E o DNS falso responde NXDOMAIN para "semsite.example"
+    Quando a etapa CONTACTS roda para a empresa "so-email" na tentativa 3
+    Então a etapa termina DONE
+    E a próxima etapa proposta é VALIDATE_FREE
+    E o domínio "semsite.example" continua sem crawled_at
+    E nenhuma requisição HTTP foi feita
+    E o log registra o evento "crawl.gave_up"
+
   # novo em 2026-12-21 (ADR-0003 D09): aguardando aprovação do dono
   @R30
   Cenário: crawl interrompido não deixa o domínio marcado

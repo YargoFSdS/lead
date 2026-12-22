@@ -393,6 +393,17 @@ Funcionalidade: Fetcher seguro contra SSRF
     Então entre o fim de cada requisição a "empresa.example" e o início da seguinte passou pelo menos 1 segundo do relógio falso
     E nenhum sleep real foi executado
 
+  # novo 2026-12-22 (auditoria, D4-2): aguardando aprovação do dono
+  @R7 @R14
+  Cenário: a pausa entre requisições ao mesmo host não conta no prazo de 15 segundos
+    Dado o robots.txt de "empresa.example" é a fixture "robots/crawl_delay_10.txt"
+    E "https://empresa.example/" redireciona para "https://empresa.example/inicio"
+    E o servidor em "203.0.113.10" responde 200 com HTML para o host "empresa.example"
+    Quando o fetcher busca "https://empresa.example/" com o relógio falso
+    Então a busca tem sucesso
+    E o relógio falso registrou pelo menos 20 segundos de pausa
+    E nenhum sleep real foi executado
+
   @R12 @privacidade
   Cenário: corpo, query string e contatos da página não vão para o log nem para o erro
     Dado o servidor em "203.0.113.10" responde 200 com HTML contendo "SENTINELA-CORPO rh@empresa.example" para o host "empresa.example"
