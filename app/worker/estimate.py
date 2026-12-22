@@ -9,18 +9,32 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, exists, func, or_, select, union_all
 from sqlalchemy.sql import Subquery
 
 from app.domain.constants import OPERATION_MATCH, OPERATION_SEARCH, OPERATION_VERIFY
 from app.domain.deps import Deps
-from app.domain.enums import CompanyDomainState, Eligibility, Step
+from app.domain.enums import (
+    CompanyDomainState,
+    ContactType,
+    DomainLinkStatus,
+    Eligibility,
+    EmailCheckStatus,
+    Step,
+)
 from app.domain.models import JobEstimate, JobOptions
-from app.repositories.models import CompanyRow
+from app.repositories.models import (
+    CompanyDomainRow,
+    CompanyRow,
+    ContactCheckRow,
+    ContactRow,
+    DomainRow,
+    SuppressionRow,
+)
 
 _CENTAVO = Decimal("0.01")
 _ZERO = Decimal("0.00")
@@ -61,7 +75,7 @@ def _parcela(valor: Decimal) -> Decimal:
 def _universo(import_id: UUID, max_companies: int | None) -> Subquery:
     """Subconsulta do universo, na mesma ordem da semeadura (R3, 00 §5.6)."""
     ordenadas = (
-        select(CompanyRow.eligibility, CompanyRow.domain_state)
+        select(CompanyRow.id, CompanyRow.eligibility, CompanyRow.domain_state)
         .where(CompanyRow.import_id == import_id)
         .order_by(CompanyRow.cnpj_root, CompanyRow.is_head.desc(), CompanyRow.cnpj)
     )
@@ -80,6 +94,65 @@ async def _contagens(deps: Deps, import_id: UUID, max_companies: int | None) -> 
     async with deps.session_factory() as session:
         linhas = (await session.execute(consulta)).all()
     return {(linha.eligibility, linha.domain_state): int(linha.n) for linha in linhas}
+
+
+async def _emails_a_verificar(
+    deps: Deps, import_id: UUID, max_companies: int | None, agora: datetime
+) -> int:
+    """E-mails distintos (por `value_hash`) que a verificação paga ainda precisa checar (R17).
+
+    Dono do e-mail: empresa `ELIGIBLE` do universo, direta ou por domínio com vínculo `CONFIRMED`.
+    """
+    universo = _universo(import_id, max_companies)
+    elegiveis = select(universo.c.id).where(universo.c.eligibility == Eligibility.ELIGIBLE)
+    colunas = (ContactRow.type, ContactRow.value_hash, ContactRow.normalized_value)
+    proprios = select(*colunas).where(
+        ContactRow.type == ContactType.EMAIL, ContactRow.company_id.in_(elegiveis)
+    )
+    herdados = (
+        select(*colunas)
+        .join(CompanyDomainRow, CompanyDomainRow.domain_id == ContactRow.domain_id)
+        .where(
+            ContactRow.type == ContactType.EMAIL,
+            CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
+            CompanyDomainRow.company_id.in_(elegiveis),
+        )
+    )
+    candidatos = union_all(proprios, herdados).subquery("candidatos")
+    estagio = ContactCheckRow.metadata_minimized["stage"].as_string()
+    pendente = or_(
+        and_(
+            ContactCheckRow.status == EmailCheckStatus.NOT_CHECKED.value,
+            estagio == "free_passed",
+            or_(ContactCheckRow.expires_at.is_(None), ContactCheckRow.expires_at > agora),
+        ),
+        and_(
+            ContactCheckRow.status == EmailCheckStatus.TEMPORARY_ERROR.value,
+            estagio == "provider",
+        ),
+    )
+    suprimido = exists().where(
+        SuppressionRow.type == ContactType.EMAIL,
+        SuppressionRow.value_hash == candidatos.c.value_hash,
+    )
+    catch_all = exists().where(
+        DomainRow.catch_all.is_(True),
+        DomainRow.fqdn == func.split_part(candidatos.c.normalized_value, "@", 2),
+    )
+    consulta = (
+        select(func.count(func.distinct(candidatos.c.value_hash)))
+        .select_from(candidatos)
+        .join(
+            ContactCheckRow,
+            and_(
+                ContactCheckRow.type == candidatos.c.type,
+                ContactCheckRow.value_hash == candidatos.c.value_hash,
+            ),
+        )
+        .where(pendente, ~suprimido, ~catch_all)
+    )
+    async with deps.session_factory() as session:
+        return int(await session.scalar(consulta) or 0)
 
 
 async def estimate_job(
@@ -107,10 +180,10 @@ async def estimate_job(
         unidade = tarifas.unit_cost(settings.llm_provider, OPERATION_MATCH, hoje)
         custo_ia = _parcela(unidade * passos_pagos)
 
-    # VALIDATE_PAID ainda não é contado: a verificação de e-mails entra em T7-27
     validar_pagos = 0
     custo_verificacao = _ZERO
     if options.email_verification_enabled:
+        validar_pagos = await _emails_a_verificar(deps, import_id, max_companies, deps.clock.now())
         unidade = tarifas.unit_cost(settings.email_verifier_provider, OPERATION_VERIFY, hoje)
         custo_verificacao = _parcela(unidade * validar_pagos)
 

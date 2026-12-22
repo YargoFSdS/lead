@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -18,14 +19,38 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import TariffNotFoundError
+from app.core.hashing import value_hash
 from app.core.settings import Settings
 from app.core.tariffs import Tariffs, load_tariffs
 from app.domain.deps import Deps
-from app.domain.enums import CompanyDomainState, Eligibility, Step
+from app.domain.enums import (
+    CompanyDomainState,
+    ContactOrigin,
+    ContactType,
+    DecidedBy,
+    DomainLinkKind,
+    DomainLinkStatus,
+    DomainSource,
+    Eligibility,
+    EmailCheckStatus,
+    Step,
+    SuppressionReason,
+)
 from app.domain.models import JobEstimate, JobOptions
 from app.repositories import companies as companies_repo
-from app.repositories.models import CompanyRow, JobItemRow, JobRow, ProviderUsageRow
+from app.repositories import contacts as contacts_repo
+from app.repositories import domains as domains_repo
+from app.repositories.models import (
+    CompanyDomainRow,
+    CompanyRow,
+    JobItemRow,
+    JobRow,
+    ProviderUsageRow,
+    SuppressionRow,
+)
+from app.repositories.types import ContactCheckUpsert, ContactUpsert
 from app.worker.estimate import estimate_job
+from tests.acceptance.conftest import TEST_PEPPER
 from tests.conftest import TEST_DATABASE_URL, TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -372,3 +397,248 @@ def test_tarifas_do_padrao_do_projeto_cobrem_as_tres_operacoes(deps: Deps) -> No
     # guarda: o lote do Contexto depende de brave/search, openai/match e millionverifier/verify
     for (provedor, operacao), preco in TARIFAS_PADRAO.items():
         assert deps.tariffs.unit_cost(provedor, operacao, TEST_NOW.date()) == Decimal(preco)
+
+
+# --- R17: VALIDATE_PAID e a parcela de verificação (T7-27) ---------------------------------
+
+FUTURO = TEST_NOW + timedelta(days=30)
+PASSADO = TEST_NOW - timedelta(days=1)
+
+
+def _elegivel(make_company: MakeCompany, run: Run, db_session: AsyncSession) -> CompanyRow:
+    return _empresa(make_company, run, db_session, elegibilidade=E.ELIGIBLE, dominio=D.CONFIRMED)
+
+
+def _email(
+    run: Run,
+    db_session: AsyncSession,
+    valor: str,
+    *,
+    empresa: CompanyRow | None = None,
+    dominio_id: UUID | None = None,
+    status: EmailCheckStatus | None = EmailCheckStatus.NOT_CHECKED,
+    stage: str | None = "free_passed",
+    validade: Any = FUTURO,
+    tipo: ContactType = ContactType.EMAIL,
+) -> None:
+    """Contato (da empresa ou do domínio) e, se `status`, a verificação do mesmo valor."""
+    run(
+        contacts_repo.upsert_contact(
+            db_session,
+            ContactUpsert(
+                type=tipo,
+                normalized_value=valor,
+                origin=ContactOrigin.IMPORT if empresa else ContactOrigin.SITE,
+                company_id=empresa.id if empresa else None,
+                domain_id=dominio_id,
+            ),
+            pepper=TEST_PEPPER,
+            now=TEST_NOW,
+        )
+    )
+    if status is None:
+        return
+    metadados: dict[str, str | int | float | bool] = {} if stage is None else {"stage": stage}
+    run(
+        contacts_repo.upsert_contact_check(
+            db_session,
+            ContactCheckUpsert(
+                type=tipo,
+                normalized_value=valor,
+                status=status,
+                provider="local",
+                expires_at=validade,
+                metadata_minimized=metadados,
+            ),
+            pepper=TEST_PEPPER,
+            now=TEST_NOW,
+        )
+    )
+
+
+def _validar(deps: Deps, run: Run, import_id: UUID, **kw: Any) -> JobEstimate:
+    return _estima(_deps(deps), run, import_id, verificacao=True, **kw)
+
+
+def test_dez_emails_free_passed_valem_10_passos_e_4_centavos(
+    deps: Deps, make_company: MakeCompany, run: Run, db_session: AsyncSession
+) -> None:
+    primeira = _elegivel(make_company, run, db_session)
+    for n in range(10):
+        dono = primeira if n == 0 else _elegivel(make_company, run, db_session)
+        _email(run, db_session, f"contato{n}@empresa{n}.example", empresa=dono)
+    estimativa = _validar(deps, run, primeira.import_id)
+    assert estimativa.by_step[Step.VALIDATE_PAID] == 10
+    assert estimativa.estimated_cost_usd["email_verification"] == Decimal("0.04")
+    assert estimativa.estimated_cost_usd["total"] == Decimal("0.04")
+
+
+@pytest.mark.parametrize(
+    ("status", "stage", "validade", "conta"),
+    [
+        (EmailCheckStatus.NOT_CHECKED, "free_passed", FUTURO, True),
+        (EmailCheckStatus.NOT_CHECKED, "free_passed", None, True),
+        (EmailCheckStatus.NOT_CHECKED, "free_passed", PASSADO, False),
+        (EmailCheckStatus.TEMPORARY_ERROR, "provider", None, True),
+        (EmailCheckStatus.NOT_CHECKED, "provider", FUTURO, False),
+        (EmailCheckStatus.NOT_CHECKED, None, FUTURO, False),
+        (EmailCheckStatus.NOT_CHECKED, "outro", FUTURO, False),
+        (EmailCheckStatus.TEMPORARY_ERROR, "free_passed", FUTURO, False),
+        (EmailCheckStatus.DELIVERABLE, "free_passed", FUTURO, False),
+        (None, None, None, False),
+    ],
+    ids=[
+        "free_passed_valido",
+        "free_passed_sem_validade",
+        "free_passed_vencido",
+        "erro_temporario_provider",
+        "not_checked_outro_stage",
+        "not_checked_sem_stage",
+        "stage_desconhecido",
+        "erro_temporario_stage_gratuito",
+        "deliverable",
+        "sem_verificacao",
+    ],
+)
+def test_estado_da_verificacao_decide_se_o_email_conta(
+    status: EmailCheckStatus | None,
+    stage: str | None,
+    validade: Any,
+    conta: bool,
+    deps: Deps,
+    make_company: MakeCompany,
+    run: Run,
+    db_session: AsyncSession,
+) -> None:
+    empresa = _elegivel(make_company, run, db_session)
+    _email(
+        run, db_session, "a@empresa.example", empresa=empresa,
+        status=status, stage=stage, validade=validade,
+    )  # fmt: skip
+    estimativa = _validar(deps, run, empresa.import_id)
+    assert estimativa.by_step[Step.VALIDATE_PAID] == (1 if conta else 0)
+
+
+def test_email_suprimido_nao_conta(
+    deps: Deps, make_company: MakeCompany, run: Run, db_session: AsyncSession
+) -> None:
+    empresa = _elegivel(make_company, run, db_session)
+    _email(run, db_session, "a@empresa.example", empresa=empresa)
+    _email(run, db_session, "b@empresa.example", empresa=empresa)
+    db_session.add(
+        SuppressionRow(
+            type=ContactType.EMAIL,
+            value_hash=value_hash("b@empresa.example", TEST_PEPPER),
+            reason=SuppressionReason.OPPOSITION,
+            created_at=TEST_NOW,
+        )
+    )
+    run(db_session.flush())
+    assert _validar(deps, run, empresa.import_id).by_step[Step.VALIDATE_PAID] == 1
+
+
+@pytest.mark.parametrize(("catch_all", "conta"), [(True, False), (False, True), (None, True)])
+def test_dominio_catch_all_exclui_o_email_so_quando_verdadeiro(
+    catch_all: bool | None,
+    conta: bool,
+    deps: Deps,
+    make_company: MakeCompany,
+    run: Run,
+    db_session: AsyncSession,
+) -> None:
+    empresa = _elegivel(make_company, run, db_session)
+    dominio = run(domains_repo.get_or_create_domain(db_session, "empresa.example"))
+    run(domains_repo.set_catch_all(db_session, dominio.id, catch_all))
+    _email(run, db_session, "a@empresa.example", empresa=empresa)
+    estimativa = _validar(deps, run, empresa.import_id)
+    assert estimativa.by_step[Step.VALIDATE_PAID] == (1 if conta else 0)
+
+
+def test_mesmo_email_em_quatro_empresas_conta_uma_vez(
+    deps: Deps, make_company: MakeCompany, run: Run, db_session: AsyncSession
+) -> None:
+    empresas = [_elegivel(make_company, run, db_session) for _ in range(4)]
+    for empresa in empresas:
+        _email(run, db_session, "comum@empresa.example", empresa=empresa)
+    assert _validar(deps, run, empresas[0].import_id).by_step[Step.VALIDATE_PAID] == 1
+
+
+def test_email_de_empresa_inelegivel_nao_conta(
+    deps: Deps, make_company: MakeCompany, run: Run, db_session: AsyncSession
+) -> None:
+    fora = _empresa(make_company, run, db_session, elegibilidade=E.INELIGIBLE, dominio=SEM_PASSADA)
+    _email(run, db_session, "a@empresa.example", empresa=fora)
+    assert _validar(deps, run, fora.import_id).by_step[Step.VALIDATE_PAID] == 0
+
+
+def test_email_de_empresa_fora_do_universo_nao_conta(
+    deps: Deps,
+    make_company: MakeCompany,
+    run: Run,
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    dentro = _empresa(
+        make_company, run, db_session, elegibilidade=E.ELIGIBLE, dominio=D.CONFIRMED,
+        cnpj=cnpj_factory.numeric(root="10000001", order="0001"),
+    )  # fmt: skip
+    fora = _empresa(
+        make_company, run, db_session, elegibilidade=E.ELIGIBLE, dominio=D.CONFIRMED,
+        cnpj=cnpj_factory.numeric(root="20000002", order="0001"),
+    )  # fmt: skip
+    _email(run, db_session, "dentro@a.example", empresa=dentro)
+    _email(run, db_session, "fora@b.example", empresa=fora)
+    assert _validar(deps, run, dentro.import_id, max_companies=1).by_step[Step.VALIDATE_PAID] == 1
+    assert _validar(deps, run, dentro.import_id).by_step[Step.VALIDATE_PAID] == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "conta"),
+    [(DomainLinkStatus.CONFIRMED, True), (DomainLinkStatus.CANDIDATE, False)],
+)
+def test_email_publicado_no_dominio_conta_so_com_vinculo_confirmado(
+    status: DomainLinkStatus,
+    conta: bool,
+    deps: Deps,
+    make_company: MakeCompany,
+    run: Run,
+    db_session: AsyncSession,
+) -> None:
+    empresa = _elegivel(make_company, run, db_session)
+    dominio = run(domains_repo.get_or_create_domain(db_session, "site.example"))
+    db_session.add(
+        CompanyDomainRow(
+            id=uuid4(),
+            company_id=empresa.id,
+            domain_id=dominio.id,
+            kind=DomainLinkKind.WEBSITE,
+            status=status,
+            source=DomainSource.INFORMED,
+            decided_by=None if status is DomainLinkStatus.CANDIDATE else DecidedBy.RULE,
+            created_at=TEST_NOW,
+            updated_at=TEST_NOW,
+        )
+    )
+    run(db_session.flush())
+    _email(run, db_session, "contato@site.example", dominio_id=dominio.id)
+    estimativa = _validar(deps, run, empresa.import_id)
+    assert estimativa.by_step[Step.VALIDATE_PAID] == (1 if conta else 0)
+
+
+def test_telefone_nunca_conta(
+    deps: Deps, make_company: MakeCompany, run: Run, db_session: AsyncSession
+) -> None:
+    empresa = _elegivel(make_company, run, db_session)
+    _email(run, db_session, "11999990000", empresa=empresa, status=None, tipo=ContactType.PHONE)
+    assert _validar(deps, run, empresa.import_id).by_step[Step.VALIDATE_PAID] == 0
+
+
+def test_verificacao_desligada_da_zero_e_nao_consulta_tarifa_verify(
+    deps: Deps, make_company: MakeCompany, run: Run, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    sem_verify = _tarifas(tmp_path, {("brave", "search"): "0.0050"})
+    empresa = _elegivel(make_company, run, db_session)
+    _email(run, db_session, "a@empresa.example", empresa=empresa)
+    estimativa = _estima(_deps(deps, tariffs=sem_verify), run, empresa.import_id, busca=True)
+    assert estimativa.by_step[Step.VALIDATE_PAID] == 0
+    assert estimativa.estimated_cost_usd["email_verification"] == Decimal("0.00")
