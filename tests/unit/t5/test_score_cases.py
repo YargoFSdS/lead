@@ -32,8 +32,7 @@ from app.services.scoring.score import score_breakdown
 
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "t5" / "score_cases.csv"
 PUREZA_LINHAS = 5
-# Linhas 21 a 34 do CSV: origem SITE sem evidência. R18 manda zerar (NO_ORIGIN); o CSV
-# espera pontos. O código segue a spec e o CSV não foi editado. Ver relatório da T5-12.
+# Linhas 21 a 34 do CSV (SITE) foram corrigidas para has_evidence=true, coerentes com R18.
 
 
 def _linhas() -> Iterator[tuple[int, dict[str, str]]]:
