@@ -26,8 +26,15 @@ def test_import_arquivo_inexistente(cli: Any, tmp_path: Path) -> None:
 
 
 def test_import_stub_nao_implementado(
-    cli: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    cli: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    async def stub(*_a: object, **_k: object) -> None:
+        raise NotImplementedError("T1: import_companies")
+
+    monkeypatch.setattr(cli, "import_companies", stub)
     arq = tmp_path / "empresas.csv"
     arq.write_bytes(b"cnpj\n")
     assert cli.main(["import-companies", "--file", str(arq)]) == 1

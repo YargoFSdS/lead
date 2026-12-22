@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
-import io
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -92,18 +91,6 @@ def _executa(resultado: Any) -> Any:
 
 # (módulo, símbolo, trilha, chamada: (função, deps) -> resultado)
 N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] = [
-    (
-        "app.services.ingestion.importer",
-        "import_companies",
-        "T1",
-        lambda f, d: f(d, stream=io.BytesIO(b""), filename="x.csv"),
-    ),
-    (
-        "app.services.ingestion.importer",
-        "import_review_decisions",
-        "T1",
-        lambda f, d: f(d, stream=io.BytesIO(b""), filename="x.csv"),
-    ),
     (
         "app.services.registry.loader",
         "load_registry",

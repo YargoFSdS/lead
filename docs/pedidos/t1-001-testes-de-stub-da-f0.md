@@ -4,7 +4,7 @@
 - **Arquivo(s) fora dos caminhos da trilha:** `tests/unit/f0/test_stubs.py`, `tests/unit/f0/test_cli.py`
 - **Tipo:** outro (testes da Fase 0)
 - **Bloqueia:** tarefa T1-20 de `docs/planos/t1.md` (trocar o corpo de `app/services/ingestion/importer.py`) e, por ela, os quatro cenários `@R16` de `importacao_empresas.feature` e `importacao_radarlead.feature`
-- **Estado:** aberto (2026-12-22); aguarda o dono
+- **Estado:** aprovado pelo dono (2026-12-22); aplicado na T1-20. Além das duas edições, saiu o `import io` de `test_stubs.py`, que ficou sem uso (ruff F401).
 
 ## O que falta
 
