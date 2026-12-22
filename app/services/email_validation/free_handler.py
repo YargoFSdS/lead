@@ -1,7 +1,4 @@
-"""Etapa VALIDATE_FREE (spec 06, §5.4 e §6). Passos 1 a 4, com os ramos de e-mail e telefone.
-
-`build_handler` segue no stub até a T6-23 (P2).
-"""
+"""Etapa VALIDATE_FREE (spec 06, §5.4 e §6). Passos 1 a 4, com os ramos de e-mail e telefone."""
 
 from collections import Counter
 from datetime import datetime
@@ -21,7 +18,6 @@ from app.repositories.contacts import (
     upsert_contact_check,
 )
 from app.repositories.types import ContactCheckUpsert
-from app.services._stub import PassThroughHandler
 from app.services.email_validation.free_checks import (
     ContactValue,
     FreeDecision,
@@ -144,4 +140,4 @@ class ValidateFreeHandler:
 
 
 def build_handler(deps: Deps) -> StepHandler:
-    return PassThroughHandler(Step.VALIDATE_FREE)
+    return ValidateFreeHandler(deps)

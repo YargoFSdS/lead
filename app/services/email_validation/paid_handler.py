@@ -1,14 +1,10 @@
-"""Etapa VALIDATE_PAID (spec 06, §5.4). Esqueleto da T6-08.
-
-`build_handler` segue no stub até a T6-23 (P2).
-"""
+"""Etapa VALIDATE_PAID (spec 06, §5.4). Esqueleto da T6-08."""
 
 from app.domain.deps import Deps
 from app.domain.enums import ContactType, Step, StepOutcome
 from app.domain.models import StepContext, StepResult
 from app.domain.ports import StepHandler
 from app.repositories.contacts import get_contact_checks, list_contacts_for_validation
-from app.services._stub import PassThroughHandler
 from app.services.email_validation.free_checks import collect_values, is_paid_eligible
 from app.services.email_validation.paid import PaidRun, verify_value
 
@@ -50,4 +46,4 @@ class ValidatePaidHandler:
 
 
 def build_handler(deps: Deps) -> StepHandler:
-    return PassThroughHandler(Step.VALIDATE_PAID)
+    return ValidatePaidHandler(deps)
