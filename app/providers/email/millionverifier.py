@@ -1,13 +1,22 @@
-"""Adaptador do MillionVerifier (spec 06, §5.5 e §5.6; R18). Esqueleto da T6-16."""
+"""Adaptador do MillionVerifier (spec 06, §5.5 e §5.6; R18)."""
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
+from app.core.errors import (
+    ProviderAuthError,
+    ProviderPermanentError,
+    ProviderRateLimitedError,
+    ProviderTemporaryError,
+    ProviderTimeoutError,
+)
 from app.core.logging import get_logger
 from app.core.usage import report_usage
 from app.domain.constants import MILLIONVERIFIER_TIMEOUT_SECONDS
@@ -44,8 +53,82 @@ def _checked_at(response: httpx.Response) -> datetime:
     return data.astimezone(UTC)
 
 
+class _FiltroSegredos(logging.Filter):
+    """Descarta registros dos loggers do httpx que citam a chave ou o host do provedor.
+
+    O httpx grava em INFO `HTTP Request: GET <url completa>`, e a chave e o e-mail vão na query
+    string. O logger `httpx` é global, então o filtro só atinge registros que contenham um
+    segredo registrado por um adaptador (a chave ou o host dele); o resto passa intacto.
+    Independe de `configure_logging` (que está em `app/core`, congelado).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._segredos: set[str] = set()
+
+    def registrar(self, *segredos: str) -> None:
+        self._segredos.update(s for s in segredos if s)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            texto = record.getMessage()
+        except Exception:
+            return False
+        return not any(segredo in texto for segredo in self._segredos)
+
+
+_FILTRO = _FiltroSegredos()
+
+
+def _proteger_logs(api_key: str, base_url: str) -> None:
+    _FILTRO.registrar(api_key, urlsplit(base_url).hostname or "")
+    for nome in ("httpx", "httpcore"):
+        alvo = logging.getLogger(nome)
+        if _FILTRO not in alvo.filters:
+            alvo.addFilter(_FILTRO)
+
+
 _TIMEOUT_MINIMO_SEGUNDOS = 2.0
 _TIMEOUT_MAXIMO_SEGUNDOS = 60.0
+
+
+def _indisponivel() -> ProviderTemporaryError:
+    return ProviderTemporaryError(
+        "verificador de e-mail indisponível", error_code="EMAIL_VERIFIER_UNAVAILABLE"
+    )
+
+
+def _resposta_invalida() -> ProviderTemporaryError:
+    return ProviderTemporaryError(
+        "resposta inválida do verificador de e-mail", error_code="EMAIL_VERIFIER_BAD_RESPONSE"
+    )
+
+
+def _retry_after(response: httpx.Response) -> int | None:
+    valor = response.headers.get("Retry-After", "").strip()
+    return int(valor) if valor.isascii() and valor.isdecimal() else None
+
+
+def _erro_de_status(response: httpx.Response) -> Exception:
+    """Traduz HTTP != 200 (spec 06, R18). Mensagens fixas: nunca URL, corpo nem `str(exc)`."""
+    status = response.status_code
+    if status == 429:
+        return ProviderRateLimitedError(
+            "limite de requisições do verificador de e-mail",
+            error_code="EMAIL_VERIFIER_RATE_LIMIT",
+            retry_after_seconds=_retry_after(response),
+        )
+    if status >= 500:
+        return _indisponivel()
+    if status in (401, 403):
+        return ProviderAuthError(
+            "credencial do verificador de e-mail recusada", error_code="EMAIL_VERIFIER_AUTH"
+        )
+    if 400 <= status < 500:
+        return ProviderPermanentError(
+            "verificador de e-mail recusou a chamada", error_code="EMAIL_VERIFIER_REJECTED"
+        )
+    return _resposta_invalida()  # 1xx, 204, 3xx (sem seguir redirecionamento; P10)
 
 
 class MillionVerifierEmailVerifier:
@@ -67,6 +150,7 @@ class MillionVerifierEmailVerifier:
         self._client = client
         self._timeout_seconds = timeout_seconds
         self._base_url = base_url
+        _proteger_logs(api_key, base_url)
 
     async def verify(self, email: str) -> EmailVerificationResult:
         try:
@@ -79,20 +163,26 @@ class MillionVerifierEmailVerifier:
                 },
                 timeout=self._timeout_seconds + _FOLGA_CLIENTE_SEGUNDOS,
             )
-        except httpx.HTTPError:
-            raise NotImplementedError("T6: MillionVerifierEmailVerifier falhas") from None
+        except httpx.TimeoutException:
+            raise ProviderTimeoutError(
+                "tempo esgotado no verificador de e-mail", error_code="EMAIL_VERIFIER_TIMEOUT"
+            ) from None
+        except httpx.TransportError:
+            raise _indisponivel() from None
         if response.status_code != 200:
-            raise NotImplementedError("T6: MillionVerifierEmailVerifier falhas")
+            raise _erro_de_status(response)
         try:
             corpo: Any = response.json()
         except ValueError:
-            raise NotImplementedError("T6: MillionVerifierEmailVerifier falhas") from None
-        if (
-            not isinstance(corpo, dict)
-            or not isinstance(corpo.get("result"), str)
-            or corpo.get("error")
-        ):
-            raise NotImplementedError("T6: MillionVerifierEmailVerifier falhas")
+            raise _resposta_invalida() from None
+        if not isinstance(corpo, dict):
+            raise _resposta_invalida()
+        if corpo.get("error"):
+            raise ProviderPermanentError(
+                "verificador de e-mail recusou a chamada", error_code="EMAIL_VERIFIER_REJECTED"
+            )
+        if not isinstance(corpo.get("result"), str):
+            raise _resposta_invalida()
         result = corpo["result"].lower()
         mapeado = _MAPA.get(result)
         if mapeado is None:

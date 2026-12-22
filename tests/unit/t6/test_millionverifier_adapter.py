@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,8 +17,19 @@ import pytest
 import respx
 
 from app.core.clock import FrozenClock
+from app.core.errors import (
+    AppError,
+    ConfigError,
+    ProviderAuthError,
+    ProviderPermanentError,
+    ProviderRateLimitedError,
+    ProviderTemporaryError,
+    ProviderTimeoutError,
+)
+from app.core.settings import Settings
 from app.core.tariffs import load_tariffs
 from app.domain.enums import EmailCheckStatus
+from app.providers.email.factory import build_email_verifier
 from app.providers.email.millionverifier import MillionVerifierEmailVerifier
 from app.providers.fakes import FakeBudgetGate
 
@@ -34,10 +45,15 @@ def _corpo(nome: str) -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def _httpx_em_warning() -> None:
-    # `configure_logging` (spec 00 §5.1.4) fixa estes loggers em WARNING; o teste não o chama.
-    for nome in ("httpx", "httpcore"):
-        logging.getLogger(nome).setLevel(logging.WARNING)
+def _httpx_em_debug() -> Iterator[None]:
+    # Pior caso: o teste NÃO chama `configure_logging` e os loggers do httpx ficam em DEBUG.
+    # O adaptador precisa evitar o vazamento por conta própria (achado da T6-18).
+    antes = {n: logging.getLogger(n).level for n in ("httpx", "httpcore")}
+    for nome in antes:
+        logging.getLogger(nome).setLevel(logging.DEBUG)
+    yield
+    for nome, nivel in antes.items():
+        logging.getLogger(nome).setLevel(nivel)
 
 
 @pytest.fixture
@@ -184,3 +200,191 @@ async def test_limites_do_timeout(cliente: httpx.AsyncClient, valor: float, vali
     else:
         with pytest.raises(ValueError, match="entre 2 e 60"):
             MillionVerifierEmailVerifier(api_key=_CHAVE, client=cliente, timeout_seconds=valor)
+
+
+_TEXTO_ERRO = "erro ficticio de teste"
+
+
+async def _falha(
+    cliente: httpx.AsyncClient,
+    *,
+    resposta: httpx.Response | None = None,
+    efeito: Exception | None = None,
+    caplog: pytest.LogCaptureFixture | None = None,
+) -> tuple[AppError, Any]:
+    if caplog is not None:
+        caplog.set_level(logging.DEBUG)
+    adaptador = MillionVerifierEmailVerifier(api_key=_CHAVE, client=cliente)
+    with respx.mock(assert_all_mocked=True) as roteador:
+        rota = roteador.get(url__regex=_ROTA)
+        if efeito is not None:
+            rota.mock(side_effect=efeito)
+        else:
+            rota.mock(return_value=resposta)
+        with pytest.raises(AppError) as info:
+            async with _gate().charge(
+                job_id=None, provider="millionverifier", operation="verify"
+            ) as cobranca:
+                await adaptador.verify(_EMAIL)
+    erro = info.value
+    assert cobranca.reported is False
+    assert erro.__cause__ is None
+    for segredo in (_CHAVE, _EMAIL, "api.millionverifier.com", _TEXTO_ERRO):
+        assert segredo not in str(erro)
+        assert segredo not in repr(erro)
+    if caplog is not None:
+        for segredo in (_CHAVE, _EMAIL, _TEXTO_ERRO):
+            assert segredo not in caplog.text
+    return erro, cobranca
+
+
+@pytest.mark.parametrize(
+    "resposta",
+    [
+        httpx.Response(200, json=_corpo("erro_campo_error.json")),
+        httpx.Response(200, json={"error": "x"}),
+        httpx.Response(400),
+        httpx.Response(404),
+        httpx.Response(418),
+    ],
+)
+async def test_recusa_definitiva(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, resposta: httpx.Response
+) -> None:
+    erro, _ = await _falha(cliente, resposta=resposta, caplog=caplog)
+    assert type(erro) is ProviderPermanentError
+    assert erro.code == "EMAIL_VERIFIER_REJECTED"
+    assert erro.retryable is False
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_auth(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, status: int
+) -> None:
+    erro, _ = await _falha(cliente, resposta=httpx.Response(status), caplog=caplog)
+    assert type(erro) is ProviderAuthError
+    assert erro.code == "EMAIL_VERIFIER_AUTH"
+    assert erro.retryable is False
+
+
+@pytest.mark.parametrize(
+    ("cabecalhos", "esperado"),
+    [
+        ({"Retry-After": "30"}, 30),
+        ({}, None),
+        ({"Retry-After": "abc"}, None),
+        ({"Retry-After": "Tue, 22 Dec 2026 10:00:00 GMT"}, None),
+    ],
+)
+async def test_rate_limit(
+    cliente: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+    cabecalhos: dict[str, str],
+    esperado: int | None,
+) -> None:
+    erro, _ = await _falha(cliente, resposta=httpx.Response(429, headers=cabecalhos), caplog=caplog)
+    assert type(erro) is ProviderRateLimitedError
+    assert erro.code == "EMAIL_VERIFIER_RATE_LIMIT"
+    assert erro.retry_after_seconds == esperado
+    assert erro.retryable is True
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+async def test_indisponivel_por_status(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, status: int
+) -> None:
+    erro, _ = await _falha(cliente, resposta=httpx.Response(status), caplog=caplog)
+    assert type(erro) is ProviderTemporaryError
+    assert erro.code == "EMAIL_VERIFIER_UNAVAILABLE"
+    assert erro.retryable is True
+
+
+@pytest.mark.parametrize("excecao", [httpx.ReadTimeout, httpx.ConnectTimeout])
+async def test_timeout(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, excecao: type[Exception]
+) -> None:
+    efeito = excecao(f"{_CHAVE} {_EMAIL}")
+    erro, _ = await _falha(cliente, efeito=efeito, caplog=caplog)
+    assert type(erro) is ProviderTimeoutError
+    assert erro.code == "EMAIL_VERIFIER_TIMEOUT"
+    assert erro.retryable is True
+
+
+async def test_erro_de_conexao(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    erro, _ = await _falha(cliente, efeito=httpx.ConnectError(f"{_CHAVE} {_EMAIL}"), caplog=caplog)
+    assert type(erro) is ProviderTemporaryError
+    assert erro.code == "EMAIL_VERIFIER_UNAVAILABLE"
+    assert erro.retryable is True
+
+
+@pytest.mark.parametrize(
+    "resposta",
+    [
+        httpx.Response(200, content=b"<html>"),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"result": 6}),
+        httpx.Response(200, content=(_FIXTURES / "malformada.json").read_bytes()),
+        httpx.Response(204),
+        httpx.Response(302, headers={"Location": "https://outro.example/"}),
+    ],
+)
+async def test_resposta_fora_do_contrato(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, resposta: httpx.Response
+) -> None:
+    erro, _ = await _falha(cliente, resposta=resposta, caplog=caplog)
+    assert type(erro) is ProviderTemporaryError
+    assert erro.code == "EMAIL_VERIFIER_BAD_RESPONSE"
+    assert erro.retryable is True
+
+
+async def test_httpx_e_httpcore_em_debug_nao_vazam(
+    cliente: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Reproduz o achado: o httpx em INFO grava "HTTP Request: GET <url com api=CHAVE&email=...>".
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    caplog.set_level(logging.DEBUG, logger="httpcore")
+    caplog.set_level(logging.DEBUG)
+    await _verifica(cliente, httpx.Response(200, json=_corpo("ok.json")))
+    await _verifica(cliente, httpx.Response(200, json=_corpo("resultado_novo.json")))
+    texto = caplog.text + "".join(r.getMessage() for r in caplog.records)
+    assert _CHAVE not in texto
+    assert _EMAIL not in texto
+    assert "api.millionverifier.com" not in texto
+
+
+async def test_filtro_nao_engole_log_de_outro_host(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    async with httpx.AsyncClient() as c:
+        MillionVerifierEmailVerifier(api_key=_CHAVE, client=c)
+        with respx.mock(assert_all_mocked=True) as roteador:
+            roteador.get("https://outro.example/x").mock(return_value=httpx.Response(200))
+            await c.get("https://outro.example/x")
+    assert "outro.example" in caplog.text
+
+
+def _settings(**extra: Any) -> Settings:
+    base: dict[str, Any] = {
+        "_env_file": None,
+        "app_env": "test",
+        "email_verifier_provider": "millionverifier",
+        "allow_paid_providers": True,
+        "millionverifier_api_key": _CHAVE,
+    }
+    return Settings(**{**base, **extra})
+
+
+def test_fabrica_devolve_adaptador_sem_abrir_conexao() -> None:
+    verificador = build_email_verifier(_settings())
+    assert isinstance(verificador, MillionVerifierEmailVerifier)
+    assert verificador.name == "millionverifier"
+
+
+def test_fabrica_provedor_desconhecido() -> None:
+    class _Desconhecido:
+        email_verifier_provider = "outro"
+
+    with pytest.raises(ConfigError):
+        build_email_verifier(_Desconhecido())  # type: ignore[arg-type]
