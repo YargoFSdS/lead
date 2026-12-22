@@ -10,6 +10,7 @@ import dataclasses
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -21,12 +22,16 @@ from pytest_bdd import given, parsers, then, when
 
 from app.api.router import build_router_with
 from app.api.services import ApiServices
+from app.core.clock import FrozenClock
 from app.core.settings import Settings
 from app.domain.deps import Deps
+from app.domain.enums import ContactOrigin, ContactType, DomainLinkStatus, DomainSource
+from app.repositories.models import CompanyRow
 from app.services.compliance.checker import PostgresSuppressionChecker
-from tests.acceptance.t8 import _http
+from tests.acceptance.t8 import _http, factories
 from tests.acceptance.t8._http import CHAVE
 from tests.acceptance.t8.fakes import FakeEstimator, FakeImporter, FakeScore
+from tests.fixtures.cnpj import CnpjFactory
 
 
 @dataclass
@@ -256,3 +261,329 @@ def nenhum_provedor_foi_chamado(fakes: Any) -> None:
     assert not fakes.matcher.calls
     assert not fakes.email_verifier.calls
     assert not fakes.budget.charges
+
+
+# ---------- dados (spec 08 §7, ADR-0005) ----------
+
+_CHAVE_IMPORTACAO = "importação"  # `t8.names`: a importação criada pela primeira empresa
+# marcação do contato de site -> (looks_personal, deobfuscated); "" = sem marcação
+_MARCAS_DE_CONTATO: dict[str, tuple[bool, bool]] = {
+    "": (False, False),
+    " sem marcação": (False, False),
+    " com cara de pessoa física": (True, False),
+    " desofuscado": (False, True),
+    " com cara de pessoa física e desofuscado": (True, True),
+}
+
+
+def _empresa(t8: T8State, nome: str) -> CompanyRow:
+    row = t8.names.get(nome)
+    assert isinstance(row, CompanyRow), f'a empresa "{nome}" não foi criada neste cenário'
+    return row
+
+
+def _tipo_de(valor: str) -> ContactType:
+    return ContactType.EMAIL if "@" in valor else ContactType.PHONE
+
+
+def _exporta(
+    t8: T8State, deps: Deps, settings: Settings, run: Callable[..., Any], corpo: dict[str, Any]
+) -> None:
+    """Chama `POST /exports` e guarda o corpo bruto e, se 200, o CSV lido por `_http`."""
+    _envia(t8, deps, settings, run, "POST", "/api/v1/exports", key=t8.api_key, json=corpo)
+    t8.raw = None
+    t8.csv_header = None
+    t8.csv_rows = []
+    if t8.response is not None:
+        t8.raw = t8.response.content
+        if t8.response.status_code == 200:
+            t8.csv_header, t8.csv_rows = _http.parse_csv(t8.response)
+
+
+def _csv(t8: T8State) -> tuple[list[str], list[list[str]]]:
+    if t8.csv_header is None:
+        status = t8.response.status_code if t8.response is not None else "sem resposta"
+        raise AssertionError(f"a exportação não entregou CSV (status {status})")
+    return t8.csv_header, t8.csv_rows
+
+
+def _corpo_csv(t8: T8State) -> str:
+    assert t8.raw is not None, "a exportação não devolveu corpo"
+    return t8.raw.decode("utf-8")
+
+
+@given(parsers.re(r'^a empresa "(?P<nome>[^"]*)" ativa no cadastro$'))
+def dado_empresa_ativa_no_cadastro(
+    t8: T8State,
+    clock: FrozenClock,
+    run: Callable[..., Any],
+    cnpj_factory: CnpjFactory,
+    nome: str,
+) -> None:
+    agora = clock.now()
+    if _CHAVE_IMPORTACAO not in t8.names:  # a primeira empresa cria a importação do cenário
+        t8.names[_CHAVE_IMPORTACAO] = factories.new_import(run, t8.session_factory, now=agora)
+    t8.names[nome] = factories.new_company(
+        run,
+        t8.session_factory,
+        now=agora,
+        name=nome,
+        cnpj=cnpj_factory.numeric(),
+        import_id=t8.names[_CHAVE_IMPORTACAO],
+    )
+
+
+@given(
+    parsers.re(
+        r'^o domínio "(?P<fqdn>[^"]*)" com vínculo (?P<status>[A-Z_]+) '
+        r'de origem (?P<origem>[A-Z_]+) para a empresa "(?P<nome>[^"]*)"$'
+    )
+)
+def dado_dominio_com_vinculo(
+    t8: T8State,
+    clock: FrozenClock,
+    run: Callable[..., Any],
+    fqdn: str,
+    status: str,
+    origem: str,
+    nome: str,
+) -> None:
+    estado = DomainLinkStatus(status)
+    link = factories.new_link(
+        run,
+        t8.session_factory,
+        now=clock.now(),
+        company_id=_empresa(t8, nome).id,
+        fqdn=fqdn,
+        status=estado,
+        source=DomainSource(origem),
+    )
+    if estado is DomainLinkStatus.REVIEW_REQUIRED:
+        t8.review_link_id = link.id
+
+
+@given(parsers.re(r'^o domínio "(?P<fqdn>[^"]*)" marcado como compartilhado$'))
+def dado_dominio_marcado_como_compartilhado(
+    t8: T8State, clock: FrozenClock, run: Callable[..., Any], fqdn: str
+) -> None:
+    factories.mark_shared(run, t8.session_factory, now=clock.now(), fqdn=fqdn)
+
+
+@given(
+    parsers.re(
+        r'^o contato de site "(?P<valor>[^"]*)" no domínio "(?P<fqdn>[^"]*)"'
+        r"(?P<marca>(?: sem marcação| com cara de pessoa física e desofuscado"
+        r"| com cara de pessoa física| desofuscado)?)$"
+    )
+)
+def dado_contato_de_site(
+    t8: T8State,
+    clock: FrozenClock,
+    run: Callable[..., Any],
+    settings: Settings,
+    valor: str,
+    fqdn: str,
+    marca: str,
+) -> None:
+    pessoal, ofuscado = _MARCAS_DE_CONTATO[marca]
+    _contato_id, evidencia_id = factories.site_contact(
+        run,
+        t8.session_factory,
+        now=clock.now(),
+        valor=valor,
+        fqdn=fqdn,
+        pepper=t8_pepper(t8, settings),
+        looks_personal=pessoal,
+        deobfuscated=ofuscado,
+    )
+    t8.last_contact = valor
+    t8.last_evidence_id = evidencia_id
+
+
+@given(parsers.re(r'^o contato importado "(?P<valor>[^"]*)" da empresa "(?P<nome>[^"]*)"$'))
+def dado_contato_importado(
+    t8: T8State,
+    clock: FrozenClock,
+    run: Callable[..., Any],
+    settings: Settings,
+    valor: str,
+    nome: str,
+) -> None:
+    factories.company_contact(
+        run,
+        t8.session_factory,
+        now=clock.now(),
+        valor=valor,
+        company_id=_empresa(t8, nome).id,
+        origin=ContactOrigin.IMPORT,
+        pepper=t8_pepper(t8, settings),
+    )
+    t8.last_contact = valor
+    t8.last_evidence_id = None
+
+
+@given(parsers.re(r'^o contato da Receita "(?P<valor>[^"]*)" da empresa "(?P<nome>[^"]*)"$'))
+def dado_contato_da_receita(
+    t8: T8State,
+    clock: FrozenClock,
+    run: Callable[..., Any],
+    settings: Settings,
+    valor: str,
+    nome: str,
+) -> None:
+    factories.company_contact(
+        run,
+        t8.session_factory,
+        now=clock.now(),
+        valor=valor,
+        company_id=_empresa(t8, nome).id,
+        origin=ContactOrigin.REGISTRY,
+        pepper=t8_pepper(t8, settings),
+    )
+    t8.last_contact = valor
+    t8.last_evidence_id = None
+
+
+@given(
+    parsers.re(r'^a verificação do contato com status "(?P<status>[^"]*)" em "(?P<quando>[^"]*)"$')
+)
+def dado_verificacao_do_contato(
+    t8: T8State, run: Callable[..., Any], settings: Settings, status: str, quando: str
+) -> None:
+    assert t8.last_contact is not None, "não há contato anterior para verificar"
+    factories.contact_check(
+        run,
+        t8.session_factory,
+        now=datetime.fromisoformat(quando),
+        valor=t8.last_contact,
+        status=status,
+        pepper=t8_pepper(t8, settings),
+    )
+
+
+@given(parsers.re(r'^o hash de "(?P<valor>[^"]*)" inserido diretamente na lista de supressão$'))
+def dado_hash_inserido_na_supressao(
+    t8: T8State, clock: FrozenClock, run: Callable[..., Any], settings: Settings, valor: str
+) -> None:
+    factories.suppress_hash(
+        run,
+        t8.session_factory,
+        now=clock.now(),
+        contact_type=_tipo_de(valor),
+        valor=valor,
+        pepper=t8_pepper(t8, settings),
+    )
+
+
+@given(
+    parsers.re(
+        r'^o hash de "(?P<valor>[^"]*)" inserido diretamente na lista de supressão '
+        r'com tipo "(?P<tipo>[^"]*)"$'
+    )
+)
+def dado_hash_inserido_na_supressao_com_tipo(
+    t8: T8State,
+    clock: FrozenClock,
+    run: Callable[..., Any],
+    settings: Settings,
+    valor: str,
+    tipo: str,
+) -> None:
+    factories.suppress_hash(
+        run,
+        t8.session_factory,
+        now=clock.now(),
+        contact_type=ContactType(tipo),
+        valor=valor,
+        pepper=t8_pepper(t8, settings),
+    )
+
+
+@when(parsers.re(r'^o cliente autenticado exporta "(?P<kind>[^"]*)"$'))
+def quando_cliente_exporta(
+    t8: T8State, deps: Deps, settings: Settings, run: Callable[..., Any], kind: str
+) -> None:
+    _exporta(t8, deps, settings, run, {"kind": kind})
+
+
+@when(
+    parsers.re(
+        r'^o cliente autenticado exporta "(?P<kind>[^"]*)" com origins '
+        r"(?P<origins>\[[^\]]*\]|<ausente>)$"
+    )
+)
+def quando_cliente_exporta_com_origins(
+    t8: T8State,
+    deps: Deps,
+    settings: Settings,
+    run: Callable[..., Any],
+    kind: str,
+    origins: str,
+) -> None:
+    corpo: dict[str, Any] = {"kind": kind}
+    if origins != "<ausente>":
+        corpo["origins"] = json.loads(origins)
+    _exporta(t8, deps, settings, run, corpo)
+
+
+@when(
+    parsers.re(
+        r'^o cliente autenticado exporta "(?P<kind>[^"]*)" com include_personal '
+        r"(?P<valor>true|false|<ausente>)$"
+    )
+)
+def quando_cliente_exporta_com_include_personal(
+    t8: T8State,
+    deps: Deps,
+    settings: Settings,
+    run: Callable[..., Any],
+    kind: str,
+    valor: str,
+) -> None:
+    corpo: dict[str, Any] = {"kind": kind}
+    if valor != "<ausente>":
+        corpo["include_personal"] = valor == "true"
+    _exporta(t8, deps, settings, run, corpo)
+
+
+@given(parsers.re(r'^o cliente autenticado exportou "(?P<kind>[^"]*)"$'))
+def dado_cliente_exportou(
+    t8: T8State, deps: Deps, settings: Settings, run: Callable[..., Any], kind: str
+) -> None:
+    _exporta(t8, deps, settings, run, {"kind": kind})
+
+
+@then(parsers.re(r"^o CSV tem (?P<n>\d+) linhas? de dados$"))
+def entao_csv_tem_linhas(t8: T8State, n: str) -> None:
+    _, linhas = _csv(t8)
+    assert len(linhas) == int(n)
+
+
+@then(parsers.re(r'^o valor (?P<literal>".*") não aparece no CSV$'))
+def entao_valor_nao_aparece_no_csv(t8: T8State, literal: str) -> None:
+    valor = _http.decode_literal(literal)
+    assert valor is not None
+    assert valor not in _corpo_csv(t8)
+
+
+@then(
+    parsers.re(
+        r'^o CSV tem a linha da empresa "(?P<nome>[^"]*)" '
+        r'com valor (?P<literal>".*") e origem "(?P<origem>[^"]*)"$'
+    )
+)
+def entao_csv_tem_linha_da_empresa(t8: T8State, nome: str, literal: str, origem: str) -> None:
+    cabecalho, linhas = _csv(t8)
+    valor = _http.decode_literal(literal)
+    assert valor is not None
+    cnpj = _empresa(t8, nome).cnpj
+    i_cnpj = cabecalho.index("cnpj")
+    i_valor = cabecalho.index("valor")
+    i_origin = cabecalho.index("origin")
+    # R18: a célula de valor pode vir com o apóstrofo de neutralização; a linha é a mesma
+    assert any(
+        linha[i_cnpj] == cnpj
+        and linha[i_valor].removeprefix("'") == valor
+        and linha[i_origin] == origem
+        for linha in linhas
+    )
