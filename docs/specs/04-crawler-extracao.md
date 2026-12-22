@@ -1,7 +1,8 @@
 # 04 — Crawler e extração (T4)
 
 > Dono: T4. Lê: README §2, §4, §5, §6.5, §9, §14, §15 e §18; `00-fase0-contratos.md`.
-> Status: rascunho
+> Status: aprovada (dono, 2026-12-22) — com as decisões da auditoria docs/auditorias/2026-12-22-specs-03-04-06.md
+> Alinhada ao ADR-0008 em 2026-12-22: contatos `REGISTRY`/`IMPORT` da empresa vêm da T1; nenhuma regra muda
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21
 > Alinhada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21: R24 passa a marcar em vez de descartar; R25 passa a desofuscar. Onde esta spec e um texto anterior divergirem sobre isso, vale o ADR-0005.
 > Alinhada ao ADR-0007 (resolução de P1 a P9) em 2026-12-21: `add_evidence(session, data, *, now)` e `content_hash` com separador `\x1f` (seção 4 e R33); a T4 remove `\x00` e `\x1f` do trecho e da URL antes de gravar a evidência. Todo trecho alterado leva a marca `(ADR-0007)`.
@@ -113,7 +114,7 @@ Todos os nomes, caminhos de importação e assinaturas abaixo são os da spec 00
 | `get_logger`, `mask` | `from app.core.logging import get_logger, mask` | Log estruturado; mascarar qualquer valor de contato |
 | `registrable_domain`, `normalize_email`, `normalize_phone_br` | `from app.core.normalize import registrable_domain, normalize_email, normalize_phone_br` | PSL embutida. Os normalizadores devolvem o valor normalizado ou **`None`** (não levantam); sem rede. São os mesmos da T1, T6 e T8, porque `value_hash` depende deles |
 | Repositório de domínios | `from app.repositories import domains as domains_repo` | Funções de módulo, primeiro parâmetro `session`: `mark_crawled(session, domain_id, *, now)`, `mark_needs_js(session, domain_id)`. Não há `claim_crawl`/`complete_crawl`/`release_crawl` nem coluna de posse (ADR-0003, D09) |
-| Repositório de evidências | `from app.repositories import evidence as evidence_repo`; `from app.repositories.types import EvidenceCreate` | (ADR-0007) `add_evidence(session, data: EvidenceCreate, *, now: datetime) -> UUID`; `now` é o relógio de quem chama (`deps.clock.now()`). Calcula `content_hash = sha256_hex(f"{kind}\x1f{source_url}\x1f{excerpt}")` (separador `\x1f`, spec 00 §5.6) e deduplica. Recusa com `ValueError` (mensagem fixa, sem o valor) `captured_at > now` e `\x00` ou `\x1f` no trecho ou na URL |
+| Repositório de evidências | `from app.repositories import evidence as evidence_repo`; `from app.repositories.types import EvidenceCreate` | (ADR-0007) `add_evidence(session, data: EvidenceCreate, *, now: datetime) -> UUID`; `now` é o relógio de quem chama (`deps.clock.now()`). Calcula `content_hash = sha256_hex(f"{kind}\x1f{source_url}\x1f{excerpt}")` (separador `\x1f`, spec 00 §5.6) e deduplica. Recusa com `ValueError` (mensagem fixa, sem o valor) `captured_at > now`, `\x00` ou `\x1f` no trecho ou na URL, trecho acima de 300 caracteres (`EVIDENCE_EXCERPT_MAX_CHARS`) e `source_url` acima de 2.048 caracteres (auditoria 2026-12-22, M4-4). A T4 nunca chega a esses dois limites: o trecho tem no máximo 160 caracteres (R27) e a URL de página no máximo 300 (R19, D4-3) |
 | Repositório de contatos | `from app.repositories import contacts as contacts_repo`; `from app.repositories.types import ContactUpsert` | `upsert_contact(session, data: ContactUpsert, *, pepper: bytes, now) -> UUID \| None`; `None` = valor suprimido (segunda barreira, não gravou). `ContactUpsert` leva `looks_personal: bool` e `deobfuscated: bool` (ADR-0005), gravados nas colunas de mesmo nome de `contacts`. `ContactOrigin` tem `IMPORT`, `SITE` e `REGISTRY`; a T4 só grava `SITE` |
 | Modelos ORM (só leitura) | `from app.repositories.models import DomainRow, CompanyDomainRow, ContactRow, EvidenceRow` | Leituras próprias em `app/services/crawling/queries.py` (`select`); nenhuma escrita fora de `app/repositories/` |
 | Fakes | `from app.providers.fakes import FakePageFetcher, FakeDnsResolver, FakeContactClassifier, FakeSuppressionChecker, FakeRateLimits`; `from app.core.clock import FrozenClock` | Testes. `FrozenClock.sleep` avança o tempo sem esperar e registra em `slept` |
@@ -361,7 +362,7 @@ As condições (c) e (e) são explícitas de propósito: no CPython, `64:ff9b::7
 
 `IpPolicy.choose(addresses)`: se **qualquer** endereço da resposta for barrado, ou a lista for vazia, devolve `None` e o nome inteiro é barrado (`ADDRESS_BLOCKED`), sem tentar os demais. Com todos permitidos, escolhe o primeiro IPv4; sem IPv4, o primeiro IPv6.
 
-`allow_documentation_ranges=True` existe só para os testes poderem usar endereços fictícios (`203.0.113.0/24`, `198.51.100.0/24`, `192.0.2.0/24`, `2001:db8::/32`) como "públicos": remove apenas essas quatro faixas da condição (d)/(e). O padrão é `False`; `app/wiring.py` constrói `IpPolicy()` sem argumento; não há variável de ambiente para isso. Um cenário fixa que a política de produção barra essas faixas.
+`allow_documentation_ranges=True` existe só para os testes poderem usar endereços fictícios (`203.0.113.0/24`, `198.51.100.0/24`, `192.0.2.0/24`, `2001:db8::/32`) como "públicos": remove apenas essas quatro faixas da condição (d)/(e). O padrão é `False`; `build_page_fetcher` não passa `ip_policy` (o `SafeHttpFetcher` usa `IpPolicy()`); `app/wiring.py` só chama a fábrica; não há variável de ambiente para isso. Um cenário fixa que a política de produção barra essas faixas.
 
 **R5 — Fixação do IP validado (contra DNS rebinding).** A conexão vai para o IP escolhido em R4, e não para o nome. O mecanismo é o documentado pelo HTTPX em *Advanced → Extensions → `sni_hostname`* (consultado via Context7, biblioteca `/encode/httpx`):
 
@@ -395,7 +396,7 @@ Obrigações adicionais:
 - O corpo é lido com `response.aiter_raw(READ_CHUNK_BYTES)`; nunca `response.text`, `response.content` nem `aread()`.
 - A requisição envia `Accept-Encoding: gzip`. `Content-Encoding` ausente ou `identity`: bytes brutos. `gzip`, `x-gzip` ou `deflate`: descompressão incremental com `zlib.decompressobj(wbits=47)` e `decompress(chunk, max_length)`, de modo que nunca se materialize mais que o limite. Qualquer outro (`br`, `zstd`, codificações empilhadas): `ENCODING_NOT_ALLOWED`. Erro de `zlib`: `PROTOCOL_ERROR`.
 - O limite `CRAWL_MAX_RESPONSE_BYTES` vale para os bytes **já descomprimidos**. Corpo com exatamente o limite é aceito; um byte a mais gera `RESPONSE_TOO_LARGE`, a leitura para e a resposta é fechada. Não há truncamento: página acima do limite é descartada.
-- Prazo total de `CRAWL_TIMEOUT_SECONDS` para a chamada inteira de `fetch` (DNS, todos os saltos e leitura do corpo), medido pela diferença de `clock.monotonic()` em relação ao início da chamada, conferida a cada bloco e a cada salto (com `FrozenClock`, `monotonic()` avança junto com `advance` e `sleep`, e o teste não espera de verdade), com `asyncio.timeout` como segunda barreira. Além disso `httpx.Timeout(CRAWL_TIMEOUT_SECONDS)` em cada operação. Estouro: `TIMEOUT` (retentável).
+- Prazo total de `CRAWL_TIMEOUT_SECONDS` para o **trabalho de rede** de uma chamada de `fetch`: resolução DNS, conexão, envio e leitura do corpo, somados em todos os saltos e na busca do `robots.txt`. **Não contam no prazo** (decisão D4-2, 2026-12-22): a espera para entrar em `rate_limits.host(host)` (R11) e a pausa de R14 (`clock.sleep`). Como medir: o fetcher mantém um acumulador `elapsed`; em volta de cada trecho de rede (a chamada `dns.resolve_host`; e, por requisição, do `client.send` até o fim da leitura do corpo) lê `clock.monotonic()` antes e depois e soma a diferença; a espera do semáforo e o `clock.sleep` de R14 ficam **fora** desses trechos. `elapsed` é conferido a cada bloco lido e antes de cada salto; `elapsed > CRAWL_TIMEOUT_SECONDS` → `TIMEOUT`. Com `FrozenClock`, `monotonic()` avança com `advance` e `sleep`: o `sleep` de R14 avança o relógio mas não entra no acumulador, e o teste simula lentidão de rede com `advance` dentro do transporte simulado. Segunda barreira: `asyncio.timeout(CRAWL_TIMEOUT_SECONDS - elapsed)` em volta de **cada trecho de rede** (nunca em volta da chamada inteira, que incluiria pausa e espera). Além disso `httpx.Timeout(CRAWL_TIMEOUT_SECONDS)` em cada operação. Estouro: `TIMEOUT` (retentável). Exemplo que passa a funcionar: `Crawl-delay: 10` com um redirecionamento no mesmo host são três pausas de 10 s (robots, página, salto) e nenhuma conta no prazo.
 - Decodificação: charset do `Content-Type`; sem ele, `<meta charset>` nos primeiros 2 048 bytes; sem ele, UTF-8. Charset desconhecido cai em UTF-8. Sempre `errors="replace"`: bytes inválidos nunca levantam exceção.
 
 **R8 — MIME.** O tipo é a parte de `Content-Type` antes de `;`, sem espaços, em minúsculas. Em `fetch`: só `text/html` e `application/xhtml+xml`. Outro tipo ou cabeçalho ausente: `MIME_NOT_ALLOWED`, sem ler o corpo. Não há detecção de tipo pelo conteúdo.
@@ -418,7 +419,7 @@ Tabela normativa `FETCH_STATUS_BY_CODE` e `code_is_retryable` (única fonte; a T
 | `MIME_NOT_ALLOWED`, `ENCODING_NOT_ALLOWED` | `UNSUPPORTED_MIME` | não |
 | `HTTP_STATUS` | `HTTP_ERROR` | sim se `http_status` ∈ `RETRYABLE_HTTP_STATUSES`; senão não |
 
-Consequência aceita: quem só vê o `FetchStatus` trata `NETWORK_ERROR` e `TIMEOUT` como temporários (é o que faz `app.domain.fetching.is_retryable` da spec 00) e por isso repete, até o limite de tentativas do worker, um `DNS_NOT_FOUND` ou `TLS_ERROR` que o código interno sabe ser definitivo. O custo é de no máximo duas tentativas a mais, sem requisição HTTP no primeiro caso.
+Consequência aceita: quem só vê o `FetchStatus` trata `NETWORK_ERROR` e `TIMEOUT` como temporários (é o que faz `app.domain.fetching.is_retryable` da spec 00) e por isso repete, até o limite de tentativas do worker, um `DNS_NOT_FOUND` ou `TLS_ERROR` que o código interno sabe ser definitivo. O custo é de no máximo duas tentativas a mais, sem requisição HTTP no primeiro caso. **Uma falha "temporária" que nunca passa não corta a cadeia da empresa** (decisão D4-1, 2026-12-22): na última tentativa do item o handler de `CONTACTS` desiste do domínio sem levantar e a empresa segue para `VALIDATE_FREE` (R34). Sem essa regra, um domínio sem registro A (`DNS_NOT_FOUND`), com certificado inválido (`TLS_ERROR`) ou sem servidor web (`CONNECT_ERROR`) deixaria o item `FAILED` e os contatos `IMPORT`/`REGISTRY` da empresa sem validação, porque o worker só cria a etapa seguinte quando o handler devolve `StepResult`.
 
 `ROBOTS_UNAVAILABLE` sai como `TIMEOUT` de propósito: `FetchStatus` não tem um estado para "política de robots indisponível agora", e `TIMEOUT` é o estado temporário que **não** dispara a troca de `https` para `http` no crawler (R19). Se saísse como `NETWORK_ERROR`, um `robots.txt` respondendo 429 faria o crawler tentar a origem `http` e bater de novo no site que pediu para esperar.
 
@@ -499,12 +500,16 @@ O crawler decide só pelos campos de `FetchedPage` (`status`, `http_status`, `re
 | `BLOCKED_ROBOTS` | `ROBOTS_DISALLOWED`, sem páginas |
 | Definitivo: `BLOCKED_SSRF`, `TOO_LARGE`, `UNSUPPORTED_MIME`, `TOO_MANY_REDIRECTS`, `HTTP_ERROR` com `http_status` fora de `RETRYABLE_HTTP_STATUSES`, ou home que termina fora do site (R16) | `HOME_UNAVAILABLE`, sem páginas |
 | Temporário: `TIMEOUT`, `NETWORK_ERROR` (depois da tentativa em `http`), `HTTP_ERROR` com `http_status` em `RETRYABLE_HTTP_STATUSES` | `TEMPORARY_FAILURE`, com o `retry_after_seconds` da página quando houver |
+| Home com `status == OK` cuja `final_url`, sem query e sem fragmento, tem mais de `MAX_URL_LENGTH` (300) caracteres (D4-3, 2026-12-22) | `HOME_UNAVAILABLE`, sem páginas, `pages_failed += 1`; nenhuma extração |
+| Página secundária com `status == OK` cuja `final_url`, sem query e sem fragmento, tem mais de `MAX_URL_LENGTH` caracteres (D4-3) | Página descartada **sem extração**, `pages_failed += 1`, crawl continua. Não soma `pages_fetched` |
 | Página secundária com `BLOCKED_ROBOTS` | Não foi requisitada, `pages_robots_blocked += 1`, crawl continua |
 | Página secundária com qualquer outro estado diferente de `OK` | Página pulada, `pages_failed += 1`, crawl continua |
 | Página secundária com `HTTP_ERROR` e `http_status == 429` | Além de pulada, o crawl **para** de requisitar as restantes (bloqueio é respeitado); o que já foi lido é aproveitado |
 | `ConfigError` (`FETCH_USER_AGENT_NOT_CONFIGURED`) levantado pelo fetcher | O crawler **não captura**: a exceção atravessa o crawler e o handler até o worker, que marca o item `FAILED` com esse código (R34). Não existe mais `CrawlerMisconfigured` |
 
 A separação temporário/definitivo acima **é** `is_retryable(page.status, page.http_status)` de `app.domain.fetching` (spec 00 §5.4.6): o crawler chama essa função e não mantém tabela própria.
+
+**URL final longa (D4-3).** `MAX_URL_LENGTH` vale também para a `final_url` da própria página depois dos redirecionamentos, e não só para os links da home (R15). O teste é feito pelo crawler sobre a URL que iria para `CrawledPage.url` (sem query e sem fragmento), antes de qualquer extração. A URL não é truncada: evidência com URL cortada não leva a lugar nenhum. É isso que garante `ExtractedContact.page_url` ≤ 300 caracteres (seção 5) e que `add_evidence` nunca recuse a URL (limite de 2.048, seção 4).
 
 **R20 — Conteúdo não dirige requisições.** As únicas requisições de um crawl são: `robots.txt` de cada origem do site, a home, as páginas escolhidas por R15 e os redirecionamentos HTTP delas. Nunca são buscados: `script[src]`, `link[href]`, `img`, `iframe`, `frame`, `object`, `embed`, `form[action]`, `meta[http-equiv=refresh]`, `link[rel=canonical|alternate]`, URLs citadas em JSON-LD, URLs em texto. Nenhum script é executado. Nenhum texto da página é interpretado como instrução.
 
@@ -692,7 +697,8 @@ async with deps.rate_limits.exclusive(f"crawl:{domain_id}"):
     #    os contatos (R33), mark_needs_js (se for o caso) e, por último,
     #    domains_repo.mark_crawled(session, domain_id, now=deps.clock.now()).
     # 4. Resultado TEMPORARY_FAILURE, ou qualquer exceção (inclusive cancelamento):
-    #    nada é gravado e mark_crawled NÃO é chamado.
+    #    nada é gravado e mark_crawled NÃO é chamado. Vale também na última tentativa
+    #    do item, quando o handler desiste sem levantar (R34, D4-1).
 ```
 
 - `mark_crawled` só é chamado **depois** de o crawl terminar, na mesma transação dos contatos. Worker que morre, é cancelado ou estoura o tempo no meio do crawl não deixa o domínio marcado: `crawled_at` fica como estava e a próxima execução refaz o crawl. Não há nada a "liberar".
@@ -712,7 +718,7 @@ async with deps.rate_limits.exclusive(f"crawl:{domain_id}"):
 - contato já existente para `(domain_id, type, normalized_value)`: a mesma chamada a `upsert_contact`, **sem** `add_evidence` e com `evidence_id=None` (nenhuma evidência nova é criada). O repositório aplica a regra da spec 00 (R16): `last_seen_at = now`; `department`, `department_confidence` e `rule_id` só são trocados se o atual é `UNKNOWN` ou se a confiança nova é maior; `evidence_id` só é trocado se o atual é nulo; `origin`, `first_seen_at` e `id` nunca mudam. A T4 passa `looks_personal` e `deobfuscated` desta execução também nessa chamada; na linha existente o repositório combina `looks_personal` por OU e `deobfuscated` por E (spec 00), a mesma regra de R21;
 - por último, na mesma transação: `domains_repo.mark_needs_js(session, domain_id)` quando `CrawlResult.needs_js`, e `domains_repo.mark_crawled(session, domain_id, now=now)` (R30);
 - contato que existia e não foi visto de novo **não** é apagado;
-- contato da empresa com o mesmo valor, importado (`origin=IMPORT`) ou vindo do cadastro da Receita (`origin=REGISTRY`, ADR-0005), ambos com `company_id` preenchido, não é tocado: são linhas distintas por construção (README §9). A T4 só lê e grava contatos `SITE` do domínio.
+- contato da empresa com o mesmo valor, importado (`origin=IMPORT`) ou vindo do cadastro da Receita (`origin=REGISTRY`, ADR-0005; gravado pela T1 na importação da lista do RadarLead, ADR-0008), ambos com `company_id` preenchido, não é tocado: são linhas distintas por construção (README §9). A T4 só lê e grava contatos `SITE` do domínio.
 
 **R34 — Resultado da etapa.** O handler devolve `StepResult` só com `DONE` ou `SKIPPED`, e **sempre** com `next_step=Step.VALIDATE_FREE` (spec 00 §5.5: `CONTACTS`, qualquer estado gravado → `VALIDATE_FREE`; `SKIPPED` também propõe a etapa seguinte, H2). Nova tentativa e falha definitiva são sinalizadas com as exceções de `app.core.errors`, que o worker (T7) traduz em `job_items`. O handler não cria `job_items`, não muda `jobs.status`, não faz retry nem `sleep` e não incrementa `jobs.counters` direto (H5).
 
@@ -722,11 +728,22 @@ async with deps.rate_limits.exclusive(f"crawl:{domain_id}"):
 | Todos os domínios confirmados são compartilhados (`is_shared`) | `StepResult(SKIPPED, next_step=VALIDATE_FREE)` | motivo `SHARED_DOMAIN` |
 | Todos os domínios elegíveis estavam dentro da validade na releitura de R30 (inclusive o que outra execução acabou de percorrer) | `StepResult(SKIPPED, next_step=VALIDATE_FREE)` | motivo `DOMAIN_FRESH` |
 | Ao menos um domínio foi percorrido e todos os percorridos terminaram em `CRAWLED`, `ROBOTS_DISALLOWED` ou `HOME_UNAVAILABLE` | `StepResult(DONE, next_step=VALIDATE_FREE)` | — |
-| Algum domínio terminou `TEMPORARY_FAILURE` | Os demais domínios são percorridos e gravados normalmente (H3: trabalho parcial fica); o que falhou não recebe `mark_crawled`; depois `raise RetryableError("", error_code="CRAWL_TEMPORARY_FAILURE", retry_after_seconds=<maior valor informado, ou None>)` | `CRAWL_TEMPORARY_FAILURE` |
+| Algum domínio terminou `TEMPORARY_FAILURE` e `ctx.attempt < JOB_ITEM_MAX_ATTEMPTS` | Os demais domínios são percorridos e gravados normalmente (H3: trabalho parcial fica); o que falhou não recebe `mark_crawled`; depois `raise RetryableError("", error_code="CRAWL_TEMPORARY_FAILURE", retry_after_seconds=<maior valor informado, ou None>)` | `CRAWL_TEMPORARY_FAILURE` |
+| Algum domínio terminou `TEMPORARY_FAILURE` e `ctx.attempt >= JOB_ITEM_MAX_ATTEMPTS` (última tentativa; D4-1, 2026-12-22) | Os demais domínios são percorridos e gravados normalmente; o que falhou não recebe `mark_crawled` e nada dele é gravado; o handler **não levanta**: loga uma linha `event="crawl.gave_up"` por domínio desistido e devolve `StepResult(DONE, next_step=VALIDATE_FREE)` com os contadores dos domínios gravados | — (item `DONE`; motivo só no log) |
 | `CRAWLER_USER_AGENT` vazio ou inválido | O `ConfigError` do fetcher (R9) propaga sem ser capturado; nada é gravado para aquele domínio | `FETCH_USER_AGENT_NOT_CONFIGURED` (item `FAILED`, sem nova tentativa) |
 | Exceção inesperada | Propagada ao worker (`UNEXPECTED`); o domínio em curso não recebe `mark_crawled` | — |
 
 Como `StepResult` não tem campo de motivo e o catálogo de contadores da spec 00 é fechado (§5.3.1), o motivo do `SKIPPED` vai **só no log**: uma linha `event="crawl.skipped"` com `reason` igual a `NO_CONFIRMED_DOMAIN`, `SHARED_DOMAIN` ou `DOMAIN_FRESH`, mais `job_id` e `company_id`. É isso que os cenários chamam de "termina SKIPPED pelo motivo X".
+
+**Desistência na última tentativa (D4-1, 2026-12-22).** `JOB_ITEM_MAX_ATTEMPTS` vem de `app.domain.constants` (3); `ctx.attempt` começa em 1 (o worker soma 1 ao reservar o item), então a terceira execução é a última. Nela, um domínio que termina `TEMPORARY_FAILURE` não derruba a etapa:
+
+- a linha de log é `event="crawl.gave_up"`, nível `WARNING`, com `job_id`, `company_id`, `domain_id`, `attempt` e `retry_after_seconds` (ou nulo); nenhuma URL, caminho ou valor de contato;
+- `mark_crawled` **não** é chamado: `crawled_at` fica como estava e o próximo job que passar por esse domínio tenta de novo (diferente de `HOME_UNAVAILABLE`, que grava `crawled_at` e espera a validade);
+- o resultado é `DONE` mesmo que nenhum domínio tenha sido gravado; `crawl.domains` conta só os que receberam `mark_crawled` (pode ser 0);
+- a regra vale só para `TEMPORARY_FAILURE` devolvido pelo crawler. Exceção inesperada, `ConfigError` e cancelamento continuam propagando em qualquer tentativa;
+- não há contador novo (catálogo fechado): a medição no piloto é pela contagem de linhas `crawl.gave_up`.
+
+Alternativa recusada: estado definitivo em `FetchStatus`/`is_retryable` para DNS inexistente e erro de TLS (mudaria `app/domain/`).
 
 **Tempo da etapa (limitação aceita; verificação V13, seção 14).** Os domínios elegíveis são percorridos em sequência dentro de **uma** execução, e o worker corta a etapa em `STEP_TIMEOUT_SECONDS` (330 s; spec 00 §5.4.10: `WORKER_STEP_TIMEOUT`, falha temporária, soma `worker.timeouts`). No pior caso, `MAX_DOMAINS_PER_COMPANY` (3) × 270 s (pior crawl de um domínio) = 810 s, mais que 330 s: a etapa pode ser cortada no meio. A T4 **não** cria limite de tempo próprio nem reduz o número de domínios; o que garante a correção é:
 
@@ -736,7 +753,7 @@ Como `StepResult` não tem campo de motivo e o catálogo de contadores da spec 0
 
 Para medir no piloto (não há chave no catálogo; nada de contador novo): o handler mede com `deps.clock.monotonic()` e loga (a) em cada `crawl.summary` (R35), os campos `elapsed_ms` (duração daquele domínio), `domain_index` (1, 2 ou 3) e `domains_eligible`; (b) ao ser cancelado (`asyncio.CancelledError`, que é como o corte do worker chega), **uma** linha `event="crawl.interrupted"` com `job_id`, `company_id`, `domain_id` (o domínio em curso), `domains_done`, `domains_eligible` e `elapsed_ms` (desde o início da etapa), e **relança** a mesma exceção sem gravar nada. Nenhum valor de contato, URL ou caminho nessas linhas.
 
-Domínios elegíveis: vínculos da empresa com `status = CONFIRMED` (herdados inclusive), de qualquer `kind`, cujo domínio não esteja marcado `is_shared`; ordenados por `fqdn`; no máximo `MAX_DOMAINS_PER_COMPANY`. `ROBOTS_DISALLOWED` e `HOME_UNAVAILABLE` gravam `crawled_at` com `mark_crawled` (não se insiste antes da validade) e **não** são falha da etapa: a cadeia da empresa segue para `VALIDATE_FREE` com os contatos importados. A leitura dos domínios elegíveis é um `select` próprio em `queries.py` sobre `CompanyDomainRow` e `DomainRow`. A etapa nunca chama provedor pago, nunca cria linha em `provider_usage` e não usa `deps.budget`.
+Domínios elegíveis: vínculos da empresa com `status = CONFIRMED` (herdados inclusive), de qualquer `kind`, cujo domínio não esteja marcado `is_shared`; ordenados por `fqdn`; no máximo `MAX_DOMAINS_PER_COMPANY`. `ROBOTS_DISALLOWED` e `HOME_UNAVAILABLE` gravam `crawled_at` com `mark_crawled` (não se insiste antes da validade) e **não** são falha da etapa: a cadeia da empresa segue para `VALIDATE_FREE` com os contatos importados. O mesmo vale para o domínio que falha de forma temporária até a última tentativa (D4-1, acima), só que sem `crawled_at`. A leitura dos domínios elegíveis é um `select` próprio em `queries.py` sobre `CompanyDomainRow` e `DomainRow`. A etapa nunca chama provedor pago, nunca cria linha em `provider_usage` e não usa `deps.budget`.
 
 **R35 — Contadores.** Devolvidos em `StepResult.counters`. O catálogo da spec 00 é **fechado** (§5.3.1 e §10; ADR-0003, D13): chave fora dele faz `StepResult(...)` levantar. A T4 usa exatamente as dez chaves abaixo, com a definição do catálogo; não existe prefixo `t4.` nem chave em maiúsculas. **ADR-0005 (já na spec 00 §10):** saíram `contacts.personal_discarded` e `contacts.obfuscated_skipped`; entraram `contacts.personal` e `contacts.deobfuscated`. Todos inteiros não negativos; chave com valor 0 pode ser omitida.
 
@@ -745,8 +762,8 @@ Domínios elegíveis: vínculos da empresa com `status = CONFIRMED` (herdados in
 | `crawl.domains` | handler | domínios rastreados nesta execução (os que receberam `mark_crawled`: `CRAWLED`, `ROBOTS_DISALLOWED` e `HOME_UNAVAILABLE`) |
 | `crawl.needs_js` | handler | uma vez por chamada de `mark_needs_js` |
 | `crawl.robots_blocked` | `CrawlResult.counters["pages_robots_blocked"]` | **páginas** (home inclusive) que voltaram `BLOCKED_ROBOTS`. Com `robots.txt` que proíbe tudo, vale 1 (a home) |
-| `crawl.pages` | `CrawlResult.counters["pages_fetched"]` | páginas com `status == OK` |
-| `crawl.fetch_errors` | `CrawlResult.counters["pages_failed"]` | páginas com outro `FetchStatus` de falha (inclui timeout e 429) |
+| `crawl.pages` | `CrawlResult.counters["pages_fetched"]` | páginas com `status == OK` aproveitadas (não entram as descartadas por URL final longa, R19) |
+| `crawl.fetch_errors` | `CrawlResult.counters["pages_failed"]` | páginas com outro `FetchStatus` de falha (inclui timeout e 429) e páginas descartadas por URL final acima de `MAX_URL_LENGTH` (R19, D4-3) |
 | `contacts.found` | handler | contatos gravados: `upsert_contact` devolveu id (novo ou já existente) |
 | `contacts.department.<departamento em minúsculas>` | handler | um por contato gravado, com o departamento devolvido pelo classificador nesta execução (`contacts.department.unknown`, `contacts.department.sales`…). A soma das doze chaves é igual a `contacts.found` |
 | `contacts.personal` | handler | um por contato **gravado** (`upsert_contact` devolveu id) com `looks_personal = true` (R24); e-mail ou telefone |
@@ -762,6 +779,8 @@ Quatro arquivos em `tests/acceptance/t4/`, reproduzidos por inteiro. São contra
 Mudanças nos `.feature` feitas no alinhamento de 2026-12-21, a aprovar pelo dono junto com o restante (auditoria A25): fontes `PAGE_TEXT`/`STRUCTURED_DATA`; chaves de contador do catálogo; `CRAWLER_USER_AGENT` vazio como erro de configuração; `robots.txt` indisponível como `TEMPORARY_FAILURE` no crawler; `Crawl-delay` acima do teto contado como páginas bloqueadas; próxima etapa proposta. **Cenários novos** (marcados com o comentário `# novo em 2026-12-21`): o mapeamento para `FetchStatus` em `fetcher_seguro.feature` (R10) e o crawl interrompido que não marca o domínio em `etapa_contacts.feature` (R30, D09). **Rodada do ADR-0004** (marcado com `# novo 2026-12-21`, também a aprovar): "etapa interrompida no segundo domínio mantém o primeiro e a nova tentativa continua de onde parou" em `etapa_contacts.feature` (R34, verificação V13).
 
 **Rodada do ADR-0005** (cenários novos ou alterados, marcados com `# novo 2026-12-21 ADR-0005`, a aprovar pelo dono). Em `extracao_contatos.feature`: descrição da funcionalidade; **removidos** "e-mail com cara de pessoa física é contado e não extraído", "contato dentro de um nó Person do JSON-LD não é extraído", "endereço deliberadamente ofuscado não é desfeito" e "proteções de e-mail por script, atributo ou CSS não são revertidas"; **no lugar**: "e-mail com cara de pessoa física é extraído com a marca looks_personal", "e-mail institucional é extraído sem a marca looks_personal" (alterado), "contato dentro de um nó Person do JSON-LD é extraído com a marca looks_personal", "endereço ofuscado em texto é desofuscado e marcado", "proteção de e-mail da Cloudflare é decodificada localmente", "proteção da Cloudflare que não decodifica para um e-mail é só contada", "página com proteções mistas rende só o que é decodificável sem imagem, CSS ou script", "endereço que também aparece legível na página não leva a marca deobfuscated", "o trecho de evidência de um endereço desofuscado mostra o texto como o visitante o vê" e "endereço ofuscado em elemento oculto continua ignorado". Em `etapa_contacts.feature`: **removido** "e-mail com cara de pessoa física não chega ao banco"; **no lugar**: "e-mail com cara de pessoa física é classificado e gravado com a marca looks_personal", "e-mail com cara de pessoa física que está suprimido não é gravado" e "endereço desofuscado é gravado com a marca deobfuscated e sem nenhuma requisição extra". Continuam como estavam os cenários de supressão (R31), de redação do trecho com CPF (R27), de máscara em log (R12), de `robots.txt` e de SSRF.
+
+**Rodada da auditoria de 2026-12-22** (quatro cenários **novos**, marcados com `# novo 2026-12-22 (auditoria, D4-x)`; nenhum cenário existente muda). Em `fetcher_seguro.feature`: "a pausa entre requisições ao mesmo host não conta no prazo de 15 segundos" (R7, R14; D4-2). Em `robots_e_crawl.feature`: "página cuja URL final passa de 300 caracteres é descartada sem extração" (R19; D4-3). Em `etapa_contacts.feature`: "falha temporária na última tentativa não interrompe a cadeia da empresa" e "domínio confirmado que não resolve no DNS desiste na última tentativa e a empresa segue" (R34; D4-1). **Atenção:** os quatro `.feature` da T4 já existem em `tests/acceptance/t4/` e são contrato; estes cenários estão só nesta spec. Quem os inclui nos arquivos é o dono (ou o planejador com aprovação dele); o implementador **não** edita `.feature` e, enquanto a inclusão não acontecer, cobre D4-1, D4-2 e D4-3 pelos testes unitários da seção 8. Steps novos: `a etapa CONTACTS roda para a empresa "{nome}" na tentativa {n}` (igual ao step da Fase 0, com `StepContext.attempt = n`; sem o sufixo vale `attempt = 1`); `o log registra o evento "{evento}"` (ao menos uma linha de `log_lines` com esse `event`); `o relógio falso registrou pelo menos {n} segundos de pausa` (`sum(clock.slept) >= n`); `o resultado do crawl conta {n} página com falha` (`CrawlResult.counters["pages_failed"] == n`); `nenhuma página do resultado tem URL com mais de 300 caracteres` (todo `CrawledPage.url`). Fixture nova: `tests/fixtures/t4/robots/crawl_delay_10.txt` (`User-agent: *` e `Crawl-delay: 10`).
 
 Convenções dos steps desta trilha:
 
@@ -1176,6 +1195,17 @@ Funcionalidade: Fetcher seguro contra SSRF
     Então entre o fim de cada requisição a "empresa.example" e o início da seguinte passou pelo menos 1 segundo do relógio falso
     E nenhum sleep real foi executado
 
+  # novo 2026-12-22 (auditoria, D4-2): ainda não está no .feature; aguardando inclusão pelo dono
+  @R7 @R14
+  Cenário: a pausa entre requisições ao mesmo host não conta no prazo de 15 segundos
+    Dado o robots.txt de "empresa.example" é a fixture "robots/crawl_delay_10.txt"
+    E "https://empresa.example/" redireciona para "https://empresa.example/inicio"
+    E o servidor em "203.0.113.10" responde 200 com HTML para o host "empresa.example"
+    Quando o fetcher busca "https://empresa.example/" com o relógio falso
+    Então a busca tem sucesso
+    E o relógio falso registrou pelo menos 20 segundos de pausa
+    E nenhum sleep real foi executado
+
   @R12 @privacidade
   Cenário: corpo, query string e contatos da página não vão para o log nem para o erro
     Dado o servidor em "203.0.113.10" responde 200 com HTML contendo "SENTINELA-CORPO rh@empresa.example" para o host "empresa.example"
@@ -1330,6 +1360,15 @@ Funcionalidade: Crawl educado de um domínio confirmado
     Quando o crawler percorre o domínio "empresa.example"
     Então nenhum contato foi extraído de "outra-empresa.example"
     E o resultado do crawl conta 1 página descartada por sair do site
+
+  # novo 2026-12-22 (auditoria, D4-3): ainda não está no .feature; aguardando inclusão pelo dono
+  @R19
+  Cenário: página cuja URL final passa de 300 caracteres é descartada sem extração
+    Dado "https://empresa.example/contato" redireciona para uma URL de "empresa.example" com caminho de 320 caracteres
+    Quando o crawler percorre o domínio "empresa.example"
+    Então o resultado do crawl é CRAWLED
+    E nenhuma página do resultado tem URL com mais de 300 caracteres
+    E o resultado do crawl conta 1 página com falha
 
   @R17
   Cenário: no máximo MAX_PAGES_PER_DOMAIN páginas por domínio
@@ -1777,6 +1816,29 @@ Funcionalidade: Etapa CONTACTS do pipeline
     E o domínio "empresa.example" continua sem crawled_at
     E nenhum contato foi gravado
 
+  # novo 2026-12-22 (auditoria, D4-1): ainda não está no .feature; aguardando inclusão pelo dono
+  @R34 @R30
+  Cenário: falha temporária na última tentativa não interrompe a cadeia da empresa
+    Dado "https://empresa.example/" e "http://empresa.example/" respondem status 503
+    Quando a etapa CONTACTS roda para a empresa "matriz" na tentativa 3
+    Então a etapa termina DONE
+    E a próxima etapa proposta é VALIDATE_FREE
+    E o domínio "empresa.example" continua sem crawled_at
+    E nenhum contato foi gravado
+    E o log registra o evento "crawl.gave_up"
+
+  # novo 2026-12-22 (auditoria, D4-1): ainda não está no .feature; aguardando inclusão pelo dono
+  @R34 @R10
+  Cenário: domínio confirmado que não resolve no DNS desiste na última tentativa e a empresa segue
+    Dado uma empresa ativa "so-email" com vínculo CONFIRMED ao domínio "semsite.example"
+    E o DNS falso responde NXDOMAIN para "semsite.example"
+    Quando a etapa CONTACTS roda para a empresa "so-email" na tentativa 3
+    Então a etapa termina DONE
+    E a próxima etapa proposta é VALIDATE_FREE
+    E o domínio "semsite.example" continua sem crawled_at
+    E nenhuma requisição HTTP foi feita
+    E o log registra o evento "crawl.gave_up"
+
   # novo em 2026-12-21 (ADR-0003 D09): aguardando aprovação do dono
   @R30
   Cenário: crawl interrompido não deixa o domínio marcado
@@ -1991,7 +2053,7 @@ Arquivos em `tests/unit/t4/`. Sem banco, sem rede. Tabelas viram `pytest.mark.pa
 - `fetch_detailed` nunca levanta por falha de rede ou de conteúdo: para cada `FetchCode` há um caso que o produz e confere o `FetchStatus` de `FETCH_STATUS_BY_CODE` e o resultado de `code_is_retryable`; exceção inesperada do `DnsResolver` vira `DNS_ERROR`. `fetch(url)` devolve exatamente `fetch_detailed(url).page`.
 - `FETCH_STATUS_BY_CODE` cobre todos os valores de `FetchCode` (teste percorre o enum) e só usa valores de `FetchStatus` da spec 00.
 - `needs_js` preenchido em sucesso e `False` em falha; `text is None` em toda falha; `http_status` preenchido só quando houve resposta HTTP.
-- Pausa de R14 com `FrozenClock`: 1 s por padrão; `Crawl-delay: 5` → 5 s; `Crawl-delay: 60` → 10 s (teto) e, nesse caso, caminho diferente de `/` → `ROBOTS_DELAY_EXCEEDED` sem requisição; primeira requisição a um host não espera. O prazo total de R7 é medido por `clock.monotonic()`.
+- Pausa de R14 com `FrozenClock`: 1 s por padrão; `Crawl-delay: 5` → 5 s; `Crawl-delay: 60` → 10 s (teto) e, nesse caso, caminho diferente de `/` → `ROBOTS_DELAY_EXCEEDED` sem requisição; primeira requisição a um host não espera. O prazo total de R7 é medido por `clock.monotonic()` e **só soma tempo de rede** (D4-2): com `Crawl-delay: 10` e um redirecionamento no mesmo host (três requisições, duas pausas de 10 s no `FrozenClock`) → sucesso, `sum(clock.slept) >= 20`; transporte simulado que avança o relógio 8 s em cada uma de duas requisições (16 s de rede, sem pausa relevante) → `TIMEOUT`; transporte que avança 7 s em cada uma de duas requisições com 10 s de pausa entre elas (14 s de rede, 24 s de relógio) → sucesso; espera longa para entrar em `rate_limits.host` (fake que avança o relógio 30 s ao adquirir) → sucesso.
 - `Retry-After`: `"120"` → 120.0; data HTTP futura → diferença em segundos pelo `Clock`; `"abc"` → `None`; `"999999"` → 3 600.
 - Mapeamento de exceções HTTPX → `FetchCode` e retentabilidade.
 - `repr(FetchOutcome)` de uma falha não contém caminho, query nem corpo.
@@ -2044,9 +2106,9 @@ Os dois vetores fixos de `decode_cfemail` foram calculados à mão nesta spec. S
 
 **`test_extractor.py` (R21, R24, R25)**: combinação de marcas por valor (`looks_personal` = OU, `deobfuscated` = E); e-mail desofuscado com cara de pessoa física (`joao.silva [at] empresa [dot] example`) sai com as duas marcas; todo `SiteContact` de telefone fora de nó `Person` tem `looks_personal` falso; todo telefone tem `deobfuscated` falso.
 
-**`test_crawler.py` (R15–R20)**, com o `FakePageFetcher` da Fase 0 devolvendo `FetchedPage` prontos (o crawler só conhece o protocolo `PageFetcher`): cada linha da tabela de R19, por `FetchStatus`; troca para `http` só em `NETWORK_ERROR` na home `https`, nunca em `TIMEOUT`; `HTTP_ERROR` com `http_status` 429 em página secundária interrompe; `BLOCKED_ROBOTS` em página secundária só conta em `pages_robots_blocked`; `ConfigError` levantado pelo fetcher atravessa o crawler sem ser capturado; `needs_js` do resultado vem de `FetchedPage.needs_js` da home; limite de páginas; texto das páginas não aparece em `repr(CrawlResult)`.
+**`test_crawler.py` (R15–R20)**, com o `FakePageFetcher` da Fase 0 devolvendo `FetchedPage` prontos (o crawler só conhece o protocolo `PageFetcher`): cada linha da tabela de R19, por `FetchStatus`; troca para `http` só em `NETWORK_ERROR` na home `https`, nunca em `TIMEOUT`; `HTTP_ERROR` com `http_status` 429 em página secundária interrompe; `BLOCKED_ROBOTS` em página secundária só conta em `pages_robots_blocked`; `ConfigError` levantado pelo fetcher atravessa o crawler sem ser capturado; `needs_js` do resultado vem de `FetchedPage.needs_js` da home; limite de páginas; texto das páginas não aparece em `repr(CrawlResult)`. URL final longa (R19, D4-3): página secundária `OK` com `final_url` de 301 caracteres (sem query e fragmento) → fora de `CrawlResult.pages`, `pages_failed == 1`, `pages_fetched` não soma, crawl continua; com exatamente 300 → aceita; com 250 de caminho e 100 de query → aceita (a query não conta); home `OK` com `final_url` de 301 → `HOME_UNAVAILABLE`, sem páginas.
 
-**`test_handler.py` (R30–R35)**, com fakes dos repositórios: cada linha da tabela de R34 (inclusive `RetryableError(error_code="CRAWL_TEMPORARY_FAILURE")` com `retry_after_seconds`, e `next_step == VALIDATE_FREE` em `DONE` e em `SKIPPED`); chaves de contador de R35, todas casando `^[a-z0-9_]+(\.[a-z0-9_]+)+$`; supressão antes do classificador (o fake do classificador não é chamado); exceção do classificador; teto de 50 por domínio; o crawl acontece dentro de `rate_limits.exclusive(f"crawl:{domain_id}")` e `crawled_at` é relido depois de obter a exclusão; `mark_crawled` **não** é chamado em falha, em exceção nem em cancelamento, e é chamado na mesma transação dos contatos em sucesso; nenhuma transação aberta durante o crawl (o fake de sessão registra a ordem dos eventos); `upsert_contact` devolvendo `None` conta em `contacts.suppressed` e não deixa evidência. Marcas do ADR-0005: o `ContactUpsert` recebido pelo repositório falso leva `looks_personal` e `deobfuscated` iguais aos do `ExtractedContact`; contato marcado passa pelo verificador de supressão e pelo classificador (o fake registra a chamada); `contacts.personal` e `contacts.deobfuscated` contam só contatos gravados (o suprimido não conta); as chaves `contacts.personal_discarded` e `contacts.obfuscated_skipped` nunca aparecem em `StepResult.counters` (o número de não reconstruídas vai no campo `obfuscated_skipped` de `crawl.summary`); mesmo valor em duas páginas, legível numa e ofuscado na outra → gravado com `deobfuscated` falso. Tempo da etapa (R34, V13), com `FrozenClock`: empresa com 2 domínios e crawl de 40 s cada → duas linhas `crawl.summary` com `elapsed_ms=40000`, `domain_index` 1 e 2, `domains_eligible=2`; cancelamento (`asyncio.CancelledError`) durante o 2º domínio → `mark_crawled` chamado só para o 1º, uma linha `crawl.interrupted` com `domains_done=1` e `domains_eligible=2`, e a exceção é relançada; nova execução → nenhuma chamada ao fetcher para o 1º domínio.
+**`test_handler.py` (R30–R35)**, com fakes dos repositórios: cada linha da tabela de R34 (inclusive `RetryableError(error_code="CRAWL_TEMPORARY_FAILURE")` com `retry_after_seconds`, e `next_step == VALIDATE_FREE` em `DONE` e em `SKIPPED`); chaves de contador de R35, todas casando `^[a-z0-9_]+(\.[a-z0-9_]+)+$`; supressão antes do classificador (o fake do classificador não é chamado); exceção do classificador; teto de 50 por domínio; o crawl acontece dentro de `rate_limits.exclusive(f"crawl:{domain_id}")` e `crawled_at` é relido depois de obter a exclusão; `mark_crawled` **não** é chamado em falha, em exceção nem em cancelamento, e é chamado na mesma transação dos contatos em sucesso; nenhuma transação aberta durante o crawl (o fake de sessão registra a ordem dos eventos); `upsert_contact` devolvendo `None` conta em `contacts.suppressed` e não deixa evidência. Marcas do ADR-0005: o `ContactUpsert` recebido pelo repositório falso leva `looks_personal` e `deobfuscated` iguais aos do `ExtractedContact`; contato marcado passa pelo verificador de supressão e pelo classificador (o fake registra a chamada); `contacts.personal` e `contacts.deobfuscated` contam só contatos gravados (o suprimido não conta); as chaves `contacts.personal_discarded` e `contacts.obfuscated_skipped` nunca aparecem em `StepResult.counters` (o número de não reconstruídas vai no campo `obfuscated_skipped` de `crawl.summary`); mesmo valor em duas páginas, legível numa e ofuscado na outra → gravado com `deobfuscated` falso. Tempo da etapa (R34, V13), com `FrozenClock`: empresa com 2 domínios e crawl de 40 s cada → duas linhas `crawl.summary` com `elapsed_ms=40000`, `domain_index` 1 e 2, `domains_eligible=2`; cancelamento (`asyncio.CancelledError`) durante o 2º domínio → `mark_crawled` chamado só para o 1º, uma linha `crawl.interrupted` com `domains_done=1` e `domains_eligible=2`, e a exceção é relançada; nova execução → nenhuma chamada ao fetcher para o 1º domínio. Desistência na última tentativa (R34, D4-1): crawler devolve `TEMPORARY_FAILURE` com `ctx.attempt` 1 e 2 → `RetryableError(CRAWL_TEMPORARY_FAILURE)`; com `ctx.attempt` 3 (e 4) → `StepResult(DONE, next_step=VALIDATE_FREE)`, `mark_crawled` não chamado para esse domínio, uma linha `crawl.gave_up` com `domain_id` e `attempt`, sem URL; dois domínios, o 1º `CRAWLED` e o 2º `TEMPORARY_FAILURE` na tentativa 3 → `DONE`, `crawl.domains == 1`, contatos do 1º gravados; só um domínio e ele desiste → `DONE` com `crawl.domains` ausente; exceção inesperada na tentativa 3 → propaga (não vira `DONE`).
 
 **`test_no_html_leak.py` (R12, R28)**: com a fixture que contém `SENTINELA-HTML-NAO-PERSISTIR`, percorre recursivamente `ExtractionResult`, `StepResult`, argumentos recebidos pelos repositórios falsos e todos os registros de log: a sentinela não aparece.
 
@@ -2105,7 +2167,7 @@ Respostas HTTP maliciosas (redirecionamento para rede interna, corpo infinito, b
 
 | Código | Como sai do handler | Retentável | Regra |
 |---|---|---|---|
-| `CRAWL_TEMPORARY_FAILURE` | `RetryableError`, com `retry_after_seconds` quando o site informou; inclui `robots.txt` indisponível (R13) | sim | R13, R19, R34 |
+| `CRAWL_TEMPORARY_FAILURE` | `RetryableError`, com `retry_after_seconds` quando o site informou; inclui `robots.txt` indisponível (R13). Só nas tentativas anteriores à última: na última (`ctx.attempt >= JOB_ITEM_MAX_ATTEMPTS`) o handler loga `crawl.gave_up` e devolve `DONE` (R34, D4-1) | sim | R13, R19, R34 |
 | `FETCH_USER_AGENT_NOT_CONFIGURED` | `ConfigError` levantado pelo fetcher (R9); o handler não captura | não | R9, R34 |
 
 Os prefixos seguem a spec 00 para a T4 (`CRAWL_`, `FETCH_`, `EXTRACT_`).
@@ -2173,12 +2235,15 @@ A auditoria de 2026-12-21 e o ADR-0003 resolveram quase tudo o que esta seção 
 | Validação do `CRAWLER_USER_AGENT` em `Settings` | A T4 valida (R9); pedido retirado |
 | Chaves `t4.*` em `jobs.counters` | Catálogo fechado da spec 00 §10 (`crawl.*`, `contacts.*`); o resto vai para log (R35) |
 | Restrição de saída de rede | ADR-0003 D14: Fase 0, no `compose.yaml` |
+| `FakeContactClassifier` registra a entrada | Existe: `FakeContactClassifier.calls: list[ExtractedContact]` (`app/providers/fakes.py`); o cenário "é classificado e gravado com a marca looks_personal" lê essa lista |
 
 **Continua pendente** (a spec 00 precisa dizer, ou o dono precisa fazer):
 
-1. **Chaves de contador novas no catálogo fechado** (spec 00 §10): `crawl.home_unavailable`, `contacts.truncated` e uma chave para ofuscação não reconstruída (a antiga `contacts.obfuscated_skipped` saiu do catálogo com o ADR-0005). Hoje esses números saem só no log `crawl.summary` (R35). Não bloqueia a T4; serve ao piloto (seção 14). As chaves `contacts.personal` e `contacts.deobfuscated` já estão no catálogo.2. **`FetchStatus` para `robots.txt` indisponível.** Hoje sai como `TIMEOUT` (R10). Ver "Questões ao dono", item 1.
-3. **Fora do código (tarefa do dono):** registro em `docs/provider-contracts.md` do uso do HTTPX descrito em R5 (URL com IP + `Host` + extensão `sni_hostname`; `trust_env=False`; `follow_redirects=False`; `aiter_raw`), com a fonte: documentação do HTTPX, *Advanced → Extensions*, consultada via Context7 (`/encode/httpx`) em 21/12/2026. A T4 não edita esse arquivo.
-4. **`FakeContactClassifier` registra a entrada.** O cenário "é classificado e gravado com a marca looks_personal" precisa ler o `ExtractedContact` que o fake recebeu (lista de chamadas). Se o fake da spec 00 §5.8 não guarda as chamadas, é pedido à Fase 0.
+1. **Chaves de contador novas no catálogo fechado** (spec 00 §10): `crawl.home_unavailable`, `contacts.truncated` e uma chave para ofuscação não reconstruída (a antiga `contacts.obfuscated_skipped` saiu do catálogo com o ADR-0005). Hoje esses números saem só no log `crawl.summary` (R35). Não bloqueia a T4; serve ao piloto (seção 14). As chaves `contacts.personal` e `contacts.deobfuscated` já estão no catálogo.
+2. **`FetchStatus` para `robots.txt` indisponível.** Hoje sai como `TIMEOUT` (R10). Ver "Questões ao dono", item 1.
+3. **Fora do código (tarefa do dono):** registro em `docs/provider-contracts.md` do uso do HTTPX descrito em R5 (URL com IP + `Host` + extensão `sni_hostname`; `trust_env=False`; `follow_redirects=False`; `aiter_raw`), com a fonte: documentação do HTTPX, *Advanced → Extensions*, consultada via Context7 (`/encode/httpx`) em 21/12/2026. A T4 não edita esse arquivo. Sem esse registro o marco 1 não cumpre a regra do CLAUDE.md (auditoria 2026-12-22).
+
+O antigo item 4 (`FakeContactClassifier` registra a entrada) está **resolvido** e foi para a tabela acima (auditoria 2026-12-22, M4-2).
 
 ## 13. Critério de pronto
 
@@ -2221,9 +2286,41 @@ Resolvidas pelo ADR-0003 e retiradas desta lista: posse do crawl sem coluna nova
 5. **README §6.5 manda respeitar "termos" do site.** Não há como ler termos de uso automaticamente; a spec cobre `robots.txt`, limites e bloqueios (401/403/429). Respeito a termos fica como responsabilidade operacional do dono.
 6. **`CONTACTS` é "T4 e T5" no README §6.** A spec decide: o `StepHandler` é da T4 e chama o `ContactClassifier` (T5) por injeção. Confirmar. Na mesma linha, a spec 03 (Q11) pergunta que tipo de vínculo dispara o crawl: aqui, qualquer vínculo `CONFIRMED` não compartilhado.
 7. **Limite de redirecionamentos e portas.** O README pede limite sem número; a spec fixa 3 redirecionamentos e só as portas 80 e 443. Sites em `:8080` ficam de fora.
-8. **Domínio de e-mail confirmado sem site.** Um vínculo `CONFIRMED` de tipo "domínio de e-mail" também é percorrido (pode haver site nele). Se não houver, o resultado é `HOME_UNAVAILABLE` e fica registrado por 90 dias. Aceitável? (D36)
+8. **Domínio de e-mail confirmado sem site.** Um vínculo `CONFIRMED` de tipo "domínio de e-mail" também é percorrido (pode haver site nele). Se não houver, o resultado é `HOME_UNAVAILABLE` e fica registrado por 90 dias. Aceitável? (D36) **Correção da auditoria de 2026-12-22:** isso só vale quando o domínio responde algo definitivo (por exemplo 404). Domínio sem registro A cai em `DNS_NOT_FOUND` → `NETWORK_ERROR` → `TEMPORARY_FAILURE`, nunca em `HOME_UNAVAILABLE`: são três tentativas e, na última, a etapa desiste sem `crawled_at` e a empresa segue (R34, D4-1). O domínio é tentado de novo no próximo job.
 9. **Crawl-delay acima do teto.** Com `Crawl-delay` maior que `MAX_CRAWL_DELAY_SECONDS`, o fetcher só serve a home e recusa os demais caminhos como `BLOCKED_ROBOTS` (R14). Confirmar que ler só a home é o desejado, em vez de não ler nada.
 10. **Alcance da desofuscação (ADR-0005).** O ADR cita Cloudflare, "arroba/ponto" e entidades. A spec incluiu também espaços ao redor do `@` (D3) e caractere invisível junto ao `@` (D4), que já eram detectados, e deixou **fora** texto invertido por CSS (N1) e endereço montado por script (N2), além de imagem. Proposta: manter assim.
 11. **Palavras soltas "arroba"/"ponto" (D2).** Sem delimitador, uma frase de instrução como "digite arroba gmail ponto com" vira `digite@gmail.com`. O contato sai marcado `deobfuscated` e a validação da T6 tende a derrubá-lo, mas é um endereço que ninguém publicou. Proposta: manter D2 e medir no piloto; alternativa: aceitar só as formas com delimitador (D1).
 12. **Contato em nó `Person` do JSON-LD.** Passa a ser gravado com `looks_personal = true`, e-mail **e telefone** (o ADR fala só de e-mail). Proposta: manter, porque o site declara que o canal é de uma pessoa e a marca deixa o operador filtrar.
 13. **Trecho de evidência de endereço desofuscado.** Mostra o texto como publicado (`vendas [at] empresa [dot] example`), não o valor reconstruído; no caso da Cloudflare mostra o valor decodificado, que é o que o navegador exibe. Proposta: manter.
+14. **(nova, 2026-12-22) Pior caso de tempo de um domínio depois de D4-2.** O número de 270 s por domínio (R34, seção 14, V13) foi calculado quando a pausa de R14 contava dentro do prazo de 15 s de cada `fetch`. Com D4-2 a pausa fica fora: um site com `Crawl-delay` perto de 10 s, lento e com redirecionamento em toda página pode passar de 270 s e até de `STEP_TIMEOUT_SECONDS` (330 s) num único domínio. Nesse extremo o corte chega como cancelamento do worker (`WORKER_STEP_TIMEOUT`), que D4-1 **não** cobre (D4-1 só trata `TEMPORARY_FAILURE` devolvido pelo crawler), e o item pode terminar `FAILED`. Proposta: aceitar no piloto e medir pelas linhas `crawl.interrupted` (mesmo gatilho de 1% da seção 14); se aparecer, reabrir com orçamento de tempo por execução. Nenhuma tarefa de implementação depende desta resposta.
+
+## Correções do auditor e decisões (2026-12-22)
+
+Fonte: `docs/auditorias/2026-12-22-specs-03-04-06.md`. Cada item diz onde o texto mudou.
+
+**Correções mecânicas (conferidas no código congelado antes de aplicar):**
+
+| # | Onde | O que mudou | Conferido em |
+|---|---|---|---|
+| M4-1 | §6.1, R4, último parágrafo | Quem deixa `ip_policy` de fora é `build_page_fetcher`; `app/wiring.py` só chama a fábrica | `app/wiring.py:43` |
+| M4-2 | §12 | `FakeContactClassifier` registra a entrada: saiu de "Continua pendente" e foi para a tabela de resolvidos | `app/providers/fakes.py:316` (`calls: list[ExtractedContact]`) |
+| M4-3 | §12, itens 1 e 2 | Quebra de linha entre os itens 1 e 2, que estavam colados | formatação |
+| M4-4 | §4, "Repositório de evidências" | Acrescentadas as recusas de trecho acima de 300 caracteres e `source_url` acima de 2.048 | `app/repositories/evidence.py:34-37`; `EVIDENCE_EXCERPT_MAX_CHARS = 300` |
+| M4-5 | §6.5, R33, último item | Contato `REGISTRY` é gravado pela T1 na importação da lista do RadarLead (ADR-0008) | `app/services/ingestion/companies.py:239,250` |
+| M4-6 | cabeçalho | Linha de alinhamento ao ADR-0008 | ADR-0008 |
+
+**Decisões do dono (todas com a proposta recomendada do auditor):**
+
+| # | Decisão | Onde entrou |
+|---|---|---|
+| D4-1 | Falha temporária que não passa: na última tentativa (`ctx.attempt >= JOB_ITEM_MAX_ATTEMPTS`) o handler não levanta, loga `crawl.gave_up`, não chama `mark_crawled` e devolve `DONE` com `next_step=VALIDATE_FREE` | R10 (consequência), R30 (passo 4), R34 (tabela e parágrafo "Desistência na última tentativa"), seção 10, seção 8 (`test_handler.py`), dois cenários novos em 7.4, Questão 8 corrigida |
+| D4-2 | O prazo de 15 s de `fetch` mede só DNS, conexão e leitura; a pausa de R14 e a espera do semáforo de host ficam fora | R7 (item do prazo), seção 8 (`test_safe_fetcher.py`), um cenário novo em 7.1 |
+| D4-3 | Página cuja URL final passa de 300 caracteres é descartada sem extração e conta em `pages_failed` | R19 (duas linhas da tabela e parágrafo "URL final longa"), R35 (`crawl.pages`, `crawl.fetch_errors`), seção 8 (`test_crawler.py`), um cenário novo em 7.2 |
+
+**Escolha feita ao aplicar D4-3, para o dono conferir:** a proposta do auditor não dizia o que fazer quando a página com URL longa é a **home**. Ficou `HOME_UNAVAILABLE` (definitivo, igual à home que termina fora do site), porque sem home não há links para seguir.
+
+**Cenários:** quatro novos, nenhum alterado (lista na seção 7, "Rodada da auditoria de 2026-12-22"). Os `.feature` de `tests/acceptance/t4/` **já existem** e não foram editados; os cenários novos estão só nesta spec, aguardando inclusão pelo dono.
+
+**Achados da auditoria sem mudança de regra:** registro do uso do HTTPX em `docs/provider-contracts.md` continua tarefa do dono (§12, item 3) e é condição do marco 1; `CRAWLER_USER_AGENT` real bloqueia o piloto, não a implementação (Questão 2).
+
+**Ponto novo aberto por D4-2:** Questão 14 (pior caso de tempo de um domínio).

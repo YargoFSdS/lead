@@ -1,7 +1,8 @@
 # 06 — Validação de e-mail e telefone (T6)
 
 > Dono: T6. Lê: README §2, §4, §5, §6.7, §6.8, §8, §9, §11, §14; `00-fase0-contratos.md`.
-> Status: rascunho
+> Status: aprovada (dono, 2026-12-22) — com as decisões da auditoria docs/auditorias/2026-12-22-specs-03-04-06.md
+> Alinhada ao ADR-0008 em 2026-12-22: contatos `REGISTRY` são gravados pela T1
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21
 > Alinhada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21: contatos de origem `REGISTRY`, com `looks_personal` ou com `deobfuscated` são validados como os demais (R11)
 
@@ -130,7 +131,7 @@ Como a T6 usa cada contrato (as assinaturas completas estão na spec 00; não as
 | `deps.rate_limits.provider(name)` / `defer_provider(name, seconds)` | Em volta da chamada ao verificador; adiamento quando o provedor manda `Retry-After` (R17) |
 | `deps.rate_limits.exclusive(key)` | `exclusive(f"dns:{domain_id}")` em volta da verificação de MX de um domínio (R10); `exclusive(f"verify:EMAIL:{value_hash}")` em volta de "ler `contact_checks` → verificar → gravar" (R11). Dentro do bloco, **releia** o estado antes de agir. Nunca segure um desses dentro de transação aberta |
 | `list_contacts_for_validation` | Contatos da empresa (origens `IMPORT` e `REGISTRY`) mais os dos domínios com vínculo `CONFIRMED` a ela (origem `SITE`), ordenados por `(type, normalized_value)`. Vêm todos, inclusive os marcados `looks_personal` ou `deobfuscated` (ADR-0005). A T6 não lê `origin`, `looks_personal` nem `deobfuscated` para decidir nada |
-| `get_contact_checks` / `upsert_contact_check` | Estado por `(type, value_hash)`. `upsert_contact_check` recusa (devolve `False`) rebaixar resultado pago não expirado por validação `local` |
+| `get_contact_checks` / `upsert_contact_check` | Estado por `(type, value_hash)`. `upsert_contact_check` recusa (devolve `False`) rebaixar resultado pago não expirado por validação `local`, e devolve `False`, sem gravar, quando o valor está na lista de supressão (segunda barreira; `app/repositories/contacts.py`). Com `provider` diferente de `"local"` (fase paga), `False` só acontece por supressão (R16) |
 | `DomainRow` (`mx_status`, `catch_all`, `checked_at`) | Estado de e-mail do domínio, lido com `get_domain_by_fqdn`; gravado com `set_dns_result(mx_status=…)` e `set_catch_all`. `get_or_create_domain` cria a linha do domínio que só aparece em e-mail |
 | `value_hash(normalized_value, deps.settings.pepper)` | Só para montar as chaves de `get_contact_checks` e de `exclusive`; `upsert_contact_check` calcula o hash sozinho |
 
@@ -242,6 +243,10 @@ class MillionVerifierEmailVerifier:            # implementa EmailVerifier
 
 `build_email_verifier(settings)` só é chamada pelo `wiring` quando `settings.email_verifier_provider != "fake"` (spec 00 §5.10); nesse ponto `Settings` já garantiu `ALLOW_PAID_PROVIDERS=true` e chave preenchida (senão a subida falha com `CONFIG_PAID_PROVIDER_NOT_ALLOWED`; não há troca silenciosa por fake, A09). A fábrica cria `httpx.AsyncClient(follow_redirects=False)` e devolve `MillionVerifierEmailVerifier(api_key=settings.millionverifier_api_key.get_secret_value(), client=client)`. Valor de provedor que ela não conhece → `ConfigError`.
 
+**Ciclo de vida do cliente HTTP (decisão D6-3, 2026-12-22).** Um `httpx.AsyncClient` por processo: criado uma vez pela fábrica, usado por todas as chamadas e **nunca fechado pelo código da T6**; vive enquanto o worker vive e é liberado no fim do processo. O adaptador não cria cliente por chamada, não chama `aclose()` e não tem `__aenter__`/`__aexit__`. `Deps` não tem gancho de encerramento, e criar um seria mudança na Fase 0. É limitação aceita do MVP (seção 14). Nos testes, quem cria o cliente (o teste) é quem o fecha.
+
+**Provedor no piloto (decisão D6-4, 2026-12-22).** Até o piloto, `EMAIL_VERIFIER_PROVIDER=fake` em todo ambiente: o adaptador é implementado e testado só contra respostas gravadas (`respx`), e `build_email_verifier` não é chamada em execução real. O adaptador só é ligado depois da fumaça manual da seção 5.6.
+
 ### 5.6 Mapeamento MillionVerifier → `EmailVerificationResult` (conteúdo para `docs/provider-contracts.md`)
 
 Fontes consultadas em 2026-12-21: referência da API (https://developer.millionverifier.com/, "MillionVerifier API 3.1.0") e central de ajuda (https://help.millionverifier.com/email-verification/email-verification-results).
@@ -263,21 +268,22 @@ Fontes consultadas em 2026-12-21: referência da API (https://developer.millionv
 
 | `result` | `resultcode` | `status` | `report_usage(units=…)` | `metadata_minimized["reason"]` | Fonte |
 |---|---|---|---|---|---|
-| `ok` | 1 (a confirmar) | `DELIVERABLE` | `1` | — | Ajuda: "Ok means the email address exists"; cobrado |
-| `catch_all` | 2 (a confirmar) | `CATCH_ALL` | `0` | — | Ajuda: servidor aceita tudo; "Risky", não cobrado |
-| `unknown` | 3 (a confirmar) | `UNKNOWN` | `0` | — | Ajuda: não foi possível determinar; "Risky", não cobrado |
-| `error` | 4 (a confirmar) | `TEMPORARY_ERROR` | `0` (a confirmar) | `"provider_error"` | Valor visto só em fontes secundárias; a ajuda cobra apenas Ok, Invalid e Disposable |
-| `disposable` | 5 (a confirmar) | `UNDELIVERABLE` | `1` | `"disposable"` | Ajuda: provedor de endereço temporário; "Bad", cobrado |
+| `ok` | 1 (`A CONFIRMAR`) | `DELIVERABLE` | `1` | — | Ajuda: "Ok means the email address exists"; cobrado |
+| `catch_all` | 2 (`A CONFIRMAR`) | `CATCH_ALL` | `0` | — | Ajuda: servidor aceita tudo; "Risky", não cobrado |
+| `unknown` | 3 (`A CONFIRMAR`) | `UNKNOWN` | `0` | — | Ajuda: não foi possível determinar; "Risky", não cobrado |
+| `error` | 4 (`A CONFIRMAR`) | `TEMPORARY_ERROR` | `0` (`A CONFIRMAR`) | `"provider_error"` | Valor visto só em fontes secundárias; a ajuda cobra apenas Ok, Invalid e Disposable |
+| `disposable` | 5 (`A CONFIRMAR`) | `UNDELIVERABLE` | `1` | `"disposable"` | Ajuda: provedor de endereço temporário; "Bad", cobrado |
 | `invalid` | 6 (confirmado no exemplo) | `UNDELIVERABLE` | `1` | — | Ajuda: "the email address does not exist"; cobrado |
 | qualquer outro | — | `UNKNOWN` | `1` (conservador) | `"unmapped_result"` | Decisão desta spec; gera log `WARNING` com o valor de `result` |
 
-**A confirmar no piloto (não inventar; o código não depende destes itens):**
+**Itens `A CONFIRMAR` (decisão D6-4, 2026-12-22; não inventar; o código não depende destes itens).** `docs/provider-contracts.md` diz que item não confirmado fica marcado `A CONFIRMAR` e que o adaptador não vai para produção com ele. Por isso: (1) quando o dono colar esta seção no arquivo de contratos, cada item abaixo e cada célula "(`A CONFIRMAR`)" da tabela acima entram com a marca `A CONFIRMAR`; (2) **antes do piloto**, o dono roda uma fumaça manual com a chave real, **fora do CI** e fora da suíte (nenhum teste automatizado usa chave ou rede), confere os itens e troca a marca pelo valor observado, com a data; (3) até isso acontecer, `EMAIL_VERIFIER_PROVIDER` fica `fake`. A fumaça não é tarefa do implementador. Itens:
 
 - Valores de `resultcode` 1 a 5 e a lista completa de `result` (a referência não enumera; os códigos acima vêm de integrações de terceiros). Por isso o mapeamento usa `result`, nunca `resultcode`.
 - Valores possíveis de `subresult` e `quality`. Não são lidos.
 - Significado exato de `credits` (presumido: saldo de créditos restante). Não é lido para custo.
 - Textos exatos do campo `error` e códigos HTTP para chave inválida, e-mail ausente, créditos insuficientes e IP bloqueado (a referência só documenta HTTP 200 e nomeia os exemplos). Por isso qualquer `error` não vazio é tratado como recusa definitiva, sem interpretar o texto.
-- Limite de requisições por segundo e existência de `Retry-After`.
+- Limite de requisições por segundo, uso do status 429 e existência de `Retry-After`.
+- Existência do valor `result = "error"` e se ele é cobrado (a tabela supõe que não).
 - A chave de teste `API_KEY_FOR_TEST` ("will return random results") existe na referência; **não** é usada em teste automatizado.
 
 **Regras do adaptador:** ver R18.
@@ -320,7 +326,7 @@ Algoritmo do `ValidateFreeHandler.handle(ctx)`:
 3. Para cada valor restante: se suprimido (R12), contar e pular. Telefone → R22. E-mail → R7–R10 e gravar a verificação com `upsert_contact_check`.
 4. Se nenhum valor foi gravado e nenhum erro temporário ocorreu → `StepResult(outcome=SKIPPED, next_step=Step.VALIDATE_PAID, counters=…)`. Senão, se houve algum erro temporário de DNS → levantar `RetryableError("dns temporary error", error_code="DNS_TEMPORARY_ERROR")` **depois** de gravar todos os demais. Senão → `StepResult(outcome=DONE, next_step=Step.VALIDATE_PAID, counters=…)`.
 
-O `next_step` é sempre `VALIDATE_PAID`, em `DONE` e em `SKIPPED` (spec 00 §5.5, H2 e H7): o handler não olha `ctx.options`. Gravação de e-mail na fase gratuita: `ContactCheckUpsert(type=EMAIL, normalized_value=…, status=…, provider=PROVIDER_LOCAL, expires_at=<R11>, metadata_minimized={"stage": …, "reason": …})`, com `pepper=deps.settings.pepper` e `now=deps.clock.now()`. Se `upsert_contact_check` devolver `False` (existe resultado pago não expirado, gravado por outra execução entre a leitura e a gravação), o valor conta como não gravado.
+O `next_step` é sempre `VALIDATE_PAID`, em `DONE` e em `SKIPPED` (spec 00 §5.5, H2 e H7): o handler não olha `ctx.options`. Gravação de e-mail na fase gratuita: `ContactCheckUpsert(type=EMAIL, normalized_value=…, status=…, provider=PROVIDER_LOCAL, expires_at=<R11>, metadata_minimized={"stage": …, "reason": …})`, com `pepper=deps.settings.pepper` e `now=deps.clock.now()`. Se `upsert_contact_check` devolver `False` (existe resultado pago não expirado, gravado por outra execução entre a leitura e a gravação; **ou** o valor entrou na lista de supressão entre a consulta de R12 e a gravação, a segunda barreira do repositório), o valor conta como não gravado: não soma `email.status.*` nem `phone.status.*`. Na fase gratuita os dois casos têm o mesmo tratamento e o handler não precisa distingui-los.
 
 **R7 — Sintaxe.** `check_syntax` inválido → `SYNTAX_INVALID`, `stage="syntax"`, sem DNS. Vale para qualquer `EmailNotValidError` do `email-validator` com `check_deliverability=False` (inclui domínio sem ponto e falha de IDNA).
 
@@ -357,7 +363,7 @@ Tabela de `decide_free_status`:
 | E-mail: `TEMPORARY_ERROR` | `checked_at` (nasce expirada) |
 | Telefone: qualquer | `NULL` (resultado local e determinístico) |
 
-**Origem não muda a validação (ADR-0005).** A chave é o valor, não a origem: contato de origem `REGISTRY` (e-mail e telefones 1 e 2 do cadastro da Receita, gravados pela T2 como contatos da empresa), contato de site marcado `looks_personal = true` e contato marcado `deobfuscated = true` passam pelas mesmas regras R7 a R22, na fase gratuita e na paga, sem ramo próprio, sem estado próprio e sem contador próprio. O mesmo valor que aparece como `REGISTRY` numa empresa e como `SITE` ou `IMPORT` noutra (ou na mesma) é verificado **uma vez** e, na fase paga, cobrado **uma vez**. A T6 não grava origem em `contact_checks` nem em `metadata_minimized`; a contagem por origem é feita por consulta sobre `contacts` (spec 09, m13), não por chave de `StepResult.counters`.
+**Origem não muda a validação (ADR-0005).** A chave é o valor, não a origem: contato de origem `REGISTRY` (e-mail e telefones 1 e 2 do cadastro da Receita, gravados pela T1 na importação da lista do RadarLead (ADR-0008); a carga da T2 só gravaria no modo dados abertos, suspenso), contato de site marcado `looks_personal = true` e contato marcado `deobfuscated = true` passam pelas mesmas regras R7 a R22, na fase gratuita e na paga, sem ramo próprio, sem estado próprio e sem contador próprio. O mesmo valor que aparece como `REGISTRY` numa empresa e como `SITE` ou `IMPORT` noutra (ou na mesma) é verificado **uma vez** e, na fase paga, cobrado **uma vez**. A T6 não grava origem em `contact_checks` nem em `metadata_minimized`; a contagem por origem é feita por consulta sobre `contacts` (spec 09, m13), não por chave de `StepResult.counters`.
 
 A regra de não rebaixamento também é garantida pelo repositório: `upsert_contact_check` devolve `False`, sem gravar, quando existe linha não expirada com `provider != "local"` e a nova é `local` (spec 00 §5.7). Verificação **expirada** (inclusive a paga) é refeita pela fase gratuita e volta a `NOT_CHECKED`.
 
@@ -378,7 +384,9 @@ O `next_step` de `VALIDATE_PAID` é sempre `None` (spec 00 §5.5).
 
 **R13 — Elegibilidade.** `is_paid_eligible(check, now)` é verdadeiro somente quando: (a) `status = NOT_CHECKED`, `metadata_minimized.stage = "free_passed"` e a verificação é fresca; ou (b) `status = TEMPORARY_ERROR` e `metadata_minimized.stage = "provider"` (retomada de falha do provedor, independentemente de validade). Sem verificação registrada, `SYNTAX_INVALID`, `DOMAIN_INVALID`, `TEMPORARY_ERROR` de DNS, `NOT_CHECKED` expirado e qualquer resultado pago fresco (`DELIVERABLE`, `UNDELIVERABLE`, `CATCH_ALL`, `UNKNOWN`) **não** são elegíveis.
 
-**R14 — Catch-all por domínio.** Se a `DomainRow` do domínio (`get_domain_by_fqdn(session, ascii_domain)`) tem `catch_all` verdadeiro → gravar `CATCH_ALL` com `provider=deps.email_verifier.name` e `metadata_minimized={"stage": "domain_cache"}`, sem cobrança e sem chamada. (O provedor gravado é o do verificador, não `"local"`, porque foi ele quem estabeleceu o catch-all e porque só assim `upsert_contact_check` aceita a troca de um resultado local por este.) Quando o provedor devolve `CATCH_ALL` → `set_catch_all(session, domain_id, True)` (com `get_or_create_domain` para obter o `domain_id`) antes de seguir para o próximo valor: a ordenação por domínio garante que os demais endereços do mesmo domínio caiam no atalho.
+**R14 — Catch-all por domínio.** O atalho só vale com a marca **dentro da validade** (decisão D6-2, 2026-12-22). A marca é usável quando (a) o provedor devolveu `CATCH_ALL` para esse domínio **nesta mesma execução** do handler (conjunto em memória de `ascii_domain`, criado no início de `handle` e descartado no fim), ou (b) a `DomainRow` tem `catch_all` verdadeiro **e** o estado de MX do domínio é aproveitável pela mesma regra de R10 (`mx_status` diferente de `NOT_CHECKED` e de `TEMPORARY_ERROR`, `checked_at` não nulo e `checked_at + DOMAIN_TTL_DAYS > now`). Use a mesma função pura de R10 para o teste (b); não escreva outra. Com `catch_all` verdadeiro e estado **não** aproveitável (verificação do domínio vencida, que a fase gratuita não refez porque os e-mails estavam frescos, R11), o atalho **não** é usado: o valor segue para o provedor como qualquer outro (R15). A fase paga não zera nem corrige a marca vencida; só a fase gratuita zera (R10) e só um `CATCH_ALL` do provedor a põe em verdadeiro.
+
+Se a marca é usável (`get_domain_by_fqdn(session, ascii_domain)` para o caso (b)) → gravar `CATCH_ALL` com `provider=deps.email_verifier.name` e `metadata_minimized={"stage": "domain_cache"}`, sem cobrança e sem chamada. (O provedor gravado é o do verificador, não `"local"`, porque foi ele quem estabeleceu o catch-all e porque só assim `upsert_contact_check` aceita a troca de um resultado local por este.) Quando o provedor devolve `CATCH_ALL` → `set_catch_all(session, domain_id, True)` (com `get_or_create_domain` para obter o `domain_id`) antes de seguir para o próximo valor, e o domínio entra no conjunto em memória do caso (a): a ordenação por domínio garante que os demais endereços do mesmo domínio caiam no atalho, mesmo que a linha de `domains` não tenha estado de MX aproveitável. `set_catch_all(True)` é chamado mesmo quando a gravação da verificação daquele valor é recusada (R16): a marca é fato do domínio, não do endereço.
 
 **R15 — Cobrança.** Toda chamada ao verificador é feita assim, e só assim (spec 00 §5.4.8):
 
@@ -398,6 +406,8 @@ async with deps.budget.charge(job_id=ctx.job_id, provider=name, operation=OPERAT
 - A T6 não lê tarifa, não calcula valor em dólar e não confere `ALLOW_PAID_PROVIDERS`.
 
 **R16 — Resultado → estado.** `ESTADOS_DE_PROVEDOR` = {`DELIVERABLE`, `UNDELIVERABLE`, `CATCH_ALL`, `UNKNOWN`, `TEMPORARY_ERROR`}. Grava-se `ContactCheckUpsert(type=EMAIL, normalized_value=…, status=result.status, provider=result.provider, expires_at=<R11>, metadata_minimized={"stage": "provider", "reason": result.metadata_minimized["reason"]})` (a chave `reason` só entra se existir no resultado; nenhuma outra chave do resultado é copiada). `CATCH_ALL` e `UNKNOWN` nunca são gravados nem tratados como `DELIVERABLE`. `result.status` fora de `ESTADOS_DE_PROVEDOR` é defeito do adaptador → `PermanentError(error_code="EMAIL_VERIFIER_BAD_RESULT")`, levantado **dentro** do bloco `charge` (a reserva é liquidada conforme o que o adaptador informou) e nada é gravado.
+
+**Gravação recusada depois da chamada (decisão D6-1, 2026-12-22).** `upsert_contact_check` pode devolver `False` depois de uma verificação já feita (e talvez já cobrada): com `provider` diferente de `"local"`, isso só acontece quando o valor entrou na lista de supressão entre a consulta de R12 e a gravação. Não é defeito e não levanta. O handler, nesta ordem: (1) **não** soma `email.status.*` (nem `email.catch_all_cached`, se a gravação recusada era a do atalho de R14); (2) reconsulta `await deps.suppression.is_suppressed(ContactType.EMAIL, normalized_value)` e, se verdadeiro, soma 1 em `email.suppressed_skipped`; (3) loga `event="t6.paid.write_skipped"`, nível `WARNING`, com `job_id`, `company_id` e os 8 primeiros caracteres do `value_hash`, **sem** o valor, nem mascarado; (4) segue para o próximo valor. A cobrança já liquidada pelo `charge` fica como está (o provedor foi consultado de fato; não há estorno). Vale igual para a linha `TEMPORARY_ERROR` de R17: se a gravação dela for recusada, os passos (1) a (3) acontecem e o erro é repropagado como R17 manda.
 
 **R17 — Falhas do provedor.** O adaptador levanta os erros de provedor da spec 00 §5.1.3 e o handler os **repassa sem trocar de classe nem de código** (é pela classe que o worker conta `worker.rate_limited` e `worker.timeouts`).
 
@@ -462,7 +472,7 @@ Contadores devolvidos em `StepResult.counters` (inteiros, só os diferentes de z
 |---|---|
 | `email.status.<status em minúsculas>` (ex.: `email.status.not_checked`, `email.status.deliverable`) | a cada verificação de e-mail gravada, pelo estado gravado (fase gratuita e paga, inclusive o atalho de catch-all) |
 | `phone.status.<status em minúsculas>` (ex.: `phone.status.format_valid`) | a cada verificação de telefone gravada |
-| `email.suppressed_skipped` | a cada **e-mail** pulado por supressão (R12), na fase gratuita ou na paga |
+| `email.suppressed_skipped` | a cada **e-mail** pulado por supressão (R12), na fase gratuita ou na paga; e, na fase paga, a cada e-mail cuja gravação foi recusada e que a reconsulta mostrou suprimido (R16, D6-1) |
 | `email.catch_all_cached` | a cada `CATCH_ALL` gravado pelo atalho do domínio, sem chamada (R14); soma junto com `email.status.catch_all` |
 
 Não existem chaves `t6.*`. Telefone pulado por supressão não tem chave no catálogo: não é contado (vai só para o log `t6.free.done`, campo `phones_suppressed`); `contacts.suppressed` é da T4 e a T6 não a usa. Consultas de MX e chamadas pagas não são contadores do job: vão para o log (`t6.mx.lookup`, `t6.paid.done`) e as chamadas pagas já estão em `provider_usage`.
@@ -491,6 +501,11 @@ Como os steps da T6 (em `tests/acceptance/t6/`) realizam o vocabulário dos cen�
 | "o contato de e-mail/telefone "V" da empresa vindo do cadastro da Receita" | `upsert_contact` com `origin=ContactOrigin.REGISTRY` e `company_id` da empresa, sem evidência (ADR-0005) |
 | "o e-mail "V" da empresa, vindo do cadastro da Receita, aprovado na fase gratuita" | o mesmo contato `REGISTRY` da linha acima mais `upsert_contact_check` com `NOT_CHECKED`, `provider="local"`, `stage="free_passed"`, fresco |
 | "o contato de e-mail "V" publicado no domínio "D" com cara de pessoa física" / "… desofuscado" | `add_evidence` + `upsert_contact` com `origin=ContactOrigin.SITE` e, respectivamente, `looks_personal=True` ou `deobfuscated=True` |
+| "o domínio "D" marcado como catch-all" (D6-2) | `get_or_create_domain` + `set_dns_result(mx_status=MxStatus.HAS_MX, now=clock.now())` + `set_catch_all(True)`: a marca nasce com estado de MX aproveitável, como a fase gratuita deixaria. Sem o `set_dns_result`, o atalho de R14 não vale |
+| "o domínio "D" marcado como catch-all há N dias" (D6-2) | o mesmo, com `now = clock.now() - N dias` no `set_dns_result` |
+| "o e-mail "V" entra na lista de supressão durante a chamada ao verificador" (D6-1) | o `ScriptedEmailVerifier` recebe um gancho `on_verify` que, na chamada desse endereço, grava a supressão com `add_suppression` numa transação própria já confirmada e faz `fakes.suppression` passar a responder verdadeiro para o valor; a consulta de R12, feita antes, respondeu falso |
+
+**Rodada da auditoria de 2026-12-22.** Dois cenários **novos** em `verificacao_email_paga.feature`, marcados com `# novo 2026-12-22 (auditoria, D6-x)`: "marca de catch-all com verificação de domínio vencida não é usada como atalho" (R14; D6-2) e "valor suprimido entre a chamada paga e a gravação não é gravado nem contado como verificado" (R16; D6-1). Nenhum cenário existente muda de texto; muda a **realização** do step "o domínio "D" marcado como catch-all" (tabela acima), para os cenários `@R14` existentes continuarem verdes com D6-2. **Atenção:** os `.feature` da T6 já existem em `tests/acceptance/t6/` e são contrato; os dois cenários novos estão só nesta spec. Quem os inclui nos arquivos é o dono (ou o planejador com aprovação dele); o implementador **não** edita `.feature` e, enquanto isso, cobre D6-1 e D6-2 pelos testes de `test_handlers_extra.py` (seção 8).
 
 ### 7.1 `tests/acceptance/t6/resolvedor_dns.feature`
 
@@ -955,6 +970,32 @@ Funcionalidade: Verificação paga de e-mail
     Então o verificador foi chamado 1 vez
     E as verificações dos e-mails "a@pegatudo.example", "b@pegatudo.example" e "c@pegatudo.example" ficam CATCH_ALL
 
+  # novo 2026-12-22 (auditoria, D6-2): ainda não está no .feature; aguardando inclusão pelo dono
+  @R14 @R10 @custo
+  Cenário: marca de catch-all com verificação de domínio vencida não é usada como atalho
+    Dado o domínio "pegatudo.example" marcado como catch-all há 91 dias
+    E DOMAIN_TTL_DAYS é 90
+    E o e-mail "vendas@pegatudo.example" da empresa aprovado na fase gratuita
+    E o verificador responde DELIVERABLE cobrável para "vendas@pegatudo.example"
+    Quando a etapa VALIDATE_PAID roda para a empresa
+    Então o verificador foi chamado 1 vez
+    E a verificação do e-mail "vendas@pegatudo.example" fica DELIVERABLE
+    E o contador "email.catch_all_cached" do resultado vale 0
+
+  # novo 2026-12-22 (auditoria, D6-1): ainda não está no .feature; aguardando inclusão pelo dono
+  @R16 @R12 @privacidade @custo
+  Cenário: valor suprimido entre a chamada paga e a gravação não é gravado nem contado como verificado
+    Dado o e-mail "contato@exemplo.example" da empresa aprovado na fase gratuita
+    E o verificador responde DELIVERABLE cobrável para "contato@exemplo.example"
+    E o e-mail "contato@exemplo.example" entra na lista de supressão durante a chamada ao verificador
+    Quando a etapa VALIDATE_PAID roda para a empresa
+    Então a etapa termina como DONE
+    E a verificação do e-mail "contato@exemplo.example" continua NOT_CHECKED
+    E o contador "email.status.deliverable" do resultado vale 0
+    E o contador "email.suppressed_skipped" do resultado vale 1
+    E o texto "contato@exemplo.example" não aparece no log
+    E nenhuma reserva fica aberta
+
   @R16
   Esquema do Cenário: resultado do provedor vira estado do contato
     Dado o e-mail "contato@exemplo.example" da empresa aprovado na fase gratuita
@@ -1223,7 +1264,7 @@ Em `tests/unit/t6/`. Sem banco, sem rede. Entrada → saída.
 - `decide_free_status`: uma linha de teste por linha da tabela de R9 (6 casos); sintaxe válida com `mx=None` ou `MxStatus.NOT_CHECKED` → `ValueError`.
 - `is_fresh`: `None` → falso; `expires_at=None` → verdadeiro; `expires_at == now` → falso; `expires_at = now + 1s` → verdadeiro.
 - `is_paid_eligible`: `None` → falso; `NOT_CHECKED`/`free_passed` fresco → verdadeiro; o mesmo expirado → falso; `NOT_CHECKED` sem `stage` → falso; `TEMPORARY_ERROR`/`provider` (expirado) → verdadeiro; `TEMPORARY_ERROR`/`dns` → falso; `SYNTAX_INVALID`, `DOMAIN_INVALID`, `DELIVERABLE`, `UNDELIVERABLE`, `CATCH_ALL`, `UNKNOWN` frescos → falso.
-- "Estado de MX aproveitável" (função pura de R10, sobre `mx_status`, `checked_at`, `now`, TTL): dentro do TTL → verdadeiro; exatamente `DOMAIN_TTL_DAYS` → falso; `checked_at=None` → falso; `NOT_CHECKED` → falso; `TEMPORARY_ERROR` → falso.
+- "Estado de MX aproveitável" (função pura de R10, sobre `mx_status`, `checked_at`, `now`, TTL): dentro do TTL → verdadeiro; exatamente `DOMAIN_TTL_DAYS` → falso; `checked_at=None` → falso; `NOT_CHECKED` → falso; `TEMPORARY_ERROR` → falso. É a mesma função que R14 usa para decidir o atalho de catch-all (D6-2).
 
 **Handlers.** Os handlers leem e gravam pelas funções de `app/repositories/` (não há repositório falso para injetar): os testes deles usam o Postgres de teste e ficam em `tests/acceptance/t6/test_handlers_extra.py` (funções síncronas com `run(...)`, fixtures `deps`, `fakes`, `clock`, `make_company`; spec 00 §9.1). Em `tests/unit/t6/` ficam só as funções puras e o adaptador.
 
@@ -1259,6 +1300,8 @@ Em `tests/unit/t6/`. Sem banco, sem rede. Entrada → saída.
 - Resultado com `status=NOT_CHECKED` vindo do verificador → `PermanentError` com `code == "EMAIL_VERIFIER_BAD_RESULT"`, nada gravado.
 - Telefones na lista de contatos são ignorados; só telefones → `SKIPPED`.
 - E-mail de origem `REGISTRY` elegível (R13) → uma chamada a `verify`, um `Charge` liquidado, linha gravada como a de qualquer outra origem (ADR-0005).
+- Atalho de catch-all e validade (R14, D6-2): `catch_all=True` com `mx_status=HAS_MX` e `checked_at` há 89 dias → atalho, zero chamadas; há 91 dias → **uma chamada** a `verify`, sem `email.catch_all_cached`; `catch_all=True` com `checked_at=None` → chamada; `catch_all=True` com `mx_status=TEMPORARY_ERROR` → chamada; domínio sem estado aproveitável, três endereços e provedor devolvendo `CATCH_ALL` no primeiro → uma chamada e dois atalhos (conjunto em memória da execução); a marca vencida não é alterada pela fase paga quando o provedor devolve `DELIVERABLE`.
+- Gravação recusada depois da chamada (R16, D6-1): supressão gravada durante `verify` (gancho do `ScriptedEmailVerifier`) → `upsert_contact_check` devolve `False`; nenhuma linha nova em `contact_checks`; `counters` sem `email.status.deliverable` e com `email.suppressed_skipped == 1`; uma linha de log `t6.paid.write_skipped` sem o valor; o `Charge` fica liquidado com as unidades informadas; o valor seguinte da lista é processado normalmente; a etapa termina `DONE`. O mesmo com o provedor devolvendo `CATCH_ALL` → `domains.catch_all` fica verdadeiro mesmo sem a linha do endereço.
 - Asserção genérica ao fim de todo teste: nenhuma reserva aberta no `FakeBudgetGate`.
 
 **`test_millionverifier_adapter.py`** (`respx`; cada chamada roda dentro de `FakeBudgetGate(...).charge(job_id=None, provider="millionverifier", operation="verify")`, com as tarifas reais, para observar o `Charge`)
@@ -1388,7 +1431,7 @@ A spec 00 (revisão de 2026-12-21) e o ADR-0003 atenderam ou responderam todos o
 
 **Continua pendente:**
 
-1. **`docs/provider-contracts.md`**: o dono cola a seção 5.6 desta spec.
+1. **`docs/provider-contracts.md`**: o dono cola a seção 5.6 desta spec, com os itens não confirmados marcados `A CONFIRMAR` (D6-4), e os atualiza depois da fumaça manual feita antes do piloto.
 2. **Limite real do MillionVerifier**: `PROVIDER_LIMITS["millionverifier"] = ProviderLimit(5.0, 5, 5)` é um valor inicial não conferido (spec 00 §5.3). A T6 confere o limite do plano contratado no piloto, registra em `docs/provider-contracts.md` e abre o pedido de ajuste (`docs/pedidos/t6-001-limite-millionverifier.md`) se for diferente.
 3. **Relógio no adaptador** (questão 9): `build_email_verifier(settings)` não recebe `Clock`. Enquanto o dono não decidir, vale a regra de R18 para `checked_at`; nenhuma tarefa da trilha depende da resposta.
 
@@ -1404,7 +1447,8 @@ A spec 00 (revisão de 2026-12-21) e o ADR-0003 atenderam ou responderam todos o
 
 ## 14. Fora de escopo e decisões adiadas
 
-- Confirmar no piloto, com a chave real e fora do CI, os itens "a confirmar" da seção 5.6 e atualizar `docs/provider-contracts.md`.
+- Confirmar **antes do piloto** (D6-4, 2026-12-22), em fumaça manual com a chave real e fora do CI, os itens `A CONFIRMAR` da seção 5.6 e atualizar `docs/provider-contracts.md`. Até lá `EMAIL_VERIFIER_PROVIDER=fake`. É tarefa do dono, não da trilha.
+- Fechamento do `httpx.AsyncClient` do verificador (D6-3): não há. Um cliente por processo, que vive enquanto o worker vive. Reabrir se `Deps` ganhar gancho de encerramento.
 - Disjuntor para recusa definitiva repetida (créditos esgotados no provedor fariam cada item restante falhar com uma chamada cada). No MVP cada item falha de forma definitiva; avaliar no piloto.
 - API em lote do MillionVerifier para a passada paga em escala.
 - Validade própria para telefone e para `UNKNOWN` (hoje `UNKNOWN` vale `EMAIL_CHECK_TTL_DAYS`, como os demais).
@@ -1420,10 +1464,37 @@ Resolvida pelo ADR-0003 e retirada desta lista: preço unitário na tarifa (D11:
 1. **Null MX: `DOMAIN_INVALID` ou `UNDELIVERABLE`?** O README §6.7 lista os dois estados sem dizer onde cai o Null MX. Esta spec usa `DOMAIN_INVALID` com `reason="null_mx"` (decidido na fase gratuita, pelo domínio). O mesmo vale para domínio sem MX e sem A/AAAA e para domínio inexistente (`NO_MX`).
 2. **Estado depois da fase gratuita.** O README não nomeia o estado de um e-mail com sintaxe e MX válidos ainda não verificado pelo provedor. Esta spec grava `NOT_CHECKED` com `stage="free_passed"` em `metadata_minimized`. Se a T5/T8 precisarem distinguir "nunca olhado" de "passou na fase gratuita" na exportação, a distinção está só nesse metadado.
 3. **Etapa 4 do README §6.7 ("supressão e duplicação").** A spec checa supressão antes de qualquer verificação (gratuita e paga), não só entre a etapa 3 e a 5. É mais restritivo que o README; confirmar.
-4. **Linha de `domains` para domínio só de e-mail.** Para guardar MX e catch-all "uma vez por domínio", a T6 cria linha em `domains` para domínios que só aparecem em e-mails (inclusive provedores gratuitos). Confirmar que isso não interfere em T3/T4 (ex.: fila de crawl por `crawled_at IS NULL`).
-5. **Validade do catch-all.** Não há coluna de data para `domains.catch_all`; a spec amarra a validade à do MX (`checked_at` + `DOMAIN_TTL_DAYS`) e zera a marca na reverificação.
+4. **Linha de `domains` para domínio só de e-mail.** Para guardar MX e catch-all "uma vez por domínio", a T6 cria linha em `domains` para domínios que só aparecem em e-mails (inclusive provedores gratuitos). Confirmar que isso não interfere em T3/T4 (ex.: fila de crawl por `crawled_at IS NULL`). **Auditoria de 2026-12-22: sem interferência** (T3 e T4 só alcançam domínio por vínculo em `company_domains`); pode ser fechada.
+5. **Validade do catch-all.** Não há coluna de data para `domains.catch_all`; a spec amarra a validade à do MX (`checked_at` + `DOMAIN_TTL_DAYS`) e zera a marca na reverificação. **Decidido em 2026-12-22 (D6-2):** o atalho de R14 também confere essa validade; marca vencida não é usada.
 6. **Telefone estrangeiro.** README §6.8 fala em região BR. Número com código de país diferente de 55 fica `UNKNOWN` (não `INVALID`), com E.164 preservado. Confirmar.
 7. **Números sem DDD e especiais.** `3333-4444` (sem DDD) fica `INVALID`; `4004-xxxx` e `0300` ficam `FORMAT_VALID` com tipo `UNKNOWN` (a biblioteca os classifica como custo compartilhado). Confirmar.
-8. **Cobrança do resultado `error` do MillionVerifier** e demais itens "a confirmar" da seção 5.6: só a conta real responde.
+8. **Cobrança do resultado `error` do MillionVerifier** e demais itens `A CONFIRMAR` da seção 5.6: só a conta real responde. **Decidido em 2026-12-22 (D6-4):** fumaça manual com chave real, fora do CI, antes do piloto; até lá o verificador é só o fake.
 9. **Data do resultado no adaptador.** `build_email_verifier(settings)` não recebe `Clock`, e `datetime.now` é proibido fora de `SystemClock`. Proposta adotada: `EmailVerificationResult.checked_at` vem do cabeçalho `Date` da resposta (ou do valor fixo `2000-01-01T00:00:00Z`) e o handler grava a data com o próprio relógio. Alternativa: acrescentar `clock` à assinatura do caminho fixo (mudança na spec 00).
 10. **Empresa com muitos e-mails elegíveis.** Com 25 s por chamada no pior caso e `STEP_TIMEOUT_SECONDS = 330`, uma execução de `VALIDATE_PAID` verifica cerca de 13 endereços lentos; o resto é retomado na nova tentativa, e o item falha depois de `JOB_ITEM_MAX_ATTEMPTS = 3`. Proposta: aceitar no MVP (o caso típico responde em poucos segundos e os resultados parciais ficam gravados) e medir no piloto antes de criar um teto de endereços por execução.
+
+## Correções do auditor e decisões (2026-12-22)
+
+Fonte: `docs/auditorias/2026-12-22-specs-03-04-06.md`. Cada item diz onde o texto mudou.
+
+**Correções mecânicas (conferidas no código congelado antes de aplicar):**
+
+| # | Onde | O que mudou | Conferido em |
+|---|---|---|---|
+| M6-1 | §6, R11, "Origem não muda a validação" | Contatos `REGISTRY` são gravados pela T1 na importação da lista do RadarLead (ADR-0008); a carga da T2 só gravaria no modo dados abertos, suspenso | `app/services/ingestion/companies.py:239,250` |
+| M6-2 | §4, linha `get_contact_checks`/`upsert_contact_check`; parágrafo depois do passo 4 da fase gratuita | `upsert_contact_check` também devolve `False`, sem gravar, quando o valor está suprimido | `app/repositories/contacts.py:149-150` |
+| M6-3 | cabeçalho | Linha de alinhamento ao ADR-0008 | ADR-0008 |
+
+**Decisões do dono:**
+
+| # | Decisão | Onde entrou |
+|---|---|---|
+| D6-1 (proposta do auditor) | `upsert_contact_check` devolve `False` depois de uma chamada paga: não soma `email.status.*`; reconsulta a supressão e, se suprimido, soma `email.suppressed_skipped`; loga `t6.paid.write_skipped` sem o valor; segue para o próximo | R16 (parágrafo "Gravação recusada depois da chamada"), tabela de contadores, seção 8, um cenário novo em 7.3 |
+| D6-2 (proposta do auditor) | O atalho de catch-all só vale com o estado do domínio aproveitável (regra de R10); senão chama o provedor | R14, tabela de realização dos steps (seção 7), seção 8, um cenário novo em 7.3, Questão 5 |
+| D6-3 (proposta do auditor) | Um `httpx.AsyncClient` por processo, que vive enquanto o worker vive; limitação registrada | §5.5, seção 14 |
+| D6-4 (texto do dono) | Verificador pago só como fake (`EMAIL_VERIFIER_PROVIDER=fake`) até o piloto; antes do piloto, fumaça manual com chave real fora do CI; itens não confirmados do MillionVerifier marcados `A CONFIRMAR` | §5.5, §5.6 (tabela e lista), §12 item 1, seção 14, Questão 8 |
+
+**Acréscimo feito ao aplicar D6-2, para o dono conferir:** o conjunto em memória de domínios que o provedor declarou catch-all **nesta execução** (R14, caso (a)). Sem ele, o cenário já aprovado "no mesmo lote, o primeiro catch-all poupa os demais endereços do domínio" deixaria de passar quando a linha de `domains` não tem estado de MX aproveitável.
+
+**Cenários:** dois novos em 7.3, nenhum alterado no texto; a realização do step "o domínio "D" marcado como catch-all" mudou (tabela da seção 7). Os `.feature` de `tests/acceptance/t6/` **já existem** e não foram editados; os cenários novos estão só nesta spec, aguardando inclusão pelo dono.
+
+**Achados da auditoria sem mudança de regra:** o marco 1 (DNS) e o contrato com a T4 batem e podem ser planejados já; a Questão 4 pode ser fechada (sem interferência com T3/T4); a Questão 9 (relógio no adaptador) continua aberta com a solução provisória de R18.
