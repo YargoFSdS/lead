@@ -107,3 +107,12 @@ O arquivo segue a regra de nome `campanha-<slug>-<UF>-<AAAAMMDD>.csv`. O identif
 1. Uma campanha genérica por CNAE (sem o classificador fino do nicho) é aceitável para a qualidade que você espera dos leads?
 2. A `porta1` aguenta rodar todas as UFs de uma vez para vários CNAEs, em tempo e memória? Existe limite conhecido?
 3. Ramo e revisão: você prefere receber a mudança como ramo no seu repositório ou como patch?
+
+## Emenda (2026-12-22): entrega pela API, sem pasta
+
+Aprovada pelo dono junto com o plano da tela de campanhas do RadarLead (`docs/planos/campanhas-tela.md`, no ramo `campanhas-tela` do RadarLead). Substitui o passo 2 acima.
+
+- **Entrega:** o serviço `campanhas` do RadarLead chama `POST /api/v1/imports` com o CSV (partes de até 9 MiB, abaixo do limite de 10 MiB) e depois `POST /api/v1/jobs` com `Idempotency-Key: radarlead:<import_id>`. A deduplicação é pelo sha256 do arquivo, que a T1 já faz. Não há job observador de pasta, nem componente novo do nosso lado.
+- **Só etapas gratuitas** no job enviado automaticamente (orçamento `0.00`). A passada paga continua manual, depois da estimativa.
+- **Chave:** a mesma `API_KEY` da nossa API, num secret do RadarLead (`runtime/secrets/leadbr_api_key.txt`), copiado no servidor sem passar por conversa ou log.
+- **Rede:** os dois sistemas na mesma VPS. A rede Docker externa `leadbr_radarlead` liga só a nossa `api` (alias `leadbr-api`) ao serviço `campanhas` do RadarLead. O `worker` e o `postgres` não entram nela (ADR-0006). O arquivo `compose.radarlead.yaml` acrescenta a rede; o `compose.yaml` de desenvolvimento não muda.

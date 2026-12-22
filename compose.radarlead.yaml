@@ -1,0 +1,14 @@
+# Integração com o RadarLead na mesma VPS (ADR-0009, emenda de 2026-12-22).
+# Uso: COMPOSE_FILE=compose.yaml:compose.prod.yaml:compose.radarlead.yaml
+# Antes: docker network create leadbr_radarlead
+# Só a api entra na rede; worker e postgres ficam fora (ADR-0006).
+services:
+  api:
+    networks:
+      radarlead:
+        aliases: [leadbr-api]
+
+networks:
+  radarlead:
+    external: true
+    name: leadbr_radarlead
