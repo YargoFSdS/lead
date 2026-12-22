@@ -23,10 +23,37 @@ def _verdicts(text: str) -> list[EmailVerdict]:
 
 def test_regex_literal_da_spec() -> None:
     expected = (
-        r"(?<![\w.%+-])[A-Za-z0-9._%+-]{1,64}@"
-        r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w-])"
+        r"(?<![\w.%+-])[A-Za-z0-9._%+-]{1,64}+@"
+        r"[A-Za-z0-9-]++(?:\.[A-Za-z0-9-]++)++(?![\w-])"
     )
     assert EMAIL_RE.pattern == expected
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "vendas@acme.com.br_setor",
+        "maria@gmail.com.br\u00b2",
+        "contato@mail.acme.c\u043em.br",  # o cirílico
+        "vendas@acme.com.brÁrea do cliente",
+        "contato@empresa.com.br\u00e9",
+    ],
+)
+def test_dominio_nao_e_recortado_por_backtracking(texto: str) -> None:
+    assert find_emails(texto) == []
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "contato@empresa.com.br.",
+        "Email: contato@empresa.com.br, tel",
+        "(contato@empresa.com.br)",
+        "contato@empresa.com.br\n",
+    ],
+)
+def test_pontuacao_de_frase_depois_do_dominio_continua_valida(texto: str) -> None:
+    assert [e[0] for e in find_emails(texto)] == ["contato@empresa.com.br"]
 
 
 # --- mailto: -------------------------------------------------------------

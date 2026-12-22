@@ -15,9 +15,9 @@ from selectolax.lexbor import LexborNode
 
 from app.domain.enums import PageKind
 from app.providers.http.codes import FetchCode
-from app.providers.http.html_structure import is_oversized
+from app.providers.http.html_structure import HtmlTooLarge
 from app.providers.http.url_guard import GuardedUrl, guard_url
-from app.services.contact_extraction.text import collapse, is_hidden, parse, visible_text_of
+from app.services.contact_extraction.text import TextIndex, collapse, parse
 
 # R15: comprimento máximo da URL de um link (a spec usa 300; guard_url tem o seu, de 2000).
 MAX_URL_LENGTH: Final = 300
@@ -170,9 +170,12 @@ def _has_keyword(normalized: str, kind: PageKind) -> bool:
     return any(f" {keyword} " in padded for keyword in _NORMALIZED_KEYWORDS[kind])
 
 
-def _anchor_text(node: LexborNode) -> str:
-    """Texto visível do `<a>`, ou aria-label/title quando ele é vazio (R15)."""
-    text = visible_text_of(node)  # o `a` já passou por is_hidden; só descende (R26)
+def _anchor_text(node: LexborNode, texts: TextIndex) -> str:
+    """Texto visível do `<a>`, ou aria-label/title quando ele é vazio (R15).
+
+    Lê só os primeiros ANCHOR_MAX_CHARS do índice de texto (uma descida para a página toda).
+    """
+    text = texts.text(node, ANCHOR_MAX_CHARS)
     if not text:
         attrs = node.attributes
         text = attrs.get("aria-label") or attrs.get("title") or ""
@@ -211,9 +214,10 @@ def _accepted_url(
     base_url: str,
     home: GuardedUrl | None,
     site_hosts: frozenset[str],
+    texts: TextIndex,
 ) -> str | None:
     """URL absoluta do link, ou None quando ele é descartado antes de pontuar (R15, R16)."""
-    if is_hidden(node):
+    if not texts.visible(node):
         return None
     rel = (node.attributes.get("rel") or "").lower().split()
     if "nofollow" in rel:
@@ -234,10 +238,10 @@ def _accepted_url(
     return url
 
 
-def _scores(url: str, node: LexborNode) -> dict[PageKind, int]:
+def _scores(url: str, node: LexborNode, texts: TextIndex) -> dict[PageKind, int]:
     """Pontuação do link por categoria: 2 no caminho, 1 só na âncora (R15)."""
     path_text = _normalize(_stem(unquote(urlsplit(url).path)))
-    anchor_text = _normalize(_anchor_text(node))
+    anchor_text = _normalize(_anchor_text(node, texts))
     scores: dict[PageKind, int] = {}
     for kind in VISIT_ORDER:
         if _has_keyword(path_text, kind):
@@ -255,21 +259,26 @@ def select_relevant_links(
     kinds: Sequence[PageKind],
 ) -> tuple[SelectedLink, ...]:
     """Uma página por categoria pedida, escolhida pelos links da home (R15, R16)."""
-    if is_oversized(html):
-        return ()  # R29: estrutura acima do teto, antes do parse
-    tree = parse(html)
+    try:
+        tree = parse(html)
+    except HtmlTooLarge:
+        return ()  # R29: estrutura acima do teto
     fqdn = site_fqdn.lower()
     site_hosts = frozenset({fqdn, f"www.{fqdn}"})
     home = _guarded_or_none(base_url)
 
     # Mesmo URL em várias âncoras: a pontuação de cada categoria é a maior delas.
     scores_by_url: dict[str, dict[PageKind, int]] = {}
+    root = tree.root
+    if root is None:
+        return ()
+    texts = TextIndex(root)  # uma descida: marca ocultos e indexa o texto de todos os nós
     for node in tree.css("a[href]")[:MAX_LINKS_CONSIDERED]:
-        url = _accepted_url(node, base_url=base_url, home=home, site_hosts=site_hosts)
+        url = _accepted_url(node, base_url=base_url, home=home, site_hosts=site_hosts, texts=texts)
         if url is None:
             continue
         merged = scores_by_url.setdefault(url, {})
-        for kind, score in _scores(url, node).items():
+        for kind, score in _scores(url, node, texts).items():
             merged[kind] = max(merged.get(kind, 0), score)
 
     # Cada link fica com a categoria de maior pontuação; empate vai para a primeira na ordem.

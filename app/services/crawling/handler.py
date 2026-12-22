@@ -25,12 +25,13 @@ from app.domain.enums import (
 )
 from app.domain.models import ContactClassification, StepContext, StepResult
 from app.domain.ports import StepHandler
+from app.providers.http.html_worker import run_isolated
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories.types import ContactUpsert, EvidenceCreate
 from app.services.contact_extraction import SiteContact, extract_contacts
-from app.services.contact_extraction.extractor import MAX_CONTACTS_PER_TYPE
+from app.services.contact_extraction.extractor import MAX_CONTACTS_PER_TYPE, skipped_result
 from app.services.crawling import queries
 from app.services.crawling.crawler import CrawlResult, CrawlStatus, DomainCrawler
 from app.services.crawling.merge import merge_contacts
@@ -149,11 +150,13 @@ class ContactsStepHandler:
             if result.status is CrawlStatus.TEMPORARY_FAILURE:
                 return result, {}, {}
             # R33: juntar -> teto -> supressão -> classificação, tudo fora de transação.
-            # R29: CPU pura sobre HTML de terceiros; fora do event loop.
+            # R29: CPU pura sobre HTML de terceiros; num processo filho com limite de memória e
+            # de tempo. Estouro vira página vazia contada em skipped_oversized.
             extractions = [
-                await asyncio.to_thread(
+                await run_isolated(
                     extract_contacts,
                     p.html,
+                    default=skipped_result(),
                     page_url=p.url,
                     page_kind=p.kind,
                     site_fqdn=target.fqdn,

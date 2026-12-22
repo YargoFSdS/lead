@@ -1,8 +1,18 @@
-"""Teto de estrutura do HTML, medido antes do parse (spec 04 R29).
+"""Teto de estrutura do HTML (spec 04 R29), em duas camadas.
 
-Páginas com dezenas de milhares de tags ou aninhamento muito profundo travam o parser e os
-percursos da árvore por minutos (custo quadrático). A varredura abaixo é linear, para assim que
-passa de um teto e nunca levanta. Os valores são conservadores: páginas reais ficam bem abaixo.
+1. `is_oversized` olha o texto antes do parse. É uma estimativa conservadora e de custo linear:
+   conta TODO `<` seguido de letra, `/`, `!` ou `?` como tag (sem pular comentário, script, style
+   nem atributo, que o parser real pode tratar de outro jeito), nunca devolve False por "fim não
+   encontrado" e só procura `>` numa janela curta. Quem engana a estimativa para menos ainda cai
+   na camada 2.
+2. `parse_html` mede a árvore real depois do parse (nós e profundidade, descida iterativa) e
+   recusa acima do teto, antes de qualquer percurso em Python.
+
+Calibração: página real grande (diretório de 2.600 filiais) tem ~47 mil tags (aberturas mais
+fechamentos) e ~25 mil nós; o teto de 80 mil tags e 150 mil nós deixa folga e ainda é barato.
+Reconstrução de elementos de formatação (`<b>` abertos + muitos `<p>`) multiplica nós por
+`abertos`; o orçamento abaixo limita essa multiplicação. O trabalho pesado roda ainda num processo
+filho com limite de memória e de tempo (`html_worker.py`).
 """
 
 from __future__ import annotations
@@ -10,12 +20,39 @@ from __future__ import annotations
 import re
 from typing import Final
 
-MAX_TAGS: Final = 20_000  # tags de abertura (script/style contam como uma)
-MAX_DEPTH: Final = 256  # profundidade aproximada de aninhamento
+from selectolax.lexbor import LexborHTMLParser
 
-_TAG_RE: Final = re.compile(r"<(!--|/?[A-Za-z][A-Za-z0-9:-]*)")
-# Nunca aninham na prática ou fecham sozinhas; não contam para a profundidade.
-_NO_DEPTH: Final = frozenset(
+MAX_TAGS: Final = 80_000  # todo `<` seguido de letra, `/`, `!` ou `?` (abertura ou fechamento)
+MAX_DEPTH: Final = 1024  # profundidade estimada de aninhamento (superestima)
+MAX_FORMATTING_BUDGET: Final = 250_000  # soma, por tag, dos elementos de formatação abertos
+MAX_NODES: Final = 150_000  # nós reais depois do parse
+MAX_TREE_DEPTH: Final = (
+    1024  # profundidade real depois do parse (site antigo aninhado chega a ~650)
+)
+GT_WINDOW: Final = 4096  # janela da busca de `>` (só em contexto SVG/MathML)
+
+_TAG_RE: Final = re.compile(r"<(?:(/?)([A-Za-z][^\s/>]*)|[/!?])")
+
+# Elementos de formatação: o parser os reconstrói a cada bloco novo enquanto estiverem abertos.
+_FORMATTING: Final = frozenset(
+    [
+        "a",
+        "b",
+        "big",
+        "code",
+        "em",
+        "font",
+        "i",
+        "nobr",
+        "s",
+        "small",
+        "strike",
+        "strong",
+        "tt",
+        "u",
+    ]
+)
+_VOID: Final = frozenset(
     [
         "area",
         "base",
@@ -31,65 +68,137 @@ _NO_DEPTH: Final = frozenset(
         "source",
         "track",
         "wbr",
-        "p",
-        "li",
-        "dt",
-        "dd",
-        "tr",
-        "td",
-        "th",
-        "thead",
-        "tbody",
-        "tfoot",
-        "option",
-        "optgroup",
     ]
 )
-_RAW_TEXT: Final = ("script", "style")
+# Fecham ou se encaixam sem aninhar na prática; não contam para a profundidade.
+_NO_DEPTH: Final = _VOID | frozenset(
+    ["p", "li", "dt", "dd", "tr", "td", "th", "thead", "tbody", "tfoot", "option", "optgroup"]
+)
+_FOREIGN_ROOTS: Final = frozenset({"svg", "math"})
+# Em conteúdo estrangeiro estas tags saem dele: `<div/>` nunca fecha sozinha.
+_BREAKOUT: Final = frozenset(
+    [
+        "b",
+        "big",
+        "blockquote",
+        "body",
+        "br",
+        "center",
+        "code",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "i",
+        "img",
+        "li",
+        "listing",
+        "menu",
+        "meta",
+        "nobr",
+        "ol",
+        "p",
+        "pre",
+        "ruby",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "strike",
+        "sub",
+        "sup",
+        "table",
+        "tt",
+        "u",
+        "ul",
+        "var",
+    ]
+)
+
+
+class HtmlTooLarge(Exception):
+    """A estrutura do HTML passa do teto (R29); nada foi percorrido."""
 
 
 def is_oversized(html: str) -> bool:
-    """Verdadeiro se o HTML passa de MAX_TAGS tags de abertura ou de MAX_DEPTH de profundidade."""
-    lowered: str | None = None
-    tags = depth = pos = 0
-    gt_missing = False
-    while True:
-        m = _TAG_RE.search(html, pos)
-        if m is None:
-            return False
-        name = m.group(1)
-        pos = m.end()
-        if name == "!--":
-            end = html.find("-->", pos)
-            if end < 0:
-                return False
-            pos = end + 3
-            continue
-        if name.startswith("/"):
-            depth = max(0, depth - 1)
-            continue
+    """Verdadeiro se a estimativa pré-parse passa de algum teto. Linear; nunca levanta."""
+    tags = depth = fmt_open = budget = foreign = 0
+    opened: dict[str, int] = {}
+    for m in _TAG_RE.finditer(html):
         tags += 1
         if tags > MAX_TAGS:
             return True
+        name = m.group(2)
+        if name is None:
+            continue  # `<!`, `<?`, `</` sem letra: contam como tag, nada mais
         name = name.lower()
-        if name in _RAW_TEXT:
-            if lowered is None:
-                lowered = html.lower()
-            end = lowered.find(f"</{name}", pos)
-            if end < 0:
-                return False
-            pos = end
+        if m.group(1):  # fechamento
+            if opened.get(name, 0) > 0:
+                opened[name] -= 1
+                if name in _FORMATTING:
+                    fmt_open -= 1
+                if name in _FOREIGN_ROOTS:
+                    foreign -= 1
+                depth -= 1
             continue
+        if name not in _FORMATTING:
+            budget += fmt_open
+            if budget > MAX_FORMATTING_BUDGET:
+                return True
         if name in _NO_DEPTH:
             continue
-        self_closing = False
-        if not gt_missing:
-            gt = html.find(">", pos)
-            if gt < 0:
-                gt_missing = True
-            else:
-                self_closing = html[gt - 1] == "/"
-        if not self_closing:
-            depth += 1
-            if depth > MAX_DEPTH:
-                return True
+        if (foreign or name in _FOREIGN_ROOTS) and name not in _BREAKOUT:
+            gt = html.find(">", m.end(), m.end() + GT_WINDOW)
+            if gt > 0 and html[gt - 1] == "/":
+                continue  # `<path/>` em SVG/MathML fecha sozinha
+        opened[name] = opened.get(name, 0) + 1
+        depth += 1
+        if name in _FORMATTING:
+            fmt_open += 1
+        if name in _FOREIGN_ROOTS:
+            foreign += 1
+        if depth > MAX_DEPTH:
+            return True
+    return False
+
+
+def tree_exceeds_limits(tree: LexborHTMLParser) -> bool:
+    """Mede nós e profundidade reais numa descida iterativa; para ao passar do teto."""
+    root = tree.root
+    if root is None:
+        return False
+    nodes = 0
+    stack = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_NODES or depth > MAX_TREE_DEPTH:
+            return True
+        child = node.child
+        while child is not None:
+            stack.append((child, depth + 1))
+            child = child.next
+    return False
+
+
+def parse_html(html: str) -> LexborHTMLParser:
+    """Parseia com os dois tetos; levanta `HtmlTooLarge` (R29). Erro do parser: documento vazio."""
+    if is_oversized(html):
+        raise HtmlTooLarge
+    try:
+        tree = LexborHTMLParser(html)
+    except Exception:
+        return LexborHTMLParser("")
+    if tree_exceeds_limits(tree):
+        raise HtmlTooLarge
+    return tree

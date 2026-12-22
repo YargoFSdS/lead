@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-from app.providers.http.html_structure import is_oversized
+from app.providers.http.html_structure import HtmlTooLarge, parse_html
 
 NEEDS_JS_MIN_VISIBLE_CHARS = 200
 
@@ -25,9 +25,10 @@ _SCRIPT_SIGNAL_COUNT = 3
 
 def page_needs_js(html: str) -> bool:
     """Diz se a página depende de JavaScript para mostrar conteúdo (R18)."""
-    if is_oversized(html):
-        return False  # R29: estrutura acima do teto; nem faz o parse
-    tree = LexborHTMLParser(html)
+    try:
+        tree = parse_html(html)
+    except HtmlTooLarge:
+        return False  # R29: estrutura acima do teto
     has_signal = (
         _has_noscript_javascript(tree)
         or _has_empty_app_root(tree)

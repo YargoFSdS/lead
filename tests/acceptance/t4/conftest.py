@@ -11,6 +11,7 @@ import asyncio
 import dataclasses
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from pytest_bdd import given, parsers, then
 from app.core.clock import FrozenClock
 from app.core.settings import Settings
 from app.domain.enums import DnsStatus
+from app.providers.http import html_worker
 from app.providers.http.ip_policy import IpPolicy
 from app.providers.http.safe_fetcher import SafeHttpFetcher
 from tests.conftest import Fakes
@@ -420,3 +422,11 @@ def _entao_n_requisicoes_no_caminho(n: str, caminho: str, t4: T4World) -> None:
 @then(parsers.re(r'nenhuma consulta DNS foi feita para "(?P<host>[^"]*)"'))
 def _entao_sem_consulta_dns_para(host: str, t4: T4World) -> None:
     assert t4.fakes.dns.host_calls.count(host) == 0
+
+
+@pytest.fixture(autouse=True)
+def _html_em_linha() -> Iterator[None]:
+    """R29: nos testes o trabalho sobre HTML roda em linha; o processo filho tem testes próprios."""
+    html_worker.use_inline(True)
+    yield
+    html_worker.use_inline(False)

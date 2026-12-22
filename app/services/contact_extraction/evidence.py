@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from typing import Final
 
 from app.domain.enums import ContactType, EvidenceSourceType
@@ -21,6 +21,13 @@ LABEL_MAX_CHARS: Final[int] = 80
 
 _CPF_RE: Final = re.compile(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}")
 _DIGITS_RE: Final = re.compile(r"\d{7,}")
+# Redação própria, mais larga que a extração (R22, R23): errar para o lado de esconder.
+_TOKEN_RE: Final = re.compile(r"\S+")
+_AT_SIGNS: Final = "@\uff20"  # @ e ＠ (largura total)
+_BRACKET_AT_RE: Final = re.compile(r"\[\s*(?:@|at)\s*\]", re.IGNORECASE)
+# 8 ou mais dígitos com separadores comuns de telefone/CPF/CNPJ no meio (`+351 912 345 678`).
+_DIGIT_RUN_RE: Final = re.compile(r"\d[\d\s().+-]{6,}\d")
+_MIN_DIGITS_REDACTED: Final = 8
 _CONTROL_RE: Final = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
 )
@@ -37,6 +44,62 @@ def _clean(text: str) -> str:
 
 def _overlaps(a: Span, b: Span) -> bool:
     return a[0] < b[1] and b[0] < a[1]
+
+
+def _address_like_spans(text: str) -> list[Span]:
+    """Trechos que parecem endereço de e-mail, sem depender da regex de extração (R27).
+
+    Todo token sem espaço com `@`, `＠` ou `[@]`; um `@` solto ou nas pontas puxa o token vizinho
+    (`x @y.z`, `x [ at ] y`). Linear: tokeniza uma vez e usa busca binária.
+    """
+    tokens = [m.span() for m in _TOKEN_RE.finditer(text)]
+    count = len(tokens)
+    marked: set[int] = set()
+    for i, (start, end) in enumerate(tokens):
+        token = text[start:end]
+        if "@" not in token and "\uff20" not in token:
+            continue
+        marked.add(i)
+        if token[0] in _AT_SIGNS and i > 0:
+            marked.add(i - 1)
+        if token[-1] in _AT_SIGNS and i + 1 < count:
+            marked.add(i + 1)
+    starts = [start for start, _ in tokens]
+    for m in _BRACKET_AT_RE.finditer(text):
+        first = bisect_right(starts, m.start()) - 1
+        last = bisect_right(starts, m.end() - 1) - 1
+        marked.update(range(first, last + 1))
+        if tokens[first][0] == m.start() and first > 0:
+            marked.add(first - 1)
+        if tokens[last][1] == m.end() and last + 1 < count:
+            marked.add(last + 1)
+    return [tokens[i] for i in sorted(marked)]
+
+
+def _digit_run_spans(text: str) -> list[Span]:
+    """Sequências de dígitos e separadores com 8 ou mais dígitos (telefone, CPF, CNPJ)."""
+    return [
+        m.span()
+        for m in _DIGIT_RUN_RE.finditer(text)
+        if sum(ch.isdigit() for ch in m.group()) >= _MIN_DIGITS_REDACTED
+    ]
+
+
+def _subtract(cut: Span, keep: list[Span], text: str) -> list[Span]:
+    """`cut` sem os trechos em `keep`; sobra só o que tem letra ou dígito (pontuação não é dado)."""
+    pieces = [cut]
+    for k in keep:
+        rest: list[Span] = []
+        for a, b in pieces:
+            if not _overlaps((a, b), k):
+                rest.append((a, b))
+                continue
+            if a < k[0]:
+                rest.append((a, k[0]))
+            if k[1] < b:
+                rest.append((k[1], b))
+        pieces = rest
+    return [(a, b) for a, b in pieces if any(ch.isalnum() for ch in text[a:b])]
 
 
 WINDOW_MARGIN_CHARS: Final[int] = 300  # >= 80 / (3/7): a redação nunca encolhe mais que isso
@@ -61,6 +124,8 @@ class _Scan:
         spans += [(s, e) for _e164, _raw, s, e in phones]
         spans += [m.span() for m in _CPF_RE.finditer(text)]
         spans += [m.span() for m in _DIGITS_RE.finditer(text)]
+        spans += _address_like_spans(text)
+        spans += _digit_run_spans(text)
         spans.sort()
         self.others = spans
         self.starts = [s for s, _ in spans]
@@ -124,7 +189,9 @@ def _redact(
         lo = max(0, center[0] - WINDOW_MARGIN_CHARS)
         hi = min(len(text), center[1] + WINDOW_MARGIN_CHARS)
     candidates = scan.near(lo, hi) if windowed else scan.others
-    cuts = [s for s in candidates if not any(_overlaps(s, p) for p in own)]
+    # O que toca o valor próprio perde só a parte de fora dele; o resto continua redigido.
+    cuts = [piece for s in candidates for piece in _subtract(s, own, text)]
+    cuts.sort()
     merged: list[list[int]] = []
     for start, end in cuts:
         start, end = max(start, lo), min(end, hi)

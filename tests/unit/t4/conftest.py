@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -10,6 +10,7 @@ import pytest
 from app.core.clock import FrozenClock
 from app.core.settings import Settings
 from app.providers.fakes import FakeDnsResolver
+from app.providers.http import html_worker
 from app.providers.http.ip_policy import IpPolicy
 from app.providers.http.safe_fetcher import SafeHttpFetcher
 from tests.fixtures.t4.concorrencia import LockingRateLimits
@@ -38,3 +39,11 @@ def make_fetcher(
         return SafeHttpFetcher(**args)
 
     return make
+
+
+@pytest.fixture(autouse=True)
+def _html_em_linha() -> Iterator[None]:
+    """R29: nos testes o trabalho sobre HTML roda em linha; o processo filho tem testes próprios."""
+    html_worker.use_inline(True)
+    yield
+    html_worker.use_inline(False)

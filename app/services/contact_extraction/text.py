@@ -11,6 +11,8 @@ import re
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
+from app.providers.http.html_structure import parse_html
+
 # Tags removidas com o conteúdo (R26). Comentários também saem (tag "-comment").
 REMOVED_TAGS = frozenset(
     {
@@ -66,11 +68,11 @@ BLOCK_TAGS = frozenset(
 
 
 def parse(html: str) -> LexborHTMLParser:
-    """Parseia o HTML; nunca levanta (erro do parser vira documento vazio)."""
-    try:
-        return LexborHTMLParser(html)
-    except Exception:
-        return LexborHTMLParser("")
+    """Parseia o HTML com os tetos de estrutura (R29); `HtmlTooLarge` se passar deles.
+
+    Erro do parser vira documento vazio.
+    """
+    return parse_html(html)
 
 
 def _children(node: LexborNode) -> list[LexborNode]:
@@ -82,21 +84,64 @@ def _children(node: LexborNode) -> list[LexborNode]:
     return out
 
 
-_ZERO_RE = re.compile(r"(?:0+\.?0*|\.0+)(?:[a-z]+|%)?")
+_CSS_COMMENT_RE = re.compile(r"/\*.*?(?:\*/|$)", re.DOTALL)  # sem fechamento vai até o fim
+_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))", re.DOTALL)
+_CSS_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?")
+_ZERO_BELOW = 0.01  # abaixo disto o texto não é legível: vale como zero (R26)
+
+
+def _unescape_css(match: re.Match[str]) -> str:
+    code = match.group(1)
+    if code is None:
+        return match.group(2)
+    value = int(code, 16)
+    return chr(value) if 0 < value <= 0x10FFFF and not 0xD800 <= value <= 0xDFFF else "\ufffd"
+
+
+def _clean_css(style: str) -> str:
+    """Minúsculas, sem comentários e com escapes `\\30 ` resolvidos (como o navegador lê)."""
+    return _CSS_ESCAPE_RE.sub(_unescape_css, _CSS_COMMENT_RE.sub("", style)).lower()
 
 
 def _is_zero_value(value: str) -> bool:
-    """Verdadeiro para 0, 0.0, .0, 00 seguidos de qualquer unidade (letras ou %)."""
-    return _ZERO_RE.fullmatch(value) is not None
+    """Verdadeiro se o número do início do valor é menor que 0,01 (`0`, `+0`, `0e0px`, `1e-9`).
+
+    `calc(` é aberto e só o primeiro operando é lido (`calc(0px)` zera; `calc(1px + 0px)` não).
+    """
+    value = value.strip()
+    while value.startswith("calc("):
+        value = value[5:].lstrip()
+    match = _CSS_NUMBER_RE.match(value)
+    return match is not None and float(match.group()) < _ZERO_BELOW
+
+
+def _font_shorthand_size_is_zero(value: str) -> bool:
+    """`font: [estilo] [peso] tamanho[/altura] família`: o tamanho é o primeiro número com unidade
+    (ou o zero sem unidade); um número inteiro sem unidade e diferente de zero é peso."""
+    for token in value.split():
+        head = token.partition("/")[0]
+        match = _CSS_NUMBER_RE.match(head)
+        if match is None:
+            if head.startswith("calc("):
+                return _is_zero_value(head)
+            continue
+        if head == match.group() and float(head) != 0:
+            continue  # peso (700): segue procurando o tamanho
+        return float(match.group()) < _ZERO_BELOW
+    return False
 
 
 def _zero_hides(style: str) -> bool:
-    """Verdadeiro se alguma declaração font-size/opacity tem valor zero (R26), em tempo linear."""
-    for declaration in style.lower().split(";"):
+    """Verdadeiro se alguma declaração font-size/opacity/font tem valor zero (R26); linear."""
+    for declaration in style.split(";"):
         name, sep, value = declaration.partition(":")
-        if not sep or "".join(name.split()) not in ZERO_HIDDEN_PROPERTIES:
+        if not sep:
             continue
-        if _is_zero_value("".join(value.partition("!")[0].split())):
+        name = "".join(name.split())
+        value = value.partition("!")[0]
+        if name in ZERO_HIDDEN_PROPERTIES and _is_zero_value(value):
+            return True
+        if name == "font" and _font_shorthand_size_is_zero(value):
             return True
     return False
 
@@ -116,8 +161,9 @@ def _hidden_here(node: LexborNode) -> bool:
         return True
     style = attrs.get("style")
     if style:
-        normalized = "".join(style.split()).lower()
-        return any(marker in normalized for marker in HIDDEN_STYLES) or _zero_hides(style)
+        css = _clean_css(style)
+        normalized = "".join(css.split())
+        return any(marker in normalized for marker in HIDDEN_STYLES) or _zero_hides(css)
     return False
 
 
@@ -197,14 +243,19 @@ class TextIndex:
             stack.append((node, True))
             stack.extend((c, False) for c in reversed(_children(node)) if not _hidden_here(c))
 
-    def text(self, node: LexborNode) -> str:
+    def visible(self, node: LexborNode) -> bool:
+        """Verdadeiro se o nó foi alcançado sem passar por elemento oculto ou removido (R26)."""
+        return node in self._ranges
+
+    def text(self, node: LexborNode, limit: int = BLOCK_TEXT_MAX_CHARS) -> str:
+        """Primeiros `limit` caracteres do texto visível do nó (custo proporcional ao corte)."""
         span = self._ranges.get(node)
         if span is None:
-            return visible_text_of(node)[:BLOCK_TEXT_MAX_CHARS]
+            return visible_text_of(node)[:limit]
         lo, hi = span
-        end = bisect.bisect_right(self._cum, self._cum[lo] + BLOCK_TEXT_MAX_CHARS, lo, hi + 1) - 1
-        joined = " ".join(self._pieces[lo : max(end, min(lo + 1, hi))])
-        return joined[:BLOCK_TEXT_MAX_CHARS]
+        # Primeiro fragmento que cruza o corte; entra inteiro e o `[:limit]` final apara.
+        stop = min(bisect.bisect_right(self._cum, self._cum[lo] + limit, lo, hi + 1), hi)
+        return " ".join(self._pieces[lo:stop])[:limit]
 
 
 def visible_text(html: str) -> str:

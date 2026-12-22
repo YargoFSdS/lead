@@ -323,11 +323,31 @@ def test_markup_em_arvore_profunda_e_linear() -> None:
     html = (
         "<div>" * 5000 + f'<a data-cfemail="{VENDAS}">x</a>' + 'x@y<b style="direction:rtl">' * 2000
     )
+    from selectolax.lexbor import LexborHTMLParser
+
     t0 = time.perf_counter()
-    tree = parse(html)
+    tree = LexborHTMLParser(html)  # sem os tetos de R29: mede só os percursos
     find_cf_markup(tree)
     count_unrecoverable(tree)
     assert time.perf_counter() - t0 < 3.0
+
+
+def test_ancoras_cloudflare_aninhadas_nao_refazem_a_descida() -> None:
+    html = '<a href="/cdn-cgi/l/email-protection"><b>' * 1500 + "<i>x</i>" * 1500
+    from selectolax.lexbor import LexborHTMLParser
+
+    t0 = time.perf_counter()
+    hits = find_cf_markup(LexborHTMLParser(html))  # sem os tetos de R29: mede só o percurso
+
+    assert time.perf_counter() - t0 < 2.0
+    assert len(hits) == 1500  # nenhuma tem data-cfemail visível dentro: todas são D6 sem código
+
+
+def test_ancora_cloudflare_com_cfemail_visivel_dentro_nao_e_irrecuperavel() -> None:
+    html = f'<a href="/cdn-cgi/l/email-protection"><span data-cfemail="{VENDAS}">x</span></a>'
+    achados = find_cf_markup(parse(html))
+
+    assert [(h.code, h.decoded) for h in achados] == [("D5", "vendas@empresa.example")]
 
 
 def test_arvore_vazia() -> None:

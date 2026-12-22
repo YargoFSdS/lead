@@ -18,7 +18,7 @@ from selectolax.lexbor import LexborHTMLParser, LexborNode
 from app.core.normalize import normalize_email, normalize_phone_br, registrable_domain
 from app.domain.enums import ContactType, EvidenceSourceType, PageKind
 from app.domain.models import ExtractedContact
-from app.providers.http.html_structure import is_oversized
+from app.providers.http.html_structure import HtmlTooLarge
 from app.services.contact_extraction.emails import (
     EmailVerdict,
     clean_email,
@@ -470,6 +470,11 @@ def _extract(
     return ExtractionResult(contacts=contacts, counters=counters)
 
 
+def skipped_result() -> ExtractionResult:
+    """Resultado de uma página que não pôde ser processada (R29): vazio, contado como oversized."""
+    return _empty(skipped_oversized=1)
+
+
 def _rank_order(occ: Occurrence) -> tuple[int, int]:
     return (_STRENGTH[occ.source], occ.order)
 
@@ -483,9 +488,9 @@ def extract_contacts(
     captured_at: datetime,
 ) -> ExtractionResult:
     try:
-        if is_oversized(html):
-            return _empty(skipped_oversized=1)  # R29: estrutura acima do teto, antes do parse
         return _extract(html, page_url, page_kind, site_fqdn, captured_at)
+    except HtmlTooLarge:
+        return _empty(skipped_oversized=1)  # R29: estrutura acima do teto
     except Exception:
         # R29: conteúdo hostil nunca levanta; o erro não é logado (poderia carregar dado da página),
         # mas fica contado.

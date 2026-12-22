@@ -6,7 +6,6 @@ HTTPX: a política de robots.txt, o ritmo e o SSRF ficam no fetcher (spec 04 §1
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -19,7 +18,8 @@ from app.domain.enums import FetchStatus, PageKind
 from app.domain.fetching import is_retryable
 from app.domain.models import FetchedPage
 from app.domain.ports import PageFetcher
-from app.services.crawling.links import select_relevant_links
+from app.providers.http.html_worker import run_isolated
+from app.services.crawling.links import SelectedLink, select_relevant_links
 
 
 class CrawlStatus(StrEnum):
@@ -46,6 +46,7 @@ class CrawlResult:
     retry_after_seconds: float | None
 
 
+_NO_LINKS: Final[tuple[SelectedLink, ...]] = ()  # R29: estouro no filho = sem páginas secundárias
 DEFAULT_KINDS: Final = (
     PageKind.HOME,
     PageKind.CONTACT,
@@ -146,10 +147,11 @@ class DomainCrawler:
             max_pages or self._settings.max_pages_per_domain,
             self._settings.max_pages_per_domain,
         )
-        # R29: CPU pura sobre HTML de terceiros; fora do event loop.
-        escolhidas = await asyncio.to_thread(
+        # R29: CPU pura sobre HTML de terceiros; num processo filho (estouro = sem links).
+        escolhidas = await run_isolated(
             select_relevant_links,
             home.text or "",
+            default=_NO_LINKS,
             base_url=home.final_url,
             site_fqdn=fqdn,
             kinds=kinds,

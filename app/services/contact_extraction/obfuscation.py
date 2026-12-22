@@ -159,14 +159,29 @@ def _walk_visible(root: LexborNode | None) -> Iterator[LexborNode]:
         stack.extend(_children(node)[::-1])
 
 
-def _has_visible_cfemail(anchor: LexborNode) -> bool:
-    return any("data-cfemail" in n.attributes for n in _walk_visible(anchor))
+def _ancestors_of_cfemail(visible: list[LexborNode]) -> set[LexborNode]:
+    """Ancestrais de algum elemento visível com data-cfemail, numa passada só (amortizada).
+
+    A subida de cada elemento para ao encontrar um ancestral já marcado; âncoras aninhadas não
+    refazem a descida da subárvore (R29).
+    """
+    marked: set[LexborNode] = set()
+    for node in visible:
+        if "data-cfemail" not in node.attributes:
+            continue
+        parent = node.parent
+        while parent is not None and parent not in marked:
+            marked.add(parent)
+            parent = parent.parent
+    return marked
 
 
 def find_cf_markup(tree: LexborHTMLParser) -> list[MarkupHit]:
     """D5 e D6 (R25), só em elemento visível, em ordem de documento. Nunca requisita o link."""
     hits: list[MarkupHit] = []
-    for node in _walk_visible(tree.root):
+    visible = list(_walk_visible(tree.root))
+    with_cfemail_inside = _ancestors_of_cfemail(visible)
+    for node in visible:
         attrs = node.attributes
         value = attrs.get("data-cfemail")
         if value is not None:
@@ -176,7 +191,7 @@ def find_cf_markup(tree: LexborHTMLParser) -> list[MarkupHit]:
             fragment = href.partition("#")[2]
             if fragment:
                 hits.append(MarkupHit(node=node, code="D6", decoded=decode_cfemail(fragment)))
-            elif not _has_visible_cfemail(node):
+            elif node not in with_cfemail_inside:
                 hits.append(MarkupHit(node=node, code="D6", decoded=None))
     return hits
 

@@ -30,6 +30,7 @@ from app.providers.http.body import (
 )
 from app.providers.http.codes import FETCH_STATUS_BY_CODE, FetchCode, FetchOutcome
 from app.providers.http.headers import parse_retry_after, request_headers, validate_user_agent
+from app.providers.http.html_worker import run_isolated
 from app.providers.http.ip_policy import IpPolicy
 from app.providers.http.needs_js import page_needs_js
 from app.providers.http.pacing import HostPacer, exceeds_ceiling
@@ -245,7 +246,7 @@ class SafeHttpFetcher:
         client.cookies.jar.set_policy(_NoCookies())
         return client
 
-    def _finish(
+    async def _finish(
         self,
         call: _Call,
         requested: str,
@@ -259,6 +260,10 @@ class SafeHttpFetcher:
         """Monta o resultado e loga o salto (R12: nunca caminho, query, corpo nem Location)."""
         text = decode_body(ex.body or b"", ex.content_type) if code is None else None
         status = FetchStatus.OK if code is None else FETCH_STATUS_BY_CODE[code]
+        # R29: parse de HTML de terceiros num processo filho; estouro = não depende de JS.
+        needs_js = (
+            await run_isolated(page_needs_js, text, default=False) if text is not None else False
+        )
         page = FetchedPage(
             requested_url=_redact_url(requested),
             final_url=_redact_url(final),
@@ -268,7 +273,7 @@ class SafeHttpFetcher:
             text=text,
             fetched_at=self._clock.now(),
             retry_after_seconds=ex.retry_after,
-            needs_js=page_needs_js(text) if text is not None else False,
+            needs_js=needs_js,
         )
         logger.info(
             "fetch.hop",
@@ -293,18 +298,18 @@ class SafeHttpFetcher:
         while True:
             guarded = guard_url(current)  # passo 1 (e R6: cada salto passa por R1 a R5)
             if isinstance(guarded, FetchCode):
-                return self._finish(
+                return await self._finish(
                     call, url, current, guarded, hop=hop, guarded=None, ex=_Exchange()
                 )
             logical = f"{guarded.scheme}://{guarded.host}{guarded.path_and_query}"
             ip = await self._resolve(call, guarded.host)  # passo 2
             if isinstance(ip, FetchCode):
-                return self._finish(
+                return await self._finish(
                     call, url, logical, ip, hop=hop, guarded=guarded, ex=_Exchange()
                 )
             policy = await self._robots(call, guarded, ip)  # passo 3
             if guarded.host in call.mismatched:
-                return self._finish(  # R5: nada vai à conexão que terminou em outro IP
+                return await self._finish(  # R5: nada vai à conexão que terminou em outro IP
                     call,
                     url,
                     logical,
@@ -314,7 +319,7 @@ class SafeHttpFetcher:
                     ex=_Exchange(),
                 )
             if policy.status == "UNAVAILABLE":
-                return self._finish(
+                return await self._finish(
                     call,
                     url,
                     logical,
@@ -324,7 +329,7 @@ class SafeHttpFetcher:
                     ex=_Exchange(),
                 )
             if not policy.allows(logical):
-                return self._finish(
+                return await self._finish(
                     call,
                     url,
                     logical,
@@ -334,7 +339,7 @@ class SafeHttpFetcher:
                     ex=_Exchange(),
                 )
             if exceeds_ceiling(policy.crawl_delay) and guarded.path_and_query != "/":
-                return self._finish(  # passo 3b: só a raiz da origem é servida
+                return await self._finish(  # passo 3b: só a raiz da origem é servida
                     call,
                     url,
                     logical,
@@ -349,10 +354,12 @@ class SafeHttpFetcher:
             if guarded.host in call.mismatched:
                 ex = _Exchange(code=FetchCode.ADDRESS_MISMATCH, http_status=ex.http_status)
             if ex.code is not None or ex.location is None:
-                return self._finish(call, url, logical, ex.code, hop=hop, guarded=guarded, ex=ex)
+                return await self._finish(
+                    call, url, logical, ex.code, hop=hop, guarded=guarded, ex=ex
+                )
             hop += 1  # passo 7
             if hop > MAX_REDIRECTS:
-                return self._finish(
+                return await self._finish(
                     call,
                     url,
                     logical,
