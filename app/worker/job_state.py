@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from uuid import UUID
 
 from app.domain.deps import Deps
@@ -23,3 +24,14 @@ async def cancel_job(deps: Deps, job_id: UUID) -> bool:
             await items_repo.cancel_open_items(session, job_id, now=now)
         await session.commit()
     return changed
+
+
+ALLOWED_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = {}  # provisório (T7)
+
+
+def can_transition(current: JobStatus, to: JobStatus) -> bool:
+    raise NotImplementedError("T7: can_transition")
+
+
+def allowed_sources(to: JobStatus) -> frozenset[JobStatus]:
+    raise NotImplementedError("T7: allowed_sources")

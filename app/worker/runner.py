@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Mapping
 from uuid import UUID
 
@@ -315,3 +316,39 @@ async def run_worker(
         if stop.is_set():
             break
         await deps.clock.sleep(1.0)
+
+
+class Worker:
+    """Worker real da T7 (spec 07 §5). Hoje só o esqueleto: todo método levanta."""
+
+    def __init__(
+        self,
+        deps: Deps,
+        handlers: Mapping[Step, StepHandler],
+        *,
+        rng: random.Random | None = None,
+        step_timeout_seconds: float | None = None,
+        shutdown_grace_seconds: float | None = None,
+        idle_sleep_seconds: float | None = None,
+    ) -> None:
+        self._deps = deps
+        self._handlers = handlers
+        self._rng = rng
+        self._step_timeout_seconds = step_timeout_seconds
+        self._shutdown_grace_seconds = shutdown_grace_seconds
+        self._idle_sleep_seconds = idle_sleep_seconds
+
+    async def start(self) -> None:
+        raise NotImplementedError("T7: Worker.start")
+
+    async def run_cycle(self) -> int:
+        raise NotImplementedError("T7: Worker.run_cycle")
+
+    async def drain(self) -> None:
+        raise NotImplementedError("T7: Worker.drain")
+
+    def request_shutdown(self, *, immediate: bool = False) -> None:
+        raise NotImplementedError("T7: Worker.request_shutdown")
+
+    async def shutdown(self) -> None:
+        raise NotImplementedError("T7: Worker.shutdown")
