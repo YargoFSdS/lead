@@ -25,7 +25,7 @@ Transformar uma base existente de empresas em uma base B2B enriquecida, pesquis�
 
 A unidade principal é a empresa identificada pelo CNPJ, e não o e-mail do proprietário. O sistema deve:
 
-- Importar empresas e contatos existentes sem duplicação.
+- Importar empresas e contatos existentes sem duplicação. A entrada principal é a lista exportada pelo RadarLead (ADR-0008).
 - Descartar cedo as empresas que não estão ativas no cadastro da Receita.
 - Identificar o site e o domínio de e-mail oficiais e confirmar o vínculo por evidências.
 - Extrair e classificar e-mails e telefones publicamente divulgados (no site da empresa ou no cadastro da Receita).
@@ -37,9 +37,9 @@ A unidade principal é a empresa identificada pelo CNPJ, e não o e-mail do prop
 
 ### Escopo do MVP
 
-**Dentro:** importação CSV, cruzamento com o cadastro da Receita, resolução de domínio (gratuita e paga), coleta de contatos publicados no site e no cadastro da Receita, validações, fila de jobs com orçamento, exportação CSV e supressão.
+**Dentro:** importação CSV (lista exportada pelo RadarLead ou CSV genérico), registro cadastral a partir da lista (situação e sinal de domínio), resolução de domínio (gratuita e paga), coleta de contatos publicados no site e dos contatos cadastrais que vêm na lista, validações, fila de jobs com orçamento, exportação CSV e supressão.
 
-**Fora:** disparo de e-mails, WhatsApp, prospecção automatizada, raspagem de áreas autenticadas, contorno de CAPTCHAs, descoberta de endereços por adivinhação, renderização de JavaScript, painel, multi-tenant, RBAC e consulta paga de telefone.
+**Fora:** carga dos dados abertos da Receita (o RadarLead já mantém essa base; ADR-0008), leitura do banco ou do JSON do RadarLead, disparo de e-mails, WhatsApp, prospecção automatizada, raspagem de áreas autenticadas, contorno de CAPTCHAs, descoberta de endereços por adivinhação, renderização de JavaScript, painel, multi-tenant, RBAC e consulta paga de telefone.
 
 ---
 
@@ -60,8 +60,8 @@ A unidade principal é a empresa identificada pelo CNPJ, e não o e-mail do prop
 
 ```mermaid
 flowchart TD
-    A[CSV / base existente] --> B[Importação e normalização]
-    B --> C[Cadastro da Receita: situação e sinal de domínio]
+    A[Lista exportada pelo RadarLead ou CSV genérico] --> B[Importação e normalização]
+    B --> C[Registro cadastral a partir da lista: situação e sinal de domínio]
     C --> D{Empresa ativa?}
     D -->|Não| X[Encerrar sem custo]
     D -->|Sim| E[Domínio gratuito: informado, e-mail, raiz do CNPJ, heurística]
@@ -97,7 +97,7 @@ A busca externa roda no máximo `MAX_SEARCHES_PER_COMPANY` vezes por empresa. Se
 | E-mails | email-validator |
 | Telefones | phonenumbers |
 | Domínio registrável | Public Suffix List embutida (sem consulta à rede) |
-| Dados tabulares | Polars |
+| Dados tabulares | Polars (base da Receita, T2); importação de CSV da T1 com `csv` da stdlib em streaming (pedido t1-003) |
 | IA | SDK oficial do provedor atrás de `CompanyMatcher`, resposta estruturada |
 | Testes | pytest + respx |
 | Qualidade | Ruff + mypy |
@@ -121,6 +121,7 @@ Cada alternativa em aberto vira divergência entre subagentes. Estas escolhas va
 | Cache e limites | Postgres e memória | Reavaliar Redis quando houver mais de um processo worker |
 | JavaScript | Sem Playwright | `needs_js` contado no piloto |
 | Telefone | Só `phonenumbers` | Sem estados de linha ativa ou inativa |
+| Entrada principal | Lista exportada pelo RadarLead (CSV), por troca de arquivos | ADR-0008; Opção A depois do piloto |
 | Contato do cadastro da Receita | E-mail e telefones 1 e 2 são lidos, validados e exportados com origem `REGISTRY` | ADR-0005. O domínio do e-mail continua sendo sinal para a descoberta de domínio |
 | E-mail com cara de pessoa física em site | É persistido e exportado, marcado `looks_personal = true` | ADR-0005 |
 | Endereço ofuscado (Cloudflare, "arroba", entidades) | É desofuscado e marcado `deobfuscated = true` | ADR-0005. Imagem com texto continua fora (sem OCR) |
@@ -214,25 +215,31 @@ Regras de posse:
 
 ### 6.1 Importação
 
-Formato CSV de entrada:
+Há dois formatos de entrada, pelos mesmos pontos de entrada (`POST /imports` e `import-companies --file`). O formato é reconhecido pelo cabeçalho; não há opção para escolher.
+
+**Lista exportada pelo RadarLead (entrada principal, ADR-0008).** É o CSV de `radarlead --nicho <slug> exportar --uf <UF>`, lido como ele é, sem editar o arquivo. Um arquivo é uma importação; o nicho e a UF ficam no nome do arquivo. Dela são lidos o CNPJ, a razão social, o nome de exibição, o município, a UF, o site, o e-mail, os dois telefones e o WhatsApp; as demais colunas nunca são lidas. E-mail e telefones entram como contatos de origem `REGISTRY`; o WhatsApp, como telefone de origem `IMPORT`. Lead sem CNPJ é rejeitado. O JSON, o XLSX e o resumo que o RadarLead grava ao lado do CSV nunca são abertos. O contrato do arquivo está em `docs/provider-contracts.md`.
+
+**CSV genérico:**
 
 ```csv
 cnpj,razao_social,nome_fantasia,cidade,uf,website,email,telefone
 <CNPJ_VALIDO>,Empresa Exemplo Ltda,Empresa Exemplo,Niterói,RJ,https://empresa.example,contato@empresa.example,
 ```
 
-Exemplo fictício. Só `cnpj` é obrigatório. CNPJ é texto, nunca inteiro, e a validação cobre o formato alfanumérico. A razão social de empresário individual pode conter CPF: a normalização remove a sequência e ela nunca é logada nem enviada a provedores. Linhas inválidas são relatadas com número de linha e motivo, sem copiar dados da linha. O arquivo bruto não é guardado. Detalhe em `docs/specs/01-ingestao.md`.
+Exemplo fictício. Só `cnpj` é obrigatório. Os contatos do CSV genérico entram com origem `IMPORT`.
+
+Vale para os dois formatos: CNPJ é texto, nunca inteiro, e a validação cobre o formato alfanumérico. A razão social de empresário individual pode conter CPF: a normalização remove a sequência e ela nunca é logada nem enviada a provedores. Linhas inválidas são relatadas com número de linha e motivo, sem copiar dados da linha. O arquivo bruto não é guardado. Detalhe em `docs/specs/01-ingestao.md`.
 
 ### 6.2 Cadastro da Receita
 
-A base aberta do CNPJ é cruzada com os CNPJs importados, em streaming, sem carregar a base inteira no banco. Dela saem três coisas:
+Este projeto não carrega os dados abertos do CNPJ: o RadarLead já mantém essa base e só exporta empresas que estavam ativas nela (ADR-0008). O registro cadastral de cada empresa nasce da mesma lista do RadarLead, lida uma segunda vez por `registry load`, depois da importação:
 
-- **Situação cadastral.** Empresa suspensa, inapta, baixada ou nula encerra o pipeline sem custo.
-- **Contatos cadastrais.** E-mail e telefones 1 e 2 viram contatos da empresa com origem `REGISTRY`, validados como os demais.
-- **Sinal de domínio.** O domínio do e-mail cadastrado vira candidato quando não é de provedor gratuito.
-- **Domínio de terceiro.** Domínio que aparece em muitas raízes de CNPJ distintas (contabilidades, por exemplo) é marcado como compartilhado e nunca confirma automaticamente.
+- **Situação cadastral.** Toda empresa da lista é registrada como ativa (premissa a confirmar com o autor do RadarLead antes do piloto), com a data da base do RadarLead informada pelo operador (`--snapshot`). Empresa importada sem registro (CSV genérico, ou lista ainda não carregada) encerra o pipeline sem custo, assim como empresa suspensa, inapta, baixada ou nula quando a situação vier informada.
+- **Contatos cadastrais.** O e-mail e os telefones 1 e 2 da lista viram contatos da empresa com origem `REGISTRY` (ADR-0005), validados como os demais. Quem os grava é a importação (§6.1).
+- **Sinal de domínio.** O domínio do e-mail da lista vira candidato quando não é de provedor gratuito.
+- **Domínio de terceiro.** A contagem de raízes de CNPJ por domínio na base inteira deixa de existir. O RadarLead já esvazia e-mail de contador, e a descoberta de domínio continua marcando como compartilhado o domínio vinculado a muitas raízes (§6.4).
 
-Também saem o e-mail e os telefones 1 e 2, gravados como contatos de origem `REGISTRY` da empresa (ADR-0005). O quadro societário não é lido. Detalhe em `docs/specs/02-receita.md`.
+Natureza jurídica e CNAE ficam vazios enquanto a lista não os trouxer. O quadro societário não é lido. A carga dos dados abertos fica suspensa, com o texto preservado na spec. Detalhe em `docs/specs/02-receita.md`.
 
 ### 6.3 Descoberta de domínio
 
@@ -349,7 +356,8 @@ Regras:
 
 | Integração | Uso | Quando |
 |---|---|---|
-| Dados abertos do CNPJ (Receita) | Situação cadastral, sinal de domínio e contatos cadastrais | Fase 1, T2 |
+| RadarLead (exportação CSV, troca de arquivos) | Lista de empresas, contatos cadastrais, situação e sinal de domínio | Fase 1, T1 e T2 |
+| Dados abertos do CNPJ (Receita) | Não são carregados aqui; o RadarLead já mantém essa base (ADR-0008) | Suspenso |
 | Brave Search API | Busca de domínios | Fase 1, T3 |
 | OpenAI | Matcher na zona cinzenta | Fase 1, T3 |
 | MillionVerifier | Entregabilidade de e-mail | Fase 1, T6 |
@@ -571,10 +579,12 @@ docker compose logs -f worker
 Linha de comando:
 
 ```bash
-docker compose exec api python -m app.cli import-companies --file /data/base.csv
-docker compose exec api python -m app.cli registry load --dir /data/rfb/2026-12 --snapshot 2026-12
+docker compose exec api python -m app.cli import-companies --file /data/radarlead/barbearias-SC.csv
+docker compose exec api python -m app.cli registry load --dir /data/radarlead --snapshot 2026-12
 docker compose exec api python -m app.cli eval-domains --golden tests/golden/domains.csv
 ```
+
+Os dois primeiros comandos leem a mesma lista do RadarLead, nessa ordem: primeiro a importação, depois o registro. `--snapshot` é o mês da base da Receita que o RadarLead usou.
 
 A documentação OpenAPI fica em http://localhost:8000/docs em desenvolvimento e é desabilitada em produção.
 
@@ -626,6 +636,7 @@ Evitar divisão por zero; contabilizar taxas, tentativas, resultados sem respost
 - Não executar código retornado por um site ou pelo LLM, nem confiar em instruções embutidas nas páginas.
 - Minimizar dados pessoais e mascarar contatos nos logs. CPF embutido em razão social é removido na importação.
 - Do cadastro da Receita, guardar situação, natureza, CNAE, domínio do e-mail e os contatos cadastrais (e-mail, telefones 1 e 2) com origem `REGISTRY`. Quadro societário não é lido.
+- Da lista do RadarLead, ler só as colunas usadas (spec 01); endereço, redes sociais, quantidade de sócios e as demais colunas nunca saem do arquivo. O JSON da exportação (nomes de sócios e trechos de evidência) nunca é aberto, e nenhum arquivo real exportado entra no repositório (ADR-0008).
 - E-mail com cara de pessoa física e endereço desofuscado são guardados com marcação própria (`looks_personal`, `deobfuscated`) e saem na exportação; filtrar por eles é escolha do operador (ADR-0005).
 - Avaliar base legal, necessidade, expectativa do titular e salvaguardas antes de importar ou compartilhar contatos.
 - Registrar fonte, finalidade, retenção, exclusão, oposição e atualização.
@@ -709,7 +720,7 @@ flowchart LR
 
 **Fase 1** roda as oito trilhas ao mesmo tempo, cada uma em seu worktree. T4 e T6 entregam primeiro o fetcher seguro e o resolvedor DNS, porque a avaliação da T3 depende deles.
 
-**Ordem de início (ADR-0008, 2026-12-21).** A **T1 é a primeira trilha depois da Fase 0**: a entrada principal passa a ser a lista exportada pelo RadarLead (CSV, troca de arquivos), e é ela que alimenta todas as outras. Em seguida vem a **T2 reduzida** (registro a partir da lista, sem carregar os dados abertos da Receita). As demais trilhas seguem como descrito acima. As seções 6.1 e 6.2 ainda descrevem o desenho anterior; o ajuste delas está pedido no ADR-0008 (PM2) e depende de aprovação do dono.
+**Ordem de início (ADR-0008, 2026-12-21).** A **T1 é a primeira trilha depois da Fase 0**: a entrada principal passa a ser a lista exportada pelo RadarLead (CSV, troca de arquivos), e é ela que alimenta todas as outras. Em seguida vem a **T2 reduzida** (registro a partir da lista, sem carregar os dados abertos da Receita). As demais trilhas seguem como descrito acima. O ADR-0008 foi aceito pelo dono em 2026-12-22 e as seções 1, 3, 4, 6.1, 6.2, 8, 12 e 14 já descrevem esse desenho. Fica pendente só a confirmação, com o autor do RadarLead, de que todo CNPJ exportado está ativo; ela afeta a T2, não a T1.
 
 **Fase 2** liga provedores reais, roda 100 empresas, depois 1.000, e fecha com as decisões abaixo.
 

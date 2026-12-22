@@ -2,7 +2,8 @@
 
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21; ajustada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21
 > Dono: T1. Lê: README §2, §4, §5, §6.1, §9, §14 e §17; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`; `docs/adr/0005-remocao-travas-privacidade.md`; `docs/adr/0008-radarlead-como-entrada-da-t1.md`; `docs/provider-contracts.md` (seção "RadarLead — exportação CSV").
-> Status: rascunho — reaberta pelo ADR-0008 em 2026-12-21; aguarda aprovação do dono (decisões D1, D2, D5, D6 e D7 do ADR) e o ajuste do README pedido em PM2. T1 é a **primeira trilha depois da Fase 0**.
+> Status: aprovada (dono, 2026-12-22) — reaberta pelo ADR-0008 em 2026-12-21 e aprovada com as decisões D1, D2, D5, D6 e D7 do ADR como propostas; o README recebeu o ajuste de PM2 e PM3 na mesma data. T1 é a **primeira trilha depois da Fase 0**. Plano: `docs/planos/t1.md`.
+> Conferência com o README atualizado (2026-12-22): nenhum conflito de regra. Três ajustes de texto feitos aqui, sem mudar regra: os 18 cenários de `importacao_radarlead.feature` deixam de estar "a aprovar" e o arquivo foi criado; a tag `@radarlead` saiu do arquivo (não está registrada em `pyproject.toml`, que é congelado e usa `--strict-markers`); as questões 6, 7 e 8 ao dono estão resolvidas. Uma questão nova, a 10 (coluna `WhatsApp` com link), foi aberta pelo planejamento.
 
 **Mudança do ADR-0008 (vale acima do texto anterior desta spec).** A entrada principal passa a ser o CSV exportado pelo RadarLead (`radarlead --nicho <slug> exportar --uf <UF>`), reconhecido pelo cabeçalho (R21). O CSV genérico do README §6.1 continua aceito, sem mudança. As regras novas são R21 a R28; R1 a R20 continuam valendo para os dois formatos, salvo onde R21–R28 dizem o contrário. Os contatos `E-mail`, `Telefone` e `Telefone 2` da lista entram com `origin = REGISTRY` (R24). Nenhum contrato congelado muda.
 
@@ -15,7 +16,7 @@ Entregar a importação em streaming de CSV de empresas — a lista exportada pe
 **Dentro:**
 
 - Os dois pontos de entrada de importação da spec 00: `import_companies` e `import_review_decisions` (chamados pela T8 em `POST /imports` e, o primeiro, por `app/cli.py`).
-- Leitura em lotes de CSV de empresas (README §6.1) com Polars, sem carregar o arquivo inteiro.
+- Leitura em lotes de CSV de empresas (README §6.1) com o módulo `csv` da stdlib em streaming, sem carregar o arquivo inteiro (pedido t1-003).
 - Validação de CNPJ numérico e alfanumérico com `app.core.normalize` (a T1 não tem validador próprio).
 - Limpeza de nomes, cidade e UF; remoção de CPF de razão social e nome fantasia.
 - Upsert de empresas por CNPJ; reimportação idempotente.
@@ -57,7 +58,7 @@ app/services/ingestion/
 ├── importer.py            # caminho fixo da spec 00: import_companies, import_review_decisions
 ├── runner.py              # execução com dependências injetáveis (sha256, imports, transação por lote)
 ├── text.py                # clean_text, normalize_uf (só texto; nada de CNPJ, e-mail, telefone ou domínio)
-├── reader.py              # único módulo que conhece Polars: cabeçalho, delimitador, lotes
+├── reader.py              # único módulo que lê o CSV: cabeçalho, delimitador, lotes
 ├── report.py              # relatório de rejeições ({line, reason}) e contagens para o log
 ├── companies.py           # regra por linha e por lote do CSV de empresas (funções puras)
 ├── radarlead.py           # ADR-0008: assinatura do cabeçalho, mapa de colunas, unprotect_cell, to_generic_row (funções puras)
@@ -273,6 +274,9 @@ Um valor por célula. `normalize_email(raw)` (spec 00 R4: minúsculas, sintaxe, 
 | Suprimido (R10) | não | não |
 | Válido, `is_free_domain(email_domain(valor))` verdadeiro | sim | não |
 | Válido, domínio não gratuito | sim | sim, com `email_domain(valor)` passado a `get_or_create_domain` |
+| Válido, mas `normalize_fqdn(email_domain(valor))` devolve `None` (ex.: `contato@empresa.internal`) | sim | não; sem aviso nem contador novo (decisão do orquestrador em 2026-12-22, a confirmar pelo dono) |
+
+O domínio passado a `get_or_create_domain` e a `is_free_domain` é o já normalizado por `normalize_fqdn`.
 
 O contato é gravado por `upsert_contact(session, ContactUpsert(type=EMAIL, normalized_value=..., origin=IMPORT, company_id=...), pepper=deps.settings.pepper, now=...)`: `department=UNKNOWN`, sem `rule_id`, sem `evidence_id`. Contato já existente para a empresa: o repositório só avança `last_seen_at`. A T1 não grava nada em `contact_checks`. `is_free_domain` é `is_free_email_domain` (lista única da spec 00, que também reconhece pelo domínio registrável), salvo injeção em teste.
 
@@ -323,11 +327,11 @@ Dois envios simultâneos do mesmo arquivo: o `ON CONFLICT` de `create_import` re
 
 ### R14 — Streaming e lotes
 
-- `reader.py` é o único módulo que importa Polars. Ele expõe um iterador de lotes de no máximo `IMPORT_BATCH_SIZE = 1000` linhas, cada linha como dicionário de textos mais o número da linha. Implementação: `pl.scan_csv(..., infer_schema=False, encoding="utf8", row_index_name=...)` com coleta em lotes (`LazyFrame.collect_batches(chunk_size=...)`, marcada como instável na documentação; confirme no Context7 a API da versão fixada no `pyproject.toml` e, se ela não existir nessa versão, use `LazyFrame.sink_batches` ou o leitor em lotes equivalente — a escolha fica isolada em `reader.py`).
+- `reader.py` é o único módulo que lê o CSV. Ele expõe um iterador de lotes de no máximo `IMPORT_BATCH_SIZE = 1000` linhas, cada linha como dicionário de textos mais o número da linha. Implementação (pedido t1-003, aceito pelo dono em 2026-12-22): `csv.reader` da stdlib sobre o temporário em streaming, com `strict=True`; tetos de 64 KiB por célula e por linha física, 64 KiB de cabeçalho e 8 MiB por lote; registro que ocupa mais de uma linha física, NUL nos dados ou aspas mal formadas recusam o arquivo (`IMPORT_CSV_PARSE_ERROR`); assinatura gzip, zstd ou zip no início recusa o arquivo (`IMPORT_ENCODING_INVALID`). O Polars 2.2.0 foi descartado: descomprime zlib sozinho e segura o arquivo inteiro na memória.
 - Cada lote: `plan_batch` (Python puro), consulta de supressão (R10, fora de transação), depois **uma transação curta** com as escritas do lote, nesta ordem: `bulk_upsert_companies`; leitura dos `id` por CNPJ; `upsert_contact`; `get_or_create_domain` + `propose_link`.
 - As contagens de `imports` são gravadas uma vez, por `finish_import`, ao fim do arquivo. Durante o processamento a linha fica `PROCESSING` com contagens zeradas.
 - Memória admitida: um lote, o conjunto de CNPJs já vistos no arquivo (R11) e o relatório limitado (R4). Nunca a lista de linhas do arquivo.
-- A leitura do Polars é bloqueante: cada avanço do iterador roda em `asyncio.to_thread`.
+- A leitura do arquivo é bloqueante: cada avanço do iterador roda em `asyncio.to_thread`.
 
 ### R15 — Defeito de arquivo
 
@@ -365,7 +369,7 @@ O comando é da Fase 0 (spec 00 §5.10): `python -m app.cli import-companies --f
 ### R17 — Arquivo bruto, nome e logs
 
 - `imports.filename` guarda só o nome-base (`Path(filename).name`), nunca o diretório. `imports.sha256` guarda o hash.
-- A T1 recebe um fluxo binário e cria **um** temporário (`tempfile`, permissão 0600) para o Polars ler, apagado em `finally`, inclusive em erro. Não copia, move nem apaga o arquivo de origem; nenhuma outra cópia existe.
+- A T1 recebe um fluxo binário e cria **um** temporário (`tempfile`, permissão 0600) para o leitor, apagado em `finally`, inclusive em erro. Não copia, move nem apaga o arquivo de origem; nenhuma outra cópia existe.
 - Log: só eventos com `import_id`, `kind`, contagens e duração (§10). Nunca valor de célula. Para depurar um contato use `mask()`.
 
 ### R18 — Leitura do CSV de decisões de revisão (contrato compartilhado com a T8)
@@ -989,13 +993,13 @@ Funcionalidade: Leitura do CSV de decisões de revisão manual
     E o estado de domínio da empresa "11222333000181" é CONFIRMED
 ```
 
-### `tests/acceptance/t1/importacao_radarlead.feature` (ADR-0008 — a escrever depois da aprovação)
+### `tests/acceptance/t1/importacao_radarlead.feature` (ADR-0008)
 
-Arquivo **novo**. Todos os cenários abaixo são novos e estão **a aprovar**; o `.feature` só é criado em `tests/acceptance/t1/` depois que o dono aprovar esta spec. Convenções dos steps novos: "um arquivo do RadarLead … com os leads:" gera o arquivo em `tmp_path` com o cabeçalho real de 34 colunas na ordem do contrato, BOM UTF-8, vírgula e CRLF; coluna de R22 não citada na tabela fica vazia; `id` não citado recebe o CNPJ da linha sem máscara (ou fica como citado); `Estado` não citado vale `confirmado`; `Via/Origem` não citado vale `principal (porta1_receita)`; **toda coluna nunca lida** é preenchida com o marcador `NAO-LER`. "dado lido do arquivo" é qualquer lote entregue por `reader.py`, observado por um espião. Os demais steps são os de `importacao_empresas.feature`.
+Arquivo **novo**, criado em 2026-12-22 com a aprovação desta spec; os 18 cenários abaixo estão aprovados. Convenções dos steps novos: "um arquivo do RadarLead … com os leads:" gera o arquivo em `tmp_path` com o cabeçalho real de 34 colunas na ordem do contrato, BOM UTF-8, vírgula e CRLF; coluna de R22 não citada na tabela fica vazia; `id` não citado recebe o CNPJ da linha sem máscara (ou fica como citado); `Estado` não citado vale `confirmado`; `Via/Origem` não citado vale `principal (porta1_receita)`; **toda coluna nunca lida** é preenchida com o marcador `NAO-LER`. "dado lido do arquivo" é qualquer lote entregue por `reader.py`, observado por um espião. Os demais steps são os de `importacao_empresas.feature`.
 
 ```gherkin
 # language: pt
-@t1 @radarlead
+@t1
 Funcionalidade: Importação da lista exportada pelo RadarLead
   Para validar os contatos das empresas que o RadarLead descobriu
   Como operador do lote
@@ -1199,7 +1203,7 @@ Funcionalidade: Importação da lista exportada pelo RadarLead
     E a saída não contém nenhum valor de célula do arquivo
 ```
 
-Rodada ADR-0008 (2026-12-21), **a aprovar**: os 18 cenários acima (arquivo novo). Nenhum cenário existente foi alterado ou removido: os de `importacao_empresas.feature`, `privacidade_importacao.feature` e `decisoes_revisao.feature` continuam valendo para o CSV genérico. Steps novos da T1: `um arquivo do RadarLead "…" com os leads:`, `um arquivo do RadarLead "…" com N leads fictícios de CNPJ válido`, `um arquivo CSV "…" com o cabeçalho do RadarLead sem a coluna "…" e 1 lead com e-mail "…"`, `o log da importação informa o formato "…"`, `o log da importação conta os estados de lead: …`, `nenhum dado lido do arquivo contém o marcador "…"`, `a empresa "…" tem razão social "…" e nome fantasia "…"`, `a empresa "…" tem exatamente N contatos`, `as N empresas pertencem à importação de "…"`, `existem exatamente N importações de empresas registradas`.
+Rodada ADR-0008 (2026-12-21), **aprovada pelo dono em 2026-12-22**: os 18 cenários acima (arquivo novo). Nenhum cenário existente foi alterado ou removido: os de `importacao_empresas.feature`, `privacidade_importacao.feature` e `decisoes_revisao.feature` continuam valendo para o CSV genérico. Steps novos da T1: `um arquivo do RadarLead "…" com os leads:`, `um arquivo do RadarLead "…" com N leads fictícios de CNPJ válido`, `um arquivo CSV "…" com o cabeçalho do RadarLead sem a coluna "…" e 1 lead com e-mail "…"`, `o log da importação informa o formato "…"`, `o log da importação conta os estados de lead: …`, `nenhum dado lido do arquivo contém o marcador "…"`, `a empresa "…" tem razão social "…" e nome fantasia "…"`, `a empresa "…" tem exatamente N contatos`, `as N empresas pertencem à importação de "…"`, `existem exatamente N importações de empresas registradas`.
 
 Critérios do README §17 cobertos: "Importar e reimportar 1.000 empresas sem duplicação" (R12, R13); "Processar entradas inválidas sem derrubar o lote" (R4, R15); a parte de importação de "Não exportar contatos … suprimidos" (R10). README §15: "CNPJ numérico e alfanumérico, válido e inválido; normalização de nomes" e "Supressão impedindo reimportação".
 
@@ -1352,7 +1356,7 @@ Os pedidos originais foram atendidos pela spec 00 (com os nomes dela, adotados a
 - Os nomes de coluna do RadarLead aparecem só em `radarlead.py`; nenhuma referência às 22 colunas não lidas fora de `RADARLEAD_KNOWN_COLUMNS`; `ContactOrigin.REGISTRY` aparece só no caminho da lista do RadarLead.
 - `docs/provider-contracts.md`, seção "RadarLead — exportação CSV": os itens `A CONFIRMAR` continuam marcados assim até a resposta do Pedro; o agente não os resolve por suposição.
 - Cobertura de linhas ≥ 85% em `app/services/ingestion/`.
-- Polars importado só em `reader.py`; nenhuma importação de `httpx`, `dns` ou de provedores no pacote; nenhuma lógica de validação de decisão de revisão no pacote.
+- Nenhuma importação de `polars` no pacote; leitura do CSV só em `reader.py`; nenhuma importação de `httpx`, `dns` ou de provedores no pacote; nenhuma lógica de validação de decisão de revisão no pacote.
 - Nenhuma função de validação ou normalização de CNPJ, e-mail, telefone, domínio ou CPF definida no pacote (só chamadas a `app.core.normalize`); nenhum SQL de escrita fora de `app/repositories/`.
 - Nenhum valor de célula formatado em chamada de log ou em mensagem de exceção.
 - A T1 não faz chamada a terceiros; o único contrato externo é o layout do arquivo do RadarLead, já registrado em `docs/provider-contracts.md`.
@@ -1379,5 +1383,6 @@ Resolvidas pelo ADR-0003 e retiradas daqui: `companies.import_id` na reimportaç
 5. **Avisos por linha deixaram de ser guardados (consequência de D12).** Com `rejected_report` reduzido à lista `{line, reason}`, o operador não vê mais em qual linha um campo opcional (UF, site, e-mail, telefone) foi descartado; só a contagem por tipo, no log. Proposta: aceitar no MVP; se fizer falta no piloto, pedir coluna `warnings_report` em `imports`.
 6. **Lista do RadarLead (ADR-0008).** As decisões D1 (CSV atual como entrada), D2 (origem `REGISTRY` para e-mail e telefones; `IMPORT` para WhatsApp), D5 (importar todos os estados), D6 (`Nome` → `trade_name`) e D7 (lead sem CNPJ rejeitado) estão no ADR-0008 com a proposta desta spec; R21–R28 as adotam. Se o dono responder diferente em D2, muda só a tabela de R24 e os cenários `@R24`.
 7. **E-mail da lista não gera vínculo `IMPORT_EMAIL` (R24).** O sinal de domínio do e-mail cadastrado passa a vir só de `registry_records` (spec 02). Se o dono optar por manter o stub da etapa `REGISTRY` (ADR-0008, D3), esse sinal deixa de existir e R24 deve voltar a propor `IMPORT_EMAIL`.
-8. **README em conflito até PM2 ser aplicado.** O README §6.1 descreve só o CSV genérico. Esta spec fica `rascunho` até o dono aplicar PM2 do ADR-0008.
+8. **README em conflito até PM2 ser aplicado.** Resolvida em 2026-12-22: PM2 e PM3 aplicados ao README e esta spec aprovada. As questões 6 e 7 também estão resolvidas pelo aceite do ADR-0008 (D2 e D3 como propostas).
 9. **Perguntas para o Pedro** (formato, `WhatsApp`, colunas extras, amostra de 50 empresas): lista no ADR-0008. Nenhuma regra desta spec depende das respostas; elas podem **acrescentar** regras depois.
+10. **Coluna `WhatsApp` com link (R25), aberta pelo planejamento em 2026-12-22.** R25 supõe que `normalize_phone_br` devolve `None` para um link. Não devolve: a biblioteca `phonenumbers` descarta os caracteres antes do primeiro dígito, de modo que `https://wa.me/5548999990003` vira `+5548999990003`. Isso contraria o cenário aprovado "WhatsApp que não é número é descartado com aviso, sem extrair nada do link" e a seção 2 ("Fora"). Provisório, adotado pelo plano (`docs/planos/t1.md`, dúvida D1): a célula `WhatsApp` só é entregue a `normalize_phone_br` se, depois de R23 e de `strip()`, tiver apenas dígitos, espaços e os caracteres `+ ( ) - .`; qualquer outra coisa conta `whatsapp_invalid`. O teste fica em `radarlead.py` (forma da célula; não é normalização de telefone). `Telefone`, `Telefone 2` e o `telefone` do CSV genérico não mudam. Alternativa: pedido à Fase 0 para `normalize_phone_br` recusar texto com letras, o que afeta as outras trilhas.

@@ -114,6 +114,7 @@ def build_handler(deps: Deps) -> StepHandler: ...        # handler.step == Step.
 
 ### R18 — Leitura: só `CNPJ` e `E-mail`
 
+- **Atenção (achados da T1, pedido t1-003):** o Polars 2.2.0 descomprime zlib/gzip sozinho, `collect_batches` segura o arquivo inteiro na memória e o erro de aspa aberta carrega o resto do arquivo na exceção. Antes de aprovar esta spec, reavaliar estes riscos para `list_reader.py` (ou ler a lista com o leitor da T1).
 - `list_reader.py` lê cada arquivo aceito com Polars (`infer_schema=False`, `encoding="utf8"`, o delimitador de R17) e a **primeira** operação do plano é o `select` das colunas `cnpj` e `e-mail` (nomes normalizados). Nenhuma outra coluna vira objeto Python. Se o arquivo não tem a coluna `e-mail`, todas as linhas ficam sem e-mail. Confirme no Context7 os parâmetros do Polars da versão fixada no `pyproject.toml`.
 - Lotes de no máximo 50.000 linhas; a leitura é bloqueante e roda em `asyncio.to_thread`.
 - `clean_list_cell(raw)`: `None` → `None`; `strip()`; se começa com `'` e o caractere seguinte é `=`, `+`, `-` ou `@`, retira **um** apóstrofo (é a proteção contra fórmula do RadarLead); vazio → `None`.

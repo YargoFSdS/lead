@@ -1,6 +1,7 @@
 # ADR-0008 — Lista do RadarLead como entrada principal da T1 e T2 reduzida
 
-> Status: proposta (direção aprovada pelo dono em 2026-12-21; o detalhe abaixo aguarda aprovação) · Data: 2026-12-21
+> Status: aceita (dono, 2026-12-22) · Data: 2026-12-21
+> Aceite: o dono decidiu em 2026-12-22 seguir para a implementação da Fase 1 (T1). Valem as propostas de D1 a D10 como estão na tabela "Decisões que precisam do dono". **D8 segue pendente** da confirmação do Pedro (pergunta 3: todo CNPJ exportado está ativo) e só afeta a spec 02, que continua rascunho. PM2 e PM3 foram aplicados ao README na mesma data; PM1, PM4 e PM5 continuam abertos.
 > Base: leitura do código do RadarLead (`motor/exportar.py`, `motor/banco.py`, `motor/cruzamento.py`, `motor/contatos.py`, `motor/pg_sync.py`, commit `10021ab`). Nada foi alterado no RadarLead.
 
 ## Contexto
@@ -96,14 +97,16 @@ Nenhum é necessário para implementar as specs 01 e 02 como estão. Ficam regis
 | # | Onde | Pedido | Tipo | Bloqueia? |
 |---|---|---|---|---|
 | PM1 | Spec 00 §5.6 (`companies`, `registry_records`), §5.7 (`registry.py`), §15 | Onde diz que os contatos `REGISTRY` são "gravados pela carga da T2", passar a dizer "pela T1, na importação da lista do RadarLead (ADR-0008); pela carga da T2 só no modo dados abertos, suspenso" | Texto | Não. `ContactUpsert` já aceita `origin = REGISTRY` com `company_id`; nenhuma assinatura muda |
-| PM2 | README §1 (escopo), §3 (diagrama), §6.1, §6.2, §8 (tabela de integrações), §12 (exemplo de `registry load`), §14 | Descrever a lista do RadarLead como entrada principal e a T2 como registro a partir da lista. O §16 (ordem) já foi ajustado junto com este ADR | Texto do README (fonte da verdade nº 1) | Não bloqueia escrever os testes; **bloqueia aprovar as specs 01 e 02** (em conflito vale o README) |
-| PM3 | README §4 (decisões congeladas) | Nenhuma linha da tabela é contrariada. Sugestão de linha nova: "Entrada principal \| Lista exportada pelo RadarLead (CSV), por troca de arquivos \| ADR-0008; Opção A depois do piloto" | Decisão congelada | Não |
+| PM2 | README §1 (escopo), §3 (diagrama), §6.1, §6.2, §8 (tabela de integrações), §12 (exemplo de `registry load`), §14 | Descrever a lista do RadarLead como entrada principal e a T2 como registro a partir da lista. O §16 (ordem) já foi ajustado junto com este ADR | Texto do README (fonte da verdade nº 1) | **Aplicado em 2026-12-22.** Bloqueava aprovar as specs 01 e 02; a spec 01 foi aprovada na mesma data |
+| PM3 | README §4 (decisões congeladas) | Nenhuma linha da tabela é contrariada. Sugestão de linha nova: "Entrada principal \| Lista exportada pelo RadarLead (CSV), por troca de arquivos \| ADR-0008; Opção A depois do piloto" | Decisão congelada | **Aplicado em 2026-12-22** |
 | PM4 | Spec 09 (Fase 2) | Piloto com um nicho real do RadarLead; primeira carga real da Receita deixa de existir | Texto | Não |
 | PM5 | `tests/acceptance/t2/*.feature` já escritos (`carga_receita`, `sinal_dominio`, `contatos_cadastro`) | Marcar como suspensos (por exemplo `@suspenso`, fora do `make test`) quando a spec 02 for aprovada. São contrato: só o dono autoriza | Cenários aprovados | Não agora; sim antes de ativar os steps da T2 |
 | PM6 (futuro, Opção A) | `app/core/settings.py`, `.env.example`, `compose.yaml`, `migrations/`, spec 00 | DSN de leitura do banco do RadarLead, papel `validacao_app`, schema `radar_validacao`, view `v_contatos_validados` | Código congelado | Só a Opção A; ADR próprio |
 | PM7 (futuro, se o piloto pedir) | `migrations/`, `app/repositories/` | Coluna para guardar `Estado` do lead e o nicho por empresa, e campo `whatsapp_nivel` (`docs/integracao-radarlead.md` §4.2) | Código congelado | Não |
 
 ## Decisões que precisam do dono
+
+Aceitas pelo dono em 2026-12-22 com a proposta da terceira coluna: D1 a D7, D9 e D10. **D8 continua pendente**: depende da resposta do Pedro à pergunta 3 e só muda a spec 02 (a T1 não grava situação cadastral).
 
 | # | Pergunta | Proposta desta spec |
 |---|---|---|
