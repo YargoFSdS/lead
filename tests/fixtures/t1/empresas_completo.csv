@@ -1,0 +1,4 @@
+cnpj,razao_social,nome_fantasia,cidade,uf,website,email,telefone
+11.222.333/0001-81,Empresa Exemplo Ltda,Empresa Exemplo,Niterói,RJ,https://empresa.example,contato@empresa.example,(21) 3000-0000
+11222333000262,Empresa Exemplo Filial Ltda,Exemplo Filial,Niterói,RJ,,,
+12ABC34501DE35,Empresa Alfanumérica Ltda,,Rio de Janeiro,RJ,www.alfa.example,,
