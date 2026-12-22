@@ -8,14 +8,17 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Request, Response
 
+from app.api import queries
 from app.api.errors import api_error
 from app.api.idempotency import Replay, decide, fingerprint, validate_idempotency_key
 from app.api.schemas import (
     EstimatedCost,
     JobAcceptedResponse,
+    JobCancelResponse,
     JobCreateRequest,
     JobEstimateResponse,
     JobOptionsIn,
+    JobStatusResponse,
 )
 from app.api.services import ApiServices
 from app.core.errors import TariffNotFoundError
@@ -65,6 +68,27 @@ def estimate_response(estimate: JobEstimate) -> JobEstimateResponse:
             total=costs["total"],
         ),
         assumptions=list(estimate.assumptions),
+    )
+
+
+def status_response(data: queries.JobStatusData) -> JobStatusResponse:
+    """Resposta 200 de `GET /jobs/{job_id}` (R8): valores do job como estão, sem transformação."""
+    job = data.job
+    return JobStatusResponse(
+        job_id=job.id,
+        import_id=job.import_id,
+        status=job.status,
+        options=JobOptionsIn(**job.options),
+        max_companies=job.max_companies,
+        budget_usd=job.budget_usd,
+        reserved_usd=job.reserved_usd,
+        spent_usd=job.spent_usd,
+        progress=data.progress,
+        counters=dict(job.counters),
+        cost_by_provider=list(data.costs),
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
     )
 
 
@@ -168,10 +192,24 @@ def register(router: APIRouter, deps: Deps, services: ApiServices) -> None:
             )
         return result
 
-    @router.get("/jobs/{job_id}", name="get_job")
-    async def get_job(job_id: UUID) -> None:
-        raise NotImplementedError("T8: GET /jobs/{job_id}")
+    @router.get("/jobs/{job_id}", name="get_job", response_model=JobStatusResponse)
+    async def get_job(job_id: UUID) -> JobStatusResponse:
+        async with deps.session_factory() as session:
+            data = await queries.load_job_status(session, job_id)
+        if data is None:
+            raise api_error("API_JOB_NOT_FOUND")
+        return status_response(data)
 
-    @router.post("/jobs/{job_id}/cancel", name="cancel_job")
-    async def cancel_job(job_id: UUID) -> None:
-        raise NotImplementedError("T8: POST /jobs/{job_id}/cancel")
+    @router.post("/jobs/{job_id}/cancel", name="cancel_job", response_model=JobCancelResponse)
+    async def cancel_job(job_id: UUID) -> JobCancelResponse:
+        if await services.cancel_job(deps, job_id):
+            logger.info("job.cancelled", extra={"job_id": str(job_id)})
+            return JobCancelResponse(job_id=job_id, status=JobStatus.CANCELLED)
+        # Recusado: a cancelação só sai de QUEUED, RUNNING e PAUSED_BUDGET; ver o estado atual.
+        async with deps.session_factory() as session:
+            row = await jobs_repo.get_job(session, job_id)
+        if row is None:
+            raise api_error("API_JOB_NOT_FOUND")
+        if row.status is not JobStatus.CANCELLED:
+            raise api_error("API_JOB_NOT_CANCELLABLE")
+        return JobCancelResponse(job_id=job_id, status=JobStatus.CANCELLED)
