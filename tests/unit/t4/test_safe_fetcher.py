@@ -1116,7 +1116,7 @@ async def test_content_length_gigante_nao_levanta(
 ) -> None:
     net.serve(IP, HOST, html(content_length="9" * 5000))
     out = await make_fetcher(dns=dns).fetch_detailed(URL)
-    assert out.code is None
+    assert out.code is FetchCode.RESPONSE_TOO_LARGE
 
 
 async def test_content_type_longo_e_truncado(
@@ -1152,3 +1152,47 @@ def test_loggers_do_httpx_ficam_em_warning_ou_acima() -> None:
     configure_logging()
     for nome in ("httpx", "httpcore"):
         assert logging.getLogger(nome).getEffectiveLevel() >= logging.WARNING
+
+
+# --- resíduos da revisão de seguimento ---------------------------------------------------------
+
+SEPARADORES_CODIFICADOS = [
+    "/public/..%2fprivate/x",
+    "/public/%2e%2e%2Fprivate/x",
+    "/%2fprivate/x",
+    "/..%2f..%2fprivate/x",
+    "/public/..%5cprivate/x",
+    "/public/..%5Cprivate/x",
+    "/public\\..\\private\\x",
+    "/public/..;/private/x",
+]
+
+
+@pytest.mark.parametrize("caminho", SEPARADORES_CODIFICADOS)
+async def test_separador_codificado_nao_contorna_o_robots(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make, caminho: str
+) -> None:
+    net.serve(IP, HOST, html())
+    net.robots(HOST, texto("User-agent: *\nDisallow: /private\n"))
+    out = await make_fetcher(dns=dns).fetch_detailed(f"{ORIGIN}{caminho}")
+    assert out.code in (FetchCode.ROBOTS_DISALLOWED, FetchCode.INVALID_URL)
+    assert net.pages() == []
+
+
+async def test_location_com_separador_codificado_nao_contorna_o_robots(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    net.serve(IP, HOST, redirect("/public/..%2fprivate/x"), path="/contato")
+    net.serve(IP, HOST, html(), path="/public/..%2fprivate/x")
+    net.robots(HOST, texto("User-agent: *\nDisallow: /private\n"))
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code is not None
+    assert [p.path for p in net.pages()] == ["/contato"]
+
+
+async def test_content_length_com_mais_de_18_digitos_e_grande_demais(
+    net: FakeNet, dns: FakeDnsResolver, make_fetcher: Make
+) -> None:
+    net.serve(IP, HOST, html(content_length="9" * 19))
+    out = await make_fetcher(dns=dns).fetch_detailed(URL)
+    assert out.code is FetchCode.RESPONSE_TOO_LARGE

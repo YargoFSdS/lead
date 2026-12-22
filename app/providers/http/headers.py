@@ -18,7 +18,11 @@ _ROBOTS_ACCEPT: Final = "text/plain,*/*;q=0.1"
 
 
 def validate_user_agent(user_agent: str) -> str:
-    if not user_agent.strip() or _PRINTABLE_ASCII_RE.fullmatch(user_agent) is None:
+    if (
+        not user_agent.strip()
+        or user_agent != user_agent.strip(" ")
+        or _PRINTABLE_ASCII_RE.fullmatch(user_agent) is None
+    ):
         raise ConfigError("", error_code="FETCH_USER_AGENT_NOT_CONFIGURED")
     return user_agent
 

@@ -83,11 +83,7 @@ def _meta_charset(data: bytes) -> str | None:
     match = _META_CHARSET_RE.search(data[:_META_SNIFF_BYTES])
     if match is None:
         return None
-    name = _known_text_codec(match.group(1).decode("ascii", "replace"))
-    # UTF-16/32 declarados em <meta> não são plausíveis num corpo ASCII-compatível.
-    if name is not None and name.startswith(("utf-16", "utf-32")):
-        return "utf-8"
-    return name
+    return _known_text_codec(match.group(1).decode("ascii", "replace"))
 
 
 def decode_body(data: bytes, content_type: str | None) -> str:
@@ -121,7 +117,9 @@ async def read_limited(
     async for chunk in chunks:
         received_any = received_any or bool(chunk)
         raw_total += len(chunk)
-        if raw_total > max_bytes:  # R8: o teto vale também para os bytes brutos
+        if (
+            raw_total > max_bytes + max_bytes // 1000 + 64
+        ):  # R8: teto bruto com folga p/ framing do gzip
             return FetchCode.RESPONSE_TOO_LARGE
         if decomp is None:
             out += chunk

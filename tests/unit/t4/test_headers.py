@@ -17,7 +17,9 @@ from app.providers.http.headers import (
 NOW = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
 
 
-@pytest.mark.parametrize("valor", ["", "   ", "Bot\n", "Bot\x7f", "Bot\x00", "\tBot"])
+@pytest.mark.parametrize(
+    "valor", ["", "   ", "Bot\n", "Bot\x7f", "Bot\x00", "\tBot", " Bot", "Bot ", " Bot/1 "]
+)
 def test_user_agent_invalido_levanta_erro_de_configuracao(valor: str) -> None:
     with pytest.raises(ConfigError) as info:
         validate_user_agent(valor)

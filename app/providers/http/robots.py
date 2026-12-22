@@ -10,6 +10,8 @@ from typing import Final, Literal
 from urllib.parse import unquote, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
+from app.providers.http.url_guard import remove_dot_segments
+
 ROBOTS_MAX_BYTES: Final = 512_000
 ROBOTS_CACHE_SECONDS: Final = 3_600
 ROBOTS_UNAVAILABLE_CACHE_SECONDS: Final = 60
@@ -41,8 +43,14 @@ class RobotsPolicy:
         if self.status == "OK" and self.parser is not None:
             try:
                 parts = urlsplit(url)
-                collapsed = urlunsplit(parts._replace(path=_SLASHES_RE.sub("/", parts.path)))
-                return self.parser.can_fetch(self.agent, collapsed)
+                path = _SLASHES_RE.sub("/", parts.path)
+                # forma "como o servidor veria": sem ";param" e com dot-segments resolvidos
+                bare = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
+                seen = remove_dot_segments(bare if bare.startswith("/") else "/" + bare)
+                return all(
+                    self.parser.can_fetch(self.agent, urlunsplit(parts._replace(path=candidate)))
+                    for candidate in (path, seen)
+                )
             except ValueError:
                 return False
         return False

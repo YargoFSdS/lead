@@ -262,7 +262,7 @@ def test_decode_de_punycode_grande_e_rapido() -> None:
 
 
 def test_bytes_comprimidos_acima_do_teto_sao_recusados() -> None:
-    result, _ = read([b"\x1f\x8b" + b"x" * (LIMIT + 10)], encoding="gzip")
+    result, _ = read([b"\x1f\x8b" + b"x" * (LIMIT + 200)], encoding="gzip")
     assert result is FetchCode.RESPONSE_TOO_LARGE
 
 
@@ -271,3 +271,12 @@ def test_leitura_para_no_fim_do_gzip() -> None:
     result, src = read(blocos, encoding="gzip", limit=100_000)
     assert result == b"ola"
     assert src.pulled == 1
+
+
+def test_gzip_incompressivel_de_exatamente_o_limite_e_aceito() -> None:
+    import os
+
+    data = os.urandom(LIMIT)
+    packed = gzip.compress(data, compresslevel=0)
+    assert len(packed) > LIMIT
+    assert read(chop(packed, 100), encoding="gzip")[0] == data

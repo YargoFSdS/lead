@@ -203,7 +203,7 @@ class SafeHttpFetcher:
         self._settings = settings
         self._clock = clock
         self._ip_policy = ip_policy if ip_policy is not None else IpPolicy()
-        self._transport = transport
+        self._injected_transport = transport
         self._robots_cache = RobotsCache()
         self._pacer = HostPacer()
 
@@ -240,7 +240,7 @@ class SafeHttpFetcher:
             verify=True,
             limits=httpx.Limits(max_keepalive_connections=0),
             timeout=httpx.Timeout(self._settings.crawl_timeout_seconds),
-            transport=self._transport,
+            transport=self._injected_transport,
         )
         client.cookies.jar.set_policy(_NoCookies())
         return client
@@ -507,8 +507,7 @@ class SafeHttpFetcher:
         if (
             declared.isascii()
             and declared.isdigit()
-            and len(declared) <= _MAX_DECLARED_LENGTH_DIGITS
-            and int(declared) > max_bytes
+            and (len(declared) > _MAX_DECLARED_LENGTH_DIGITS or int(declared) > max_bytes)
         ):
             return replace(base, code=FetchCode.RESPONSE_TOO_LARGE)
         data = await read_limited(

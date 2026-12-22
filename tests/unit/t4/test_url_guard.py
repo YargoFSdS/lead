@@ -185,3 +185,11 @@ def test_dot_segments_sao_removidos_do_caminho(entrada: str, caminho: str) -> No
 @pytest.mark.parametrize("url", ["https://empresa.example/\ud800", "https://\ud800.example/"])
 def test_surrogate_solto_e_url_invalida(url: str) -> None:
     assert guard_url(url) is C.INVALID_URL
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/a%2fb", "/a%2Fb", "/a%5cb", "/a%5Cb", "/a\\b", "/%2f", "/..%2fx"],
+)
+def test_separador_codificado_ou_barra_invertida_no_caminho_e_invalido(path: str) -> None:
+    assert guard_url(f"https://empresa.example{path}") is FetchCode.INVALID_URL
