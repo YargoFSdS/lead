@@ -6,7 +6,9 @@ são dublês (`ScriptedEmailVerifier`, `FakeBudgetGate` com tarifa de teste); ne
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -15,11 +17,19 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.core.errors import BudgetExceededError
+from app.core.errors import (
+    BudgetExceededError,
+    PermanentError,
+    ProviderAuthError,
+    ProviderPermanentError,
+    ProviderRateLimitedError,
+    ProviderTimeoutError,
+    RetryableError,
+)
 from app.core.hashing import value_hash
 from app.domain.deps import Deps
 from app.domain.enums import (
@@ -29,11 +39,13 @@ from app.domain.enums import (
     MxStatus,
     Step,
     StepOutcome,
+    SuppressionReason,
 )
 from app.domain.models import JobOptions, StepContext, StepResult
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
-from app.repositories.models import CompanyRow, DomainRow
+from app.repositories.models import CompanyRow, ContactCheckRow, DomainRow, SuppressionRow
+from app.repositories.suppression import add_suppression
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
 from app.services.email_validation import paid as paid_module
 from app.services.email_validation.paid_handler import ValidatePaidHandler
@@ -569,3 +581,255 @@ def test_valor_suprimido_de_dominio_catch_all_nao_usa_atalho_nem_chamada(
     assert verificador.calls == []
     assert fakes.budget.charges == []
     assert resultado.counters == {"email.suppressed_skipped": 1}
+
+
+# --- T6-21: falhas do provedor e gravação recusada (R16 D6-1, R17) ----------------------------
+
+
+def _suprime_so_no_banco(cenario: _Cenario, valor: str) -> None:
+    cenario.session.add(
+        SuppressionRow(
+            type=ContactType.EMAIL,
+            value_hash=value_hash(valor, cenario.deps.settings.pepper),
+            reason=SuppressionReason.OPPOSITION,
+            created_at=cenario.deps.clock.now(),
+        )
+    )
+    cenario.run(cenario.session.flush())
+
+
+def _linhas_de_verificacao(cenario: _Cenario, valor: str) -> int:
+    digest = value_hash(valor, cenario.deps.settings.pepper)
+    rows = cenario.run(
+        cenario.session.execute(select(ContactCheckRow).where(ContactCheckRow.value_hash == digest))
+    )
+    return len(rows.scalars().all())
+
+
+def test_limite_de_requisicoes_libera_reserva_grava_erro_e_adia(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes, clock: FrozenClock
+) -> None:
+    cenario.pronto(EMAIL_A, EMAIL_B)
+    erro = ProviderRateLimitedError(
+        "limite", error_code="EMAIL_VERIFIER_RATE_LIMIT", retry_after_seconds=30
+    )
+    verificador.fail(None, erro)
+
+    with pytest.raises(ProviderRateLimitedError) as exc:
+        cenario.roda()
+
+    assert exc.value is erro
+    assert verificador.calls == [EMAIL_A]
+    assert len(fakes.budget.charges) == 1
+    assert fakes.budget.charges[0].actual_units == 0
+    assert fakes.budget.spent_usd == Decimal(0)
+    linha = cenario.linha(EMAIL_A)
+    assert linha.status == EmailCheckStatus.TEMPORARY_ERROR
+    assert linha.provider == "fake"
+    assert linha.metadata_minimized == {"stage": "provider", "reason": "EMAIL_VERIFIER_RATE_LIMIT"}
+    assert linha.expires_at == clock.now()
+    assert fakes.rate_limits.deferred == [("fake", 30)]
+    assert cenario.linha(EMAIL_B).status == EmailCheckStatus.NOT_CHECKED
+
+
+def test_timeout_repropaga_a_classe_e_nao_adia_sem_retry_after(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.fail(None, ProviderTimeoutError("t", error_code="EMAIL_VERIFIER_TIMEOUT"))
+
+    with pytest.raises(ProviderTimeoutError):
+        cenario.roda()
+
+    assert fakes.rate_limits.deferred == []
+    linha = cenario.linha(EMAIL_A)
+    assert linha.status == EmailCheckStatus.TEMPORARY_ERROR
+    assert linha.metadata_minimized["reason"] == "EMAIL_VERIFIER_TIMEOUT"
+
+
+@pytest.mark.parametrize(
+    "erro",
+    [
+        ProviderPermanentError("p", error_code="EMAIL_VERIFIER_REJECTED"),
+        ProviderAuthError("a", error_code="EMAIL_VERIFIER_AUTH"),
+    ],
+)
+def test_falha_definitiva_libera_reserva_e_nao_grava(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes, erro: Exception
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.fail(None, erro)
+
+    with pytest.raises(type(erro)) as exc:
+        cenario.roda()
+
+    assert exc.value is erro
+    assert fakes.budget.charges[0].actual_units == 0
+    linha = cenario.linha(EMAIL_A)
+    assert linha.status == EmailCheckStatus.NOT_CHECKED
+    assert linha.metadata_minimized == {"stage": "free_passed"}
+
+
+def test_resultado_temporary_error_grava_e_levanta_retentavel(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes, clock: FrozenClock
+) -> None:
+    cenario.pronto(EMAIL_A, EMAIL_B)
+    verificador.respond(None, EmailCheckStatus.TEMPORARY_ERROR, units=1, reason="provider_error")
+
+    with pytest.raises(RetryableError) as exc:
+        cenario.roda()
+
+    assert exc.value.code == "EMAIL_VERIFIER_TEMPORARY"
+    assert verificador.calls == [EMAIL_A]
+    assert fakes.budget.charges[0].actual_units == 1
+    linha = cenario.linha(EMAIL_A)
+    assert linha.status == EmailCheckStatus.TEMPORARY_ERROR
+    assert linha.provider == "fake"
+    assert linha.metadata_minimized == {"stage": "provider", "reason": "provider_error"}
+    assert linha.expires_at == clock.now()
+    assert cenario.linha(EMAIL_B).status == EmailCheckStatus.NOT_CHECKED
+
+
+def test_resultado_not_checked_e_defeito_do_adaptador(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.respond(EMAIL_A, EmailCheckStatus.NOT_CHECKED, units=1)
+
+    with pytest.raises(PermanentError) as exc:
+        cenario.roda()
+
+    assert exc.value.code == "EMAIL_VERIFIER_BAD_RESULT"
+    assert cenario.linha(EMAIL_A).status == EmailCheckStatus.NOT_CHECKED
+    assert cenario.linha(EMAIL_A).metadata_minimized == {"stage": "free_passed"}
+    assert fakes.budget.charges[0].settled
+
+
+def test_cancelamento_repropaga_e_nao_deixa_reserva_nem_linha(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
+) -> None:
+    cenario.pronto(EMAIL_A)
+
+    async def _cancela(_: str) -> None:
+        raise asyncio.CancelledError
+
+    verificador.on_verify = _cancela
+
+    with pytest.raises(asyncio.CancelledError):
+        cenario.roda()
+
+    assert len(fakes.budget.charges) == 1
+    assert fakes.budget.charges[0].settled
+    assert cenario.linha(EMAIL_A).status == EmailCheckStatus.NOT_CHECKED
+
+
+def test_sem_saldo_nao_grava_temporary_error(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
+) -> None:
+    cenario.pronto(EMAIL_A)
+    fakes.budget.set_limit(Decimal(0))
+
+    with pytest.raises(BudgetExceededError):
+        cenario.roda()
+
+    assert verificador.calls == []
+    assert cenario.linha(EMAIL_A).status == EmailCheckStatus.NOT_CHECKED
+    assert cenario.linha(EMAIL_A).metadata_minimized == {"stage": "free_passed"}
+
+
+def _suprime_com_add_suppression(cenario: _Cenario, valor: str, fakes: Fakes) -> Any:
+    async def _gancho(email: str) -> None:
+        if email != valor:
+            return
+        async with cenario.deps.session_factory() as session, session.begin():
+            await add_suppression(
+                session,
+                contact_type=ContactType.EMAIL,
+                normalized_value=valor,
+                reason=SuppressionReason.OPPOSITION,
+                pepper=cenario.deps.settings.pepper,
+                now=cenario.deps.clock.now(),
+            )
+        fakes.suppression.suppress(ContactType.EMAIL, valor)
+
+    return _gancho
+
+
+def _eventos(log_lines: list[str], evento: str) -> list[dict[str, Any]]:
+    achados = [json.loads(linha) for linha in log_lines]
+    return [d for d in achados if evento in json.dumps(d)]
+
+
+def test_suprimido_durante_a_chamada_nao_grava_e_segue(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    log_lines: list[str],
+) -> None:
+    cenario.pronto(EMAIL_A, EMAIL_B)
+    verificador.respond(None, EmailCheckStatus.DELIVERABLE, units=1)
+    verificador.on_verify = _suprime_com_add_suppression(cenario, EMAIL_A, fakes)
+
+    resultado = cenario.roda()
+
+    assert resultado.outcome == StepOutcome.DONE
+    assert _linhas_de_verificacao(cenario, EMAIL_A) == 0
+    assert resultado.counters == {
+        "email.suppressed_skipped": 1,
+        "email.status.deliverable": 1,
+    }
+    assert cenario.linha(EMAIL_B).status == EmailCheckStatus.DELIVERABLE
+    assert verificador.calls == [EMAIL_A, EMAIL_B]
+    assert [c.actual_units for c in fakes.budget.charges] == [1, 1]
+    eventos = _eventos(log_lines, "t6.paid.write_skipped")
+    assert len(eventos) == 1
+    assert eventos[0]["level"] in {"WARNING", "warning"}
+    assert value_hash(EMAIL_A, cenario.deps.settings.pepper)[:8] in json.dumps(eventos[0])
+    assert EMAIL_A not in "\n".join(log_lines)
+
+
+def test_suprimido_durante_a_chamada_com_catch_all_marca_o_dominio(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
+) -> None:
+    cenario.pronto(CATCH_A)
+    verificador.respond(None, EmailCheckStatus.CATCH_ALL, units=1)
+    verificador.on_verify = _suprime_com_add_suppression(cenario, CATCH_A, fakes)
+
+    resultado = cenario.roda()
+
+    assert _linhas_de_verificacao(cenario, CATCH_A) == 0
+    assert cenario.dominio_lido(DOMINIO_CATCH).catch_all is True
+    assert resultado.counters == {"email.suppressed_skipped": 1}
+
+
+def test_suprimido_durante_chamada_que_falha_repropaga_o_erro(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    log_lines: list[str],
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.fail(None, ProviderTimeoutError("t", error_code="EMAIL_VERIFIER_TIMEOUT"))
+    verificador.on_verify = _suprime_com_add_suppression(cenario, EMAIL_A, fakes)
+
+    with pytest.raises(ProviderTimeoutError):
+        cenario.roda()
+
+    assert _linhas_de_verificacao(cenario, EMAIL_A) == 0
+    assert len(_eventos(log_lines, "t6.paid.write_skipped")) == 1
+    assert EMAIL_A not in "\n".join(log_lines)
+
+
+def test_atalho_de_catch_all_recusado_nao_conta(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, deps: Deps, log_lines: list[str]
+) -> None:
+    cenario.dominio(DOMINIO_CATCH, catch_all=True, verificado_em=deps.clock.now())
+    cenario.pronto(CATCH_A)
+    _suprime_so_no_banco(cenario, CATCH_A)
+
+    resultado = cenario.roda()
+
+    assert verificador.calls == []
+    assert "email.status.catch_all" not in resultado.counters
+    assert "email.catch_all_cached" not in resultado.counters
+    assert len(_eventos(log_lines, "t6.paid.write_skipped")) == 1

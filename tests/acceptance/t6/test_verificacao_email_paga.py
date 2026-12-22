@@ -25,9 +25,17 @@ from app.core.errors import (
     ProviderTemporaryError,
     ProviderTimeoutError,
 )
+from app.core.hashing import value_hash
 from app.domain.deps import Deps
-from app.domain.enums import ContactOrigin, ContactType, EmailCheckStatus, MxStatus
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    EmailCheckStatus,
+    MxStatus,
+    SuppressionReason,
+)
 from app.repositories import domains as domains_repo
+from app.repositories.models import SuppressionRow
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
 from tests.acceptance.t6._etapa import (
     empresa_da_vez,
@@ -263,10 +271,26 @@ def _domain_ttl_dias(n: str, deps: Deps) -> None:
         r'o e-mail "(?P<valor>[^"]*)" entra na lista de supressão durante a chamada ao verificador'
     )
 )
-def _email_entra_na_supressao_durante_a_chamada(valor: str) -> None:
-    raise NotImplementedError(
-        "T6-21: gancho on_verify grava a supressão em transação própria (D6-1)"
-    )
+def _email_entra_na_supressao_durante_a_chamada(
+    valor: str, deps: Deps, fakes: Fakes, clock: FrozenClock
+) -> None:
+    """P5/D2: só a linha de `suppression_list`; `add_suppression` apagaria a verificação."""
+
+    async def _suprime(email: str) -> None:
+        if email != valor:
+            return
+        async with deps.session_factory() as session, session.begin():
+            session.add(
+                SuppressionRow(
+                    type=ContactType.EMAIL,
+                    value_hash=value_hash(valor, deps.settings.pepper),
+                    reason=SuppressionReason.OPPOSITION,
+                    created_at=clock.now(),
+                )
+            )
+        fakes.suppression.suppress(ContactType.EMAIL, valor)
+
+    _verificador(fakes).on_verify = _suprime
 
 
 # --- Quando -------------------------------------------------------------------------------------

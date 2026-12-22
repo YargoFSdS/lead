@@ -6,7 +6,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from app.core.errors import PermanentError
+from app.core.errors import AppError, BudgetExceededError, PermanentError, RetryableError
+from app.core.logging import get_logger
 from app.domain.constants import OPERATION_VERIFY
 from app.domain.deps import Deps
 from app.domain.enums import ContactType, EmailCheckStatus
@@ -22,6 +23,8 @@ from app.services.email_validation.free_checks import (
 
 if TYPE_CHECKING:
     from app.services.email_validation.free_checks import ContactValue
+
+_log = get_logger(__name__)
 
 # R16: estados que o provedor pode devolver e que são gravados.
 PROVIDER_STATES: frozenset[EmailCheckStatus] = frozenset(
@@ -74,16 +77,28 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
             if await _grava_verificacao(deps, cached):
                 run.counters["email.status.catch_all"] += 1
                 run.counters["email.catch_all_cached"] += 1
+            else:
+                await _gravacao_recusada(deps, ctx, value, run)
             return
 
         name = deps.email_verifier.name
-        async with deps.budget.charge(
-            job_id=ctx.job_id, provider=name, operation=OPERATION_VERIFY, units=1
-        ):
-            async with deps.rate_limits.provider(name):
-                result = await deps.email_verifier.verify(value.normalized_value)
-            if result.status not in PROVIDER_STATES:
-                raise PermanentError("bad verifier result", error_code="EMAIL_VERIFIER_BAD_RESULT")
+        try:
+            async with deps.budget.charge(
+                job_id=ctx.job_id, provider=name, operation=OPERATION_VERIFY, units=1
+            ):
+                async with deps.rate_limits.provider(name):
+                    result = await deps.email_verifier.verify(value.normalized_value)
+                if result.status not in PROVIDER_STATES:
+                    raise PermanentError(
+                        "bad verifier result", error_code="EMAIL_VERIFIER_BAD_RESULT"
+                    )
+        except AppError as e:
+            # R17: a reserva já foi liberada ao sair do bloco; só erros retentáveis viram linha.
+            if e.retryable and not isinstance(e, BudgetExceededError):
+                await _grava_erro_temporario(deps, ctx, value, run, e.code)
+                if e.retry_after_seconds is not None:
+                    deps.rate_limits.defer_provider(name, e.retry_after_seconds)
+            raise
 
         if result.status == EmailCheckStatus.CATCH_ALL and domain is not None:
             # R14: a marca é fato do domínio; vale para os demais endereços desta execução.
@@ -106,6 +121,10 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
         )
         if await _grava_verificacao(deps, data):
             run.counters[f"email.status.{result.status.value.lower()}"] += 1
+        else:
+            await _gravacao_recusada(deps, ctx, value, run)
+        if result.status == EmailCheckStatus.TEMPORARY_ERROR:
+            raise RetryableError("verifier temporary error", error_code="EMAIL_VERIFIER_TEMPORARY")
 
 
 async def _catch_all_conhecido(deps: Deps, ascii_domain: str, run: PaidRun) -> bool:
@@ -140,3 +159,38 @@ async def _grava_verificacao(deps: Deps, data: ContactCheckUpsert) -> bool:
         return await upsert_contact_check(
             session, data, pepper=deps.settings.pepper, now=deps.clock.now()
         )
+
+
+async def _grava_erro_temporario(
+    deps: Deps, ctx: StepContext, value: ContactValue, run: PaidRun, reason: str
+) -> None:
+    """R17: linha `TEMPORARY_ERROR` que nasce expirada, depois da liberação da reserva."""
+    now = deps.clock.now()
+    data = ContactCheckUpsert(
+        type=ContactType.EMAIL,
+        normalized_value=value.normalized_value,
+        status=EmailCheckStatus.TEMPORARY_ERROR,
+        provider=deps.email_verifier.name,
+        expires_at=email_check_expiry(
+            EmailCheckStatus.TEMPORARY_ERROR, now, deps.settings.email_check_ttl_days
+        ),
+        metadata_minimized={"stage": "provider", "reason": reason},
+    )
+    if not await _grava_verificacao(deps, data):
+        await _gravacao_recusada(deps, ctx, value, run)
+
+
+async def _gravacao_recusada(
+    deps: Deps, ctx: StepContext, value: ContactValue, run: PaidRun
+) -> None:
+    """R16 (D6-1): gravação recusada depois da chamada; não é defeito e não levanta."""
+    if await deps.suppression.is_suppressed(ContactType.EMAIL, value.normalized_value):
+        run.counters["email.suppressed_skipped"] += 1
+    _log.warning(
+        "t6.paid.write_skipped",
+        extra={
+            "job_id": str(ctx.job_id),
+            "company_id": str(ctx.company_id),
+            "value_hash8": value.value_hash[:8],
+        },
+    )
