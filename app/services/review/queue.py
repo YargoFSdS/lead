@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from urllib.parse import unquote
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.domain.enums import DecidedBy, DomainLinkKind, DomainLinkStatus, DomainSource
+from app.core.normalize import normalize_email, normalize_phone_br
+from app.domain.enums import (
+    ContactType,
+    DecidedBy,
+    DomainLinkKind,
+    DomainLinkStatus,
+    DomainSource,
+)
+from app.domain.ports import SuppressionChecker
 from app.repositories.models import (
     CompanyDomainEvidenceRow,
     CompanyDomainRow,
@@ -51,6 +61,73 @@ class ReviewLinkData:
     dominio_compartilhado: bool
     versao_regra: str
     verificado_em: datetime | None
+
+
+# Candidatos a contato em texto livre. Regex local e conservadora (a T8 não importa de
+# `contact_extraction`): pega mais do que menos, e o normalizador compartilhado descarta o lixo.
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(r"\+?\d[\d\s().\-]{8,}\d")
+Candidate = tuple[ContactType, str]
+
+
+def _texts(value: str) -> tuple[str, ...]:
+    """O texto e, se a URL trouxer `%40` e afins, a forma decodificada."""
+    decoded = unquote(value)
+    return (value,) if decoded == value else (value, decoded)
+
+
+def _candidates(value: str) -> set[Candidate]:
+    found: set[Candidate] = set()
+    for text in _texts(value):
+        for match in _EMAIL_RE.findall(text):
+            email = normalize_email(match)
+            if email is not None:
+                found.add((ContactType.EMAIL, email))
+        for match in _PHONE_RE.findall(text):
+            phone = normalize_phone_br(match)
+            if phone is not None:
+                found.add((ContactType.PHONE, phone))
+    return found
+
+
+def _hits(value: str, suppressed: set[Candidate]) -> bool:
+    return bool(suppressed) and not _candidates(value).isdisjoint(suppressed)
+
+
+async def _scrub_evidences(
+    checker: SuppressionChecker,
+    pages: dict[UUID, list[tuple[str, str]]],
+) -> dict[UUID, list[tuple[str, str]]]:
+    """Esconde URL e trecho com e-mail ou telefone suprimido (R20); uma consulta por página.
+
+    O `add_suppression` só redige evidência de contato apagado; o valor que aparece só no texto
+    ou na URL da evidência é pego aqui. A célula sai vazia (marcas de redação), nunca mascarada.
+    Erro do verificador propaga, como na exportação de contatos: o stream falha, sem linha parcial.
+    """
+    candidates: set[Candidate] = set()
+    for evidences in pages.values():
+        for url, excerpt in evidences:
+            if url != REDACTED_URL:
+                candidates |= _candidates(url)
+            if excerpt != REDACTED:
+                candidates |= _candidates(excerpt)
+    suppressed = (
+        await checker.filter_suppressed(sorted(candidates, key=lambda c: (c[0].value, c[1])))
+        if candidates
+        else set()
+    )
+    if not suppressed:
+        return pages
+    return {
+        link_id: [
+            (
+                REDACTED_URL if _hits(url, suppressed) else url,
+                REDACTED if _hits(excerpt, suppressed) else excerpt,
+            )
+            for url, excerpt in evidences
+        ]
+        for link_id, evidences in pages.items()
+    }
 
 
 def _urls_cell(evidences: tuple[tuple[str, str], ...]) -> str:
@@ -100,23 +177,25 @@ def iter_review_queue(
     *,
     import_id: UUID | None,
     page_size: int,
+    suppression: SuppressionChecker,
 ) -> AsyncIterator[tuple[str, ...]]:
     """Linhas da fila de revisão, página a página (R20); `page_size` inválido falha já."""
     if not 1 <= page_size <= _MAX_PAGE_SIZE:
         raise ValueError("page_size fora do intervalo de 1 a 1000")
-    return _iter_review_rows(session_factory, import_id, page_size)
+    return _iter_review_rows(session_factory, import_id, page_size, suppression)
 
 
 async def _iter_review_rows(
     session_factory: async_sessionmaker[AsyncSession],
     import_id: UUID | None,
     page_size: int,
+    suppression: SuppressionChecker,
 ) -> AsyncIterator[tuple[str, ...]]:
     after_cnpj: str | None = None
     while True:
         async with session_factory() as session, session.begin():
             rows, after_cnpj = await _load_review_page(
-                session, import_id, after_cnpj=after_cnpj, page_size=page_size
+                session, suppression, import_id, after_cnpj=after_cnpj, page_size=page_size
             )
         for row in rows:
             yield row
@@ -126,6 +205,7 @@ async def _iter_review_rows(
 
 async def _load_review_page(
     session: AsyncSession,
+    suppression: SuppressionChecker,
     import_id: UUID | None,
     *,
     after_cnpj: str | None,
@@ -172,6 +252,8 @@ async def _load_review_page(
     evidences: dict[UUID, list[tuple[str, str]]] = {}
     for link_id, evidence in (await session.execute(evidence_query)).all():
         evidences.setdefault(link_id, []).append((evidence.source_url, evidence.excerpt))
+
+    evidences = await _scrub_evidences(suppression, evidences)
 
     rows: list[tuple[str, ...]] = []
     for link, domain in links:

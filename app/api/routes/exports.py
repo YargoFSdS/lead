@@ -59,7 +59,10 @@ def _review_queue_response(deps: Deps, request_id: str, body: ExportRequest) -> 
         )
         try:
             async for row in iter_review_queue(
-                deps.session_factory, import_id=body.import_id, page_size=EXPORT_PAGE_SIZE
+                deps.session_factory,
+                import_id=body.import_id,
+                page_size=EXPORT_PAGE_SIZE,
+                suppression=deps.suppression,
             ):
                 stats.rows += 1
                 yield row

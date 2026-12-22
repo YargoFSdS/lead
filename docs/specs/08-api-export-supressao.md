@@ -633,7 +633,7 @@ Exceção única: a coluna `valor` quando `tipo_contato = PHONE` e o texto casa 
 
 ### Revisão manual
 
-**R20 — Fila de revisão.** `kind=REVIEW_QUEUE` exporta uma linha por `company_domains.status = REVIEW_REQUIRED` (filtrável por `import_id`), mesma codificação de R16, ordenada por `cnpj`, `dominio`, `company_domain_id`. Não inclui contatos.
+**R20 — Fila de revisão.** `kind=REVIEW_QUEUE` exporta uma linha por `company_domains.status = REVIEW_REQUIRED` (filtrável por `import_id`), mesma codificação de R16, ordenada por `cnpj`, `dominio`, `company_domain_id`. Não inclui contatos. Por página lida, a T8 extrai e-mails e telefones da URL e do trecho de cada evidência (regex local conservadora, URL também decodificada), normaliza com `normalize_email` e `normalize_phone_br` e consulta o verificador de supressão **uma vez** (`filter_suppressed`). URL ou trecho que contenha valor suprimido sai vazio (não mascarado; a URL sai da lista como a redigida e não conta para o limite de três). Falha do verificador derruba a exportação, como na de contatos (R15): nenhuma linha parcial, nenhum valor no log. Antes só a evidência de contato apagado era redigida (R24); o valor que aparecia só na URL ou no trecho saía em claro (alterado com aprovação do dono em 2026-12-22).
 
 | # | Coluna | Fonte |
 |---|---|---|

@@ -29,8 +29,10 @@ from app.domain.enums import (
     SuppressionReason,
 )
 from app.domain.models import ReviewDecisionRow
+from app.providers.fakes import FakeSuppressionChecker
 from app.repositories import suppression as suppression_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, ImportRow
+from app.services.compliance.checker import PostgresSuppressionChecker
 from app.services.ingestion.importer import import_review_decisions
 from app.services.review.applier import apply_decisions
 from app.services.review.columns import REVIEW_QUEUE_COLUMNS
@@ -109,12 +111,12 @@ class Cenario:
             with_evidence=False,
         )
 
-    def suprime(self, valor: str) -> None:
+    def suprime(self, valor: str, tipo: ContactType = ContactType.EMAIL) -> None:
         async def _suprime() -> None:
             async with self.sf() as s, s.begin():
                 await suppression_repo.add_suppression(
                     s,
-                    contact_type=ContactType.EMAIL,
+                    contact_type=tipo,
                     normalized_value=valor,
                     reason=SuppressionReason.OPPOSITION,
                     pepper=self.pepper,
@@ -123,12 +125,22 @@ class Cenario:
 
         self.run(_suprime())
 
-    def fila(self, *, import_id: UUID | None = None, page_size: int = 10) -> list[dict[str, str]]:
+    def fila(
+        self,
+        *,
+        import_id: UUID | None = None,
+        page_size: int = 10,
+        verificador: Any = None,
+    ) -> list[dict[str, str]]:
         async def _colhe() -> list[tuple[str, ...]]:
             return [
                 linha
                 async for linha in iter_review_queue(
-                    self.sf, import_id=import_id, page_size=page_size
+                    self.sf,
+                    import_id=import_id,
+                    page_size=page_size,
+                    suppression=verificador
+                    or PostgresSuppressionChecker(self.sf, pepper=self.pepper),
                 )
             ]
 
@@ -195,7 +207,8 @@ def test_cinco_evidencias_saem_as_tres_mais_recentes_sem_a_redigida(c: Cenario) 
         base + timedelta(days=5),
     )
 
-    # A supressão só varre as evidências do domínio de um contato apagado (R24).
+    # A redação de R24 só varre o domínio de um contato apagado; a URL e o trecho que só citam o
+    # valor suprimido são escondidos na exportação (R20, alterado em 2026-12-22).
     c.contato_de_site("contato@alfa.example", "alfa.example")
     c.suprime("contato@alfa.example")
 
@@ -206,6 +219,92 @@ def test_cinco_evidencias_saem_as_tres_mais_recentes_sem_a_redigida(c: Cenario) 
     assert linha["trecho_evidencia"] == ""
     assert "about:suprimido" not in linha["urls_evidencia"]
     assert "[suprimido]" not in "".join(linha.values())
+
+
+_URL_COM_EMAIL = "https://alfa.example/equipe?u=joao.silva@alfa.example"
+_TRECHO_COM_DADOS = "Fale com Joao: joao.silva@alfa.example ou (11) 98765-4321"
+
+
+def _vinculo_com_dados(
+    c: Cenario, url: str = _URL_COM_EMAIL, trecho: str = _TRECHO_COM_DADOS
+) -> None:
+    empresa = c.empresa("Alfa", import_id=c.importacao())
+    c.evidencia(c.vinculo_em_revisao(empresa, "alfa.example"), url, trecho)
+
+
+def test_email_e_telefone_suprimidos_so_no_trecho_e_na_url_saem_vazios(c: Cenario) -> None:
+    _vinculo_com_dados(c)
+    c.suprime("joao.silva@alfa.example")
+    c.suprime("+5511987654321", ContactType.PHONE)
+
+    (linha,) = c.fila()
+
+    assert linha["urls_evidencia"] == ""
+    assert linha["trecho_evidencia"] == ""
+    texto = "".join(linha.values())
+    assert "joao.silva" not in texto
+    assert "98765" not in texto
+
+
+def test_so_o_telefone_suprimido_esconde_o_trecho_e_a_url_com_email_fica(c: Cenario) -> None:
+    _vinculo_com_dados(c)
+    c.suprime("+5511987654321", ContactType.PHONE)
+
+    (linha,) = c.fila()
+
+    assert linha["trecho_evidencia"] == ""
+    assert linha["urls_evidencia"] == _URL_COM_EMAIL
+
+
+def test_url_com_email_codificado_em_percentual_suprimido_sai_vazia(c: Cenario) -> None:
+    _vinculo_com_dados(c, url="https://alfa.example/e?u=joao.silva%40alfa.example", trecho="oi")
+    c.suprime("joao.silva@alfa.example")
+
+    (linha,) = c.fila()
+
+    assert linha["urls_evidencia"] == ""
+    assert linha["trecho_evidencia"] == "oi"
+
+
+def test_valor_nao_suprimido_continua_visivel(c: Cenario) -> None:
+    _vinculo_com_dados(c)
+    c.suprime("outra.pessoa@alfa.example")
+
+    (linha,) = c.fila()
+
+    assert linha["urls_evidencia"] == _URL_COM_EMAIL
+    assert linha["trecho_evidencia"] == _TRECHO_COM_DADOS
+
+
+def test_falha_do_verificador_derruba_a_exportacao_sem_linha_parcial(c: Cenario) -> None:
+    _vinculo_com_dados(c)
+
+    class Quebrado(FakeSuppressionChecker):
+        async def filter_suppressed(self, items: Any) -> Any:
+            raise RuntimeError("verificador fora")
+
+    with pytest.raises(RuntimeError, match="verificador fora"):
+        c.fila(verificador=Quebrado())
+
+
+def test_uma_consulta_de_supressao_por_pagina(c: Cenario) -> None:
+    imp = c.importacao()
+    for i in range(3):
+        empresa = c.empresa(f"E{i}", import_id=imp)
+        c.evidencia(
+            c.vinculo_em_revisao(empresa, f"d{i}.example"), _URL_COM_EMAIL, _TRECHO_COM_DADOS
+        )
+
+    class Contador(FakeSuppressionChecker):
+        paginas = 0
+
+        async def filter_suppressed(self, items: Any) -> Any:
+            Contador.paginas += 1
+            return await super().filter_suppressed(items)
+
+    c.fila(page_size=2, verificador=Contador())
+
+    assert Contador.paginas == 2
 
 
 def test_page_size_um_percorre_todas_as_empresas(c: Cenario) -> None:
@@ -221,7 +320,7 @@ def test_page_size_um_percorre_todas_as_empresas(c: Cenario) -> None:
 
 def test_page_size_zero_levanta_value_error(c: Cenario) -> None:
     with pytest.raises(ValueError, match="page_size"):
-        iter_review_queue(c.sf, import_id=None, page_size=0)
+        iter_review_queue(c.sf, import_id=None, page_size=0, suppression=FakeSuppressionChecker())
 
 
 def test_empresa_nao_eligible_com_vinculo_em_revisao_aparece(c: Cenario) -> None:
