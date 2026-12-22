@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from app.domain.enums import (
@@ -362,3 +364,29 @@ def test_same_suppressed_email_in_two_companies_counts_two() -> None:
     assert dropped.contacts == ()
     assert dropped.links == ()
     assert dropped.contacts_suppressed == 2
+
+
+_CPF_RESIDUAL = re.compile(r"(?<!\d)(?:\d[.\-]?){10}\d(?!\d)")
+
+_CASOS_CPF_INVISIVEL = [
+    "JOAO\u200b12345678901",
+    "JOAO 123.456.789-01\u200b2",
+    "JOAO 12345678901\u200b2024",
+    "MEI 2\u200b123.456.789-01",
+    "JOAO 123.456.789-01\u00adME",
+    "JOAO SILVA 123.456.789-\u200b01",
+    "JOAO SILVA 1234567890\u200b1",
+    "MARIA 123.456.789\u00ad-01",
+    "MARIA \u202e12345678901",
+    "CPF 123\u2060.456.789-01 X",
+    "JOAO 123456789\ufeff01",
+]
+
+
+@pytest.mark.parametrize("bruto", _CASOS_CPF_INVISIVEL)
+def test_clean_name_never_keeps_a_cpf_hidden_by_invisible_characters(bruto: str) -> None:
+    valor, _, removido = companies_module._clean_name(bruto)
+
+    assert valor is not None
+    assert _CPF_RESIDUAL.search(valor) is None
+    assert removido == 1

@@ -159,3 +159,10 @@ def test_summarize_rejects_a_rejected_outcome_without_reason_with_own_error() ->
         summarize(report)
 
     assert "7" in str(exc.value)
+
+
+def test_note_is_capped_at_1000_characters() -> None:
+    row = to_decision_row(CsvRow(7, {"company_domain_id": "abc", "motivo_decisao": "n" * 70_000}))
+
+    assert row.note == "n" * 1000
+    assert len(row.note) > 500  # a T8 ainda enxerga "mais de 500" e rejeita REVIEW_NOTE_TOO_LONG

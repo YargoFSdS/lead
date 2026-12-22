@@ -327,13 +327,15 @@ def _clean_name(raw: str | None) -> tuple[str | None, bool, int]:
     """R5 e R6 para razão social e nome fantasia: (valor, truncou, CPF removido: 0 ou 1)."""
     if raw is None:
         return None, False, 0
-    # Limpa antes: caracteres invisíveis (Cf) no meio do CPF o esconderiam de `strip_cpf` e a
-    # limpeza depois colaria os dígitos. Sem teto aqui; o truncamento vem depois de tirar o CPF.
-    cleaned, _ = clean_text(raw, max_len=len(raw) + 1)
+    # Três passos: `strip_cpf` com o Cf ainda no texto (ele separa o CPF do vizinho), `clean_text`
+    # (o Cf some e pode remontar um CPF partido por ele) e `strip_cpf` de novo. O teto de 255 só
+    # vem depois, para não cortar um CPF ao meio.
+    first = strip_cpf(raw)
+    cleaned, _ = clean_text(first, max_len=len(first) + 1)
     if cleaned is None:
         return None, False, 0
     without_cpf = strip_cpf(cleaned)
-    removed = without_cpf != cleaned
+    removed = first != raw or without_cpf != cleaned
     value, truncated = clean_text(without_cpf)
     return value, truncated, 1 if removed else 0
 

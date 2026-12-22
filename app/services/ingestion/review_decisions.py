@@ -41,9 +41,13 @@ def summarize(report: ReviewDecisionReport) -> tuple[int, int, list[dict[str, in
     return accepted, report.rejected, rejected
 
 
+# Teto de memória do motivo (a T8 rejeita acima de 500, REVIEW_NOTE_TOO_LONG; o corte fica acima).
+_NOTE_MAX = 1000
+
+
 def _note(raw: str) -> str | None:
     """Motivo (R18): strip, remove um apóstrofo inicial (posto contra fórmula); vazio vira None."""
     text = raw.strip()
     if text.startswith("'"):
         text = text[1:]
-    return text or None
+    return text[:_NOTE_MAX] or None

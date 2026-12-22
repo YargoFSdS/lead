@@ -839,3 +839,41 @@ def test_memory_does_not_grow_with_file_size_when_consumer_reads_two_batches(
     gerador.close()
 
     assert depois - antes < 25
+
+
+def test_unbalanced_quote_after_closing_quote_refuses_the_file(tmp_path: Path) -> None:
+    """Aspas mal formadas (`"ACME" LTDA`): comportamento atual, o arquivo todo é recusado."""
+    fonte = open_companies_csv(_arquivo(tmp_path, b'cnpj,razao_social\n1,"ACME" LTDA\n'))
+
+    with pytest.raises(ImportFileError) as erro:
+        list(iter_batches(fonte))
+
+    assert erro.value.code == IMPORT_CSV_PARSE_ERROR
+
+
+def test_blank_lines_count_bytes_and_hand_back_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reader_module, "MAX_BATCH_BYTES", 100)
+    conteudo = b"cnpj,uf\n1,SC\n" + b"\n" * 1000 + b"2,PR\n"
+    fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
+    gerador = iter_batches(fonte)
+
+    primeiro = next(gerador)  # sem registros úteis ainda, mas o controle volta antes do fim
+    restante = [linha for lote in gerador for linha in lote]
+
+    assert len(primeiro) <= 1
+    assert [linha.line for linha in primeiro + restante] == [2, 1003]
+
+
+def test_importing_reader_does_not_lower_the_global_csv_limit() -> None:
+    import subprocess
+    import sys
+
+    codigo = (
+        "import csv; csv.field_size_limit(10**7); import app.services.ingestion.reader; "
+        "assert csv.field_size_limit() == 10**7"
+    )
+    resultado = subprocess.run([sys.executable, "-c", codigo], check=False, capture_output=True)  # noqa: S603 - comando fixo
+
+    assert resultado.returncode == 0, resultado.stderr

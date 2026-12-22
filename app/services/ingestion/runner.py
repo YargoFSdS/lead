@@ -76,6 +76,8 @@ async def _in_thread[T](fn: Callable[..., T], *args: object) -> T:
             await asyncio.wait({work})
         except asyncio.CancelledError as again:
             cancel_error = again
+    if not work.cancelled():
+        work.exception()  # marca como recuperada: o asyncio não loga o repr da exceção
     raise cancel_error
 
 
@@ -83,6 +85,7 @@ _UNSAFE_CATEGORIES = frozenset(
     {"Cc", "Cf", "Zl", "Zp", "Cs"}
 )  # controle, formato, separadores, substitutos
 _FILENAME_FALLBACK = "upload.csv"
+_FILENAME_DROP = str.maketrans("", "", ':<>"|?*')
 
 
 def _safe_filename(raw: str) -> str:
@@ -91,8 +94,9 @@ def _safe_filename(raw: str) -> str:
     Remove também separadores de linha/parágrafo e substitutos soltos; se nada sobrar, usa o padrão.
     """
     clean = "".join(ch for ch in raw if unicodedata.category(ch) not in _UNSAFE_CATEGORIES)
-    name = clean.replace("\\", "/").rsplit("/", 1)[-1][:_FILENAME_MAX]
-    return name or _FILENAME_FALLBACK
+    name = clean.replace("\\", "/").rsplit("/", 1)[-1]
+    name = name.translate(_FILENAME_DROP).strip()[:_FILENAME_MAX].strip()
+    return name if name.strip(". ") else _FILENAME_FALLBACK
 
 
 def _discard(path: Path) -> None:

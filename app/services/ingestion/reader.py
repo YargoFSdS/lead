@@ -41,10 +41,9 @@ MAX_HEADER_BYTES = (
 
 # Teto de linha física (e, portanto, de célula; o maior valor útil tem 255 caracteres), R14/R15:
 # acima disso o arquivo é recusado com IMPORT_CSV_PARSE_ERROR. Contado por nós em `_lines`; o
-# limite global do módulo csv é só defesa extra, pois outro módulo pode alterá-lo.
+# limite global do módulo csv (padrão 131072, maior que o teto) não é alterado aqui.
 MAX_CELL_BYTES = 65_536
 MAX_BATCH_BYTES = 8_388_608  # o lote também fecha por bytes acumulados (R14)
-csv.field_size_limit(MAX_CELL_BYTES)
 
 _BOM = b"\xef\xbb\xbf"
 _RADARLEAD_RECOGNIZED: frozenset[str] = RADARLEAD_USED_COLUMNS | {"id"}
@@ -191,7 +190,8 @@ def _source(
 def iter_batches(
     source: CsvSource, *, batch_size: int = IMPORT_BATCH_SIZE
 ) -> Iterator[list[CsvRow]]:
-    """Lotes de até `batch_size` linhas (R14). Síncrono e bloqueante.
+    """Lotes de até `batch_size` linhas (R14). Síncrono e bloqueante. Um lote pode vir vazio: linhas
+    em branco também contam bytes, e o lote fecha ao passar do teto para devolver o controle.
 
     Streaming com o módulo `csv` da stdlib: memória limitada a um lote mais uma linha, qualquer
     que seja o tamanho do arquivo. Linha física ou célula acima de `MAX_CELL_BYTES` recusa o
@@ -233,6 +233,11 @@ def _stream(source: CsvSource, batch_size: int) -> Iterator[list[CsvRow]]:
         for record in reader:
             framing.in_record = False
             if not record:  # linha física em branco: pula, a numeração segue a do arquivo
+                pending_bytes += framing.record_bytes
+                if pending_bytes >= MAX_BATCH_BYTES:  # o consumidor também precisa ter a vez
+                    yield pending
+                    pending = []
+                    pending_bytes = 0
                 continue
             cells = {
                 name: record[position]
