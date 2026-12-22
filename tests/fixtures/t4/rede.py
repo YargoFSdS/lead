@@ -134,6 +134,11 @@ class FakeNet:
     ) -> None:
         self._routes.append(_Route(ip, host, path, scheme, reply, len(self._routes)))
 
+    def mirror_host(self, ip: str, source: str, target: str) -> None:
+        """Serve em `target` (mesmo IP) as rotas que `source` já tem; as futuras não copiam."""
+        for rota in [r for r in self._routes if r.ip == ip and r.host == source]:
+            self.serve(ip, target, rota.reply, path=rota.path, scheme=rota.scheme)
+
     def robots(self, host: str | None, reply: Reply) -> None:
         self._robots[host] = reply
 

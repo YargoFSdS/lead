@@ -510,3 +510,24 @@ async def test_configerror_em_secundaria_atravessa_o_crawler(settings: Settings)
 
     with pytest.raises(ConfigError):
         await DomainCrawler(fetcher=fetcher, settings=settings).crawl(FQDN)
+
+
+# --- R16: a checagem de site vem antes da análise de status -----------------------------------
+
+
+async def test_secundaria_com_falha_de_rede_fora_do_site_e_descartada_e_nao_falha(
+    fetcher: FakePageFetcher, settings: Settings
+) -> None:
+    """Decisão do orquestrador (R16): URL final fora do site vence o status da página."""
+    _com_home_e_links(fetcher)
+    fetcher.add_status(CONTATO, FetchStatus.NETWORK_ERROR)
+    fetcher._pages[CONTATO] = fetcher._pages[CONTATO].model_copy(
+        update={"final_url": "https://outra-empresa.example/contato"}
+    )
+    fetcher.add_html(ATENDIMENTO, HTML_SECUNDARIA)
+
+    resultado = await DomainCrawler(fetcher=fetcher, settings=settings).crawl(FQDN)
+
+    assert resultado.counters["pages_offsite_discarded"] == 1
+    assert resultado.counters["pages_failed"] == 0
+    assert all("outra-empresa" not in p.url for p in resultado.pages)

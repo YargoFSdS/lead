@@ -153,6 +153,13 @@ class DomainCrawler:
         )
         for link in escolhidas[: max(limite - 1, 0)]:
             pagina_secundaria = await self._fetcher.fetch(link.url)
+            # R16 (decisão do orquestrador, spec omissa): a checagem de site vem antes do
+            # status; URL final fora do domínio é descarte, não falha (mesmo em erro de rede).
+            if pagina_secundaria.status is not FetchStatus.BLOCKED_ROBOTS and not _in_site(
+                pagina_secundaria.final_url, fqdn
+            ):
+                counters["pages_offsite_discarded"] += 1
+                continue
             if pagina_secundaria.status is FetchStatus.BLOCKED_ROBOTS:
                 counters["pages_robots_blocked"] += 1
                 continue
@@ -160,9 +167,6 @@ class DomainCrawler:
                 counters["pages_failed"] += 1
                 if _is_rate_limited(pagina_secundaria):
                     break
-                continue
-            if not _in_site(pagina_secundaria.final_url, fqdn):
-                counters["pages_offsite_discarded"] += 1
                 continue
             if _too_long(pagina_secundaria.final_url):
                 counters["pages_failed"] += 1

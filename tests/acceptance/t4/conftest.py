@@ -139,6 +139,10 @@ def _dado_dns_resolve(host: str, ips: str, t4: T4World) -> None:
     enderecos = tuple(re.findall(r'"([^"]*)"', ips))
     t4.fakes.dns.add_host(host, enderecos)
     t4.dns_ips[host] = enderecos
+    # R16: `www.X` que resolve para o mesmo IP de um site já servido é o mesmo site.
+    bare = host.removeprefix("www.")
+    if bare != host and t4.dns_ips.get(bare) == enderecos:
+        t4.net.mirror_host(enderecos[0], bare, host)
 
 
 @given(
@@ -316,6 +320,15 @@ def _dado_site_serve_paginas(host: str, nome: str, t4: T4World) -> None:
 @given(parsers.re(r'a home de "(?P<host>[^"]*)" é a fixture "(?P<nome>[^"]*)"'))
 def _dado_home_e_fixture(host: str, nome: str, t4: T4World) -> None:
     _serve_fixture_nos_dois_esquemas(t4, host, "/", nome)
+    # as demais páginas da mesma pasta da fixture (ex.: `/p/17`) também são servidas
+    pasta = (SITES_T4 / nome).parent
+    if pasta != SITES_T4 and pasta.is_dir():
+        for caminho, corpo in rotas_do_site(pasta).items():
+            if caminho != "/":
+                for esquema in _ESQUEMAS_DO_SITE:
+                    t4.net.serve(
+                        _ip_do_host(t4, host), host, html(corpo), path=caminho, scheme=esquema
+                    )
 
 
 @given(
