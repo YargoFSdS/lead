@@ -296,6 +296,7 @@ def test_ordem_das_operacoes_e_gravacao(
         "is_suppressed",
         "charge:entrada",
         "provider:fake",
+        "is_suppressed",
         "verify",
         "charge:saida",
         "upsert_contact_check",
@@ -973,3 +974,60 @@ def test_sem_exclusao_o_mesmo_valor_e_pago_duas_vezes(
 
     assert len(verificador.calls) == 2
     assert len(fakes.budget.charges) == 2
+
+
+class _SupressaoSequencial:
+    """Responde `False` na primeira consulta e `True` nas seguintes (M4)."""
+
+    def __init__(self, falha_na_segunda: bool = False) -> None:
+        self.consultas = 0
+        self._falha = falha_na_segunda
+
+    async def is_suppressed(self, tipo: ContactType, valor: str) -> bool:
+        self.consultas += 1
+        if self.consultas == 1:
+            return False
+        if self._falha:
+            raise RuntimeError("verificador de supressão indisponível")
+        return True
+
+
+def test_m4_suprimido_na_reconferencia_nao_chama_nem_gasta(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    deps: Deps,
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.respond(EMAIL_A, EmailCheckStatus.DELIVERABLE, units=1)
+    supressao = _SupressaoSequencial()
+    deps2 = dataclasses.replace(deps, suppression=supressao)  # type: ignore[arg-type]
+
+    resultado = cenario.roda(deps=deps2)
+
+    assert supressao.consultas == 2
+    assert verificador.calls == []
+    assert fakes.budget.spent_usd == Decimal(0)
+    assert all(c.actual_cost_usd == Decimal(0) for c in fakes.budget.charges)
+    assert resultado.outcome == StepOutcome.DONE
+    assert resultado.counters == {"email.suppressed_skipped": 1}
+
+
+def test_m4_falha_do_verificador_na_reconferencia_e_falha_fechada(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    deps: Deps,
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.respond(EMAIL_A, EmailCheckStatus.DELIVERABLE, units=1)
+    deps2 = dataclasses.replace(
+        deps,
+        suppression=_SupressaoSequencial(falha_na_segunda=True),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(RuntimeError):
+        cenario.roda(deps=deps2)
+
+    assert verificador.calls == []
+    assert fakes.budget.spent_usd == Decimal(0)

@@ -38,6 +38,10 @@ PROVIDER_STATES: frozenset[EmailCheckStatus] = frozenset(
 )
 
 
+class _SuppressedBeforeCall(Exception):
+    """Interna (M4): supressão vista dentro do limitador, antes de `verify`; libera a reserva."""
+
+
 @dataclass(slots=True)
 class PaidRun:
     """Estado de uma execução de `handle`."""
@@ -87,11 +91,20 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
                 job_id=ctx.job_id, provider=name, operation=OPERATION_VERIFY, units=1
             ):
                 async with deps.rate_limits.provider(name):
+                    # M4: reconferência imediatamente antes da chamada paga. A falha do verificador
+                    # de supressão propaga (falha fechada); a saída por exceção libera a reserva.
+                    if await deps.suppression.is_suppressed(
+                        ContactType.EMAIL, value.normalized_value
+                    ):
+                        raise _SuppressedBeforeCall
                     result = await deps.email_verifier.verify(value.normalized_value)
                 if result.status not in PROVIDER_STATES:
                     raise PermanentError(
                         "bad verifier result", error_code="EMAIL_VERIFIER_BAD_RESULT"
                     )
+        except _SuppressedBeforeCall:
+            run.counters["email.suppressed_skipped"] += 1
+            return
         except AppError as e:
             # R17: a reserva já foi liberada ao sair do bloco; só erros retentáveis viram linha.
             if e.retryable and not isinstance(e, BudgetExceededError):
