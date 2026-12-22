@@ -64,7 +64,8 @@ def _kwargs_do_defeito(defeito: str) -> dict[str, Any]:
     """Argumentos do envio para cada defeito do Esquema do Cenário de upload malformado."""
     arquivo = ("empresas_pequeno.csv", _arquivo("empresas_pequeno.csv"), "text/csv")
     if defeito == 'sem o campo "file"':
-        return {"data": {"kind": "COMPANIES"}}
+        # só `files` faz o httpx montar multipart; `data` sozinho iria como urlencoded (415)
+        return {"files": {"kind": (None, "COMPANIES")}}
     if defeito == 'sem o campo "kind"':
         return {"files": {"file": arquivo}}
     if defeito == 'com kind "CONTACTS"':
