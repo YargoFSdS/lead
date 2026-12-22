@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.enums import ContactType
+from app.domain.enums import ContactOrigin, ContactType, DomainLinkStatus
+from app.repositories.models import CompanyDomainRow, ContactRow, DomainRow
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,12 +31,44 @@ class Eligible:
 
 
 async def eligible_domains(session: AsyncSession, company_id: UUID, *, limit: int) -> Eligible:
-    raise NotImplementedError("T4: eligible_domains")
+    """Vínculos CONFIRMED da empresa (qualquer `kind`), por domínio distinto (R34)."""
+    confirmed_count = await session.scalar(
+        select(func.count(func.distinct(CompanyDomainRow.domain_id))).where(
+            CompanyDomainRow.company_id == company_id,
+            CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
+        )
+    )
+    rows = (
+        await session.execute(
+            select(DomainRow.id, DomainRow.fqdn)
+            .join(CompanyDomainRow, CompanyDomainRow.domain_id == DomainRow.id)
+            .where(
+                CompanyDomainRow.company_id == company_id,
+                CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
+                DomainRow.is_shared.is_(False),
+            )
+            .distinct()
+            .order_by(DomainRow.fqdn, DomainRow.id)
+            .limit(limit)
+        )
+    ).all()
+    targets = tuple(DomainTarget(domain_id=row.id, fqdn=row.fqdn) for row in rows)
+    return Eligible(confirmed=int(confirmed_count or 0), targets=targets)
 
 
 async def get_crawled_at(session: AsyncSession, domain_id: UUID) -> datetime | None:
-    raise NotImplementedError("T4: get_crawled_at")
+    """`crawled_at` do domínio; nulo se nunca foi rastreado (ou se não existe)."""
+    return await session.scalar(select(DomainRow.crawled_at).where(DomainRow.id == domain_id))
 
 
 async def site_contact_keys(session: AsyncSession, domain_id: UUID) -> set[tuple[ContactType, str]]:
-    raise NotImplementedError("T4: site_contact_keys")
+    """Contatos `SITE` do domínio; os `IMPORT`/`REGISTRY` da empresa ficam de fora."""
+    rows = (
+        await session.execute(
+            select(ContactRow.type, ContactRow.normalized_value).where(
+                ContactRow.domain_id == domain_id,
+                ContactRow.origin == ContactOrigin.SITE,
+            )
+        )
+    ).all()
+    return {(row.type, row.normalized_value) for row in rows}
