@@ -18,6 +18,7 @@ from app.core.normalize import (
     strip_cpf,
 )
 from app.domain.enums import ContactOrigin, ContactType, DomainLinkKind, DomainSource
+from app.services.ingestion.radarlead import RadarLeadRow, is_plain_phone_cell
 from app.services.ingestion.rows import CsvRow
 from app.services.ingestion.text import clean_text, normalize_uf
 
@@ -28,6 +29,7 @@ WARN_VALUE_TRUNCATED = "value_truncated"
 WARN_WEBSITE_INVALID = "website_invalid"
 WARN_EMAIL_INVALID = "email_invalid"
 WARN_PHONE_INVALID = "phone_invalid"
+WARN_WHATSAPP_INVALID = "whatsapp_invalid"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,31 +85,14 @@ def plan_batch(
     cpf_removed = 0
 
     for row in rows:
-        raw_cnpj = row.cells.get("cnpj", "").strip()
-        if not raw_cnpj:
-            rejections.append((row.line, REJECT_CNPJ_MISSING))
+        outcome = _plan_company(row, seen_cnpjs, warnings)
+        if isinstance(outcome, str):
+            rejections.append((row.line, outcome))
             continue
-        try:
-            cnpj = normalize_cnpj(raw_cnpj)
-        except CnpjError as error:
-            rejections.append((row.line, error.reason))
-            continue
-        if cnpj in seen_cnpjs:
-            rejections.append((row.line, REJECT_DUPLICATE_IN_FILE))
-            continue
-        seen_cnpjs.add(cnpj)
-
-        legal_name, legal_cut, legal_cpf = _clean_name(row.cells.get("razao_social"))
-        trade_name, trade_cut, trade_cpf = _clean_name(row.cells.get("nome_fantasia"))
-        city, city_cut = clean_text(row.cells.get("cidade"))
-        state = _clean_state(row.cells.get("uf"), warnings)
-
-        for truncated in (legal_cut, trade_cut, city_cut):
-            if truncated:
-                _count(warnings, WARN_VALUE_TRUNCATED)
-        cpf_removed += legal_cpf + trade_cpf
-        companies.append(PlannedCompany(cnpj, legal_name, trade_name, city, state))
-        row_contacts, row_links = _plan_contacts(cnpj, row.cells, is_free_domain, warnings)
+        company, row_cpf = outcome
+        cpf_removed += row_cpf
+        companies.append(company)
+        row_contacts, row_links = _plan_contacts(company.cnpj, row.cells, is_free_domain, warnings)
         contacts.extend(row_contacts)
         links.extend(row_links)
 
@@ -118,6 +103,53 @@ def plan_batch(
         rejections=tuple(rejections),
         warnings=warnings,
         cpf_removed=cpf_removed,
+    )
+
+
+def plan_radarlead_batch(
+    rows: Sequence[RadarLeadRow],
+    *,
+    seen_cnpjs: set[str],
+    is_free_domain: Callable[[str], bool],
+) -> BatchPlan:
+    """Planeja um lote da lista do RadarLead (R22 a R26).
+
+    Acrescenta a `seen_cnpjs` os CNPJs aceitos.
+
+    `is_free_domain` não muda nada aqui: o e-mail da lista é sempre `REGISTRY` e nunca gera
+    vínculo (R24). O parâmetro existe para a assinatura ser a da spec §5.
+    """
+    companies: list[PlannedCompany] = []
+    contacts: list[PlannedContact] = []
+    links: list[PlannedLink] = []
+    rejections: list[tuple[int, str]] = []
+    warnings: dict[str, int] = {}
+    lead_states: dict[str, int] = {}
+    cpf_removed = 0
+
+    for lead in rows:
+        row = lead.row
+        outcome = _plan_company(row, seen_cnpjs, warnings)
+        if isinstance(outcome, str):
+            rejections.append((row.line, outcome))
+            continue
+        company, row_cpf = outcome
+        cpf_removed += row_cpf
+        companies.append(company)
+        _count(lead_states, lead.lead_state)
+        link = _plan_website(company.cnpj, row.cells, warnings)
+        if link is not None:
+            links.append(link)
+        contacts.extend(_plan_list_contacts(company.cnpj, lead, warnings))
+
+    return BatchPlan(
+        companies=tuple(companies),
+        contacts=tuple(contacts),
+        links=tuple(links),
+        rejections=tuple(rejections),
+        warnings=warnings,
+        cpf_removed=cpf_removed,
+        lead_states=lead_states,
     )
 
 
@@ -140,6 +172,113 @@ def drop_suppressed(plan: BatchPlan, suppressed: set[tuple[ContactType, str]]) -
     )
 
 
+def _plan_company(
+    row: CsvRow,
+    seen_cnpjs: set[str],
+    warnings: dict[str, int],
+) -> tuple[PlannedCompany, int] | str:
+    """R2, R5, R6 e R11 de uma linha: (empresa, CPFs removidos) ou o motivo da rejeição."""
+    raw_cnpj = row.cells.get("cnpj", "").strip()
+    if not raw_cnpj:
+        return REJECT_CNPJ_MISSING
+    try:
+        cnpj = normalize_cnpj(raw_cnpj)
+    except CnpjError as error:
+        return error.reason
+    if cnpj in seen_cnpjs:
+        return REJECT_DUPLICATE_IN_FILE
+    seen_cnpjs.add(cnpj)
+
+    legal_name, legal_cut, legal_cpf = _clean_name(row.cells.get("razao_social"))
+    trade_name, trade_cut, trade_cpf = _clean_name(row.cells.get("nome_fantasia"))
+    city, city_cut = clean_text(row.cells.get("cidade"))
+    state = _clean_state(row.cells.get("uf"), warnings)
+
+    for truncated in (legal_cut, trade_cut, city_cut):
+        if truncated:
+            _count(warnings, WARN_VALUE_TRUNCATED)
+    company = PlannedCompany(cnpj, legal_name, trade_name, city, state)
+    return company, legal_cpf + trade_cpf
+
+
+def _plan_website(
+    cnpj: str,
+    cells: Mapping[str, str],
+    warnings: dict[str, int],
+) -> PlannedLink | None:
+    """R7: site informado vira vínculo WEBSITE/INFORMED, ou aviso `website_invalid`."""
+    website = cells.get("website")
+    if not website:
+        return None
+    fqdn = normalize_fqdn(website)
+    if fqdn is None:
+        _count(warnings, WARN_WEBSITE_INVALID)
+        return None
+    return PlannedLink(cnpj, fqdn, DomainLinkKind.WEBSITE, DomainSource.INFORMED, None)
+
+
+def _plan_list_contacts(
+    cnpj: str,
+    lead: RadarLeadRow,
+    warnings: dict[str, int],
+) -> list[PlannedContact]:
+    """R24 e R25 de uma linha aceita da lista: e-mail, telefone, telefone 2 e WhatsApp, nessa ordem.
+
+    Valor normalizado repetido na mesma linha vira um contato só, com a origem da primeira célula.
+    """
+    found: list[PlannedContact] = []
+    cells = lead.row.cells
+
+    raw_email = cells.get("email")
+    if raw_email:
+        email = normalize_email(raw_email)
+        if email is None:
+            _count(warnings, WARN_EMAIL_INVALID)
+        else:
+            _add_contact(
+                found, PlannedContact(cnpj, ContactType.EMAIL, email, ContactOrigin.REGISTRY)
+            )
+
+    for raw_phone in (cells.get("telefone"), lead.phone_2):
+        if not raw_phone:
+            continue
+        phone = normalize_phone_br(raw_phone)
+        if phone is None:
+            _count(warnings, WARN_PHONE_INVALID)
+        else:
+            _add_contact(
+                found, PlannedContact(cnpj, ContactType.PHONE, phone, ContactOrigin.REGISTRY)
+            )
+
+    whatsapp = _plan_whatsapp(cnpj, lead.whatsapp, warnings)
+    if whatsapp is not None:
+        _add_contact(found, whatsapp)
+    return found
+
+
+def _plan_whatsapp(
+    cnpj: str,
+    raw: str | None,
+    warnings: dict[str, int],
+) -> PlannedContact | None:
+    """R25 (D1): só a forma de telefone chega a `normalize_phone_br`; o resto é aviso."""
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if is_plain_phone_cell(text):
+        phone = normalize_phone_br(text)
+        if phone is not None:
+            return PlannedContact(cnpj, ContactType.PHONE, phone, ContactOrigin.IMPORT)
+    _count(warnings, WARN_WHATSAPP_INVALID)
+    return None
+
+
+def _add_contact(contacts: list[PlannedContact], contact: PlannedContact) -> None:
+    """Um contato por (tipo, valor) dentro da linha; a primeira ocorrência prevalece."""
+    if all((c.type, c.value) != (contact.type, contact.value) for c in contacts):
+        contacts.append(contact)
+
+
 def _plan_contacts(
     cnpj: str,
     cells: Mapping[str, str],
@@ -150,15 +289,9 @@ def _plan_contacts(
     contacts: list[PlannedContact] = []
     links: list[PlannedLink] = []
 
-    website = cells.get("website")
-    if website:
-        fqdn = normalize_fqdn(website)
-        if fqdn is None:
-            _count(warnings, WARN_WEBSITE_INVALID)
-        else:
-            links.append(
-                PlannedLink(cnpj, fqdn, DomainLinkKind.WEBSITE, DomainSource.INFORMED, None)
-            )
+    website_link = _plan_website(cnpj, cells, warnings)
+    if website_link is not None:
+        links.append(website_link)
 
     raw_email = cells.get("email")
     if raw_email:
