@@ -103,3 +103,9 @@ def test_normalize_uf_invalid_or_missing_becomes_none(raw: str | None) -> None:
 @pytest.mark.parametrize("sigla", UFS_27)
 def test_normalize_uf_keeps_each_of_the_27_codes(sigla: str) -> None:
     assert normalize_uf(sigla) == sigla
+
+
+@pytest.mark.parametrize("invisivel", ["\u202e", "\u200b", "\ufeff", "\u2060", "\u00ad"])
+def test_clean_text_removes_format_characters_without_leaving_a_space(invisivel: str) -> None:
+    assert clean_text(f"1234567890{invisivel}1") == ("12345678901", False)
+    assert clean_text(f"Ac{invisivel}me") == ("Acme", False)

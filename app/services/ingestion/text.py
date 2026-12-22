@@ -21,8 +21,9 @@ def clean_text(raw: str | None, *, max_len: int = 255) -> tuple[str | None, bool
     if raw is None:
         return None, False
     nfc = unicodedata.normalize("NFC", raw)
-    # Caracteres de controle (tabulação, quebra de linha etc.) viram espaço.
-    without_controls = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in nfc)
+    # Controles (tabulação, quebra de linha etc.) viram espaço; formatação invisível (Cf: U+200B,
+    # U+202E, U+FEFF...) some sem deixar espaço, para não separar dígitos nem esconder texto.
+    without_controls = "".join(_cleaned_char(ch) for ch in nfc if unicodedata.category(ch) != "Cf")
     collapsed = " ".join(without_controls.split())
     trimmed = collapsed.strip(_EDGE_SEPARATORS)
     if not trimmed:
@@ -30,6 +31,10 @@ def clean_text(raw: str | None, *, max_len: int = 255) -> tuple[str | None, bool
     if len(trimmed) > max_len:
         return trimmed[:max_len], True
     return trimmed, False
+
+
+def _cleaned_char(char: str) -> str:
+    return " " if unicodedata.category(char) == "Cc" else char
 
 
 def normalize_uf(raw: str | None) -> str | None:

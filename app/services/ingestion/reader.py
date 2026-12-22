@@ -5,13 +5,12 @@ T1-13: só o cabeçalho. Os lotes (`iter_batches`) são da T1-14.
 
 from __future__ import annotations
 
-import codecs
 import csv
+import unicodedata
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-
-import polars as pl
+from typing import BinaryIO
 
 from app.services.ingestion.errors import (
     IMPORT_CSV_PARSE_ERROR,
@@ -40,10 +39,26 @@ MAX_HEADER_BYTES = (
     65_536  # teto da primeira linha; sem quebra de linha o arquivo não é lido inteiro
 )
 
-_LINE = "__line"
-_BLOCK = 1024 * 1024
+# Teto de linha física e de célula (decisão do orquestrador, R14/R15): acima disso o arquivo é
+# recusado com IMPORT_CSV_PARSE_ERROR.
+MAX_CELL_BYTES = 1_048_576
+# O módulo csv só tem limite de campo global (padrão 131072). O cabeçalho continua limitado a
+# MAX_HEADER_BYTES antes de chegar ao csv.
+csv.field_size_limit(MAX_CELL_BYTES)
+
 _BOM = b"\xef\xbb\xbf"
 _RADARLEAD_RECOGNIZED: frozenset[str] = RADARLEAD_USED_COLUMNS | {"id"}
+# Assinaturas de compressão/contêiner: arquivo que não é texto CSV (R15).
+_BINARY_SIGNATURES: tuple[bytes, ...] = (
+    b"\x1f\x8b",  # gzip
+    b"\x78\x01",  # zlib
+    b"\x78\x5e",
+    b"\x78\x9c",
+    b"\x78\xda",
+    b"\x28\xb5\x2f\xfd",  # zstd
+    b"PK\x03\x04",  # zip
+    b"BZh",  # bzip2
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +122,21 @@ def _header_text(raw_line: bytes) -> str:
         line = line[:-1]
     if not line.strip():
         raise ImportFileError(IMPORT_FILE_EMPTY) from None
+    # Não é texto: contêiner/compressão ou controle no cabeçalho -> bytes que não são CSV UTF-8
+    # (R15, IMPORT_ENCODING_INVALID; o código de "análise" é para erro no meio do arquivo).
+    if line.startswith(_BINARY_SIGNATURES):
+        raise ImportFileError(IMPORT_ENCODING_INVALID) from None
+    text = _decode(line)
+    if text is None or any(unicodedata.category(ch) == "Cc" and ch != "\t" for ch in text):
+        raise ImportFileError(IMPORT_ENCODING_INVALID)
+    return text
+
+
+def _decode(line: bytes) -> str | None:
     try:
         return line.decode("utf-8")
     except UnicodeDecodeError:
-        raise ImportFileError(IMPORT_ENCODING_INVALID) from None
+        return None
 
 
 def _delimiter(text: str) -> str:
@@ -120,10 +146,13 @@ def _delimiter(text: str) -> str:
 
 def _names(text: str, delimiter: str) -> list[str]:
     """Nomes de coluna com strip() e lower(). Erro do csv vira IMPORT_CSV_PARSE_ERROR (R15)."""
+    fields: list[str] | None
     try:
         fields = next(csv.reader([text], delimiter=delimiter), [])
     except csv.Error:
-        raise ImportFileError(IMPORT_CSV_PARSE_ERROR) from None
+        fields = None
+    if fields is None:  # levantado fora do `except`: sem contexto com trecho do arquivo
+        raise ImportFileError(IMPORT_CSV_PARSE_ERROR)
     return [name.strip().lower() for name in fields]
 
 
@@ -169,55 +198,48 @@ def iter_batches(
 ) -> Iterator[list[CsvRow]]:
     """Lotes de até `batch_size` linhas (R14). Síncrono e bloqueante.
 
-    Leitura lazy sem cabeçalho (a primeira linha, com o BOM, já foi lida em `open_*`), todas as
-    colunas como texto, UTF-8 estrito, linha curta completada e longa truncada. Só as colunas lidas
-    saem do Polars (R27). Qualquer erro do Polars vira `ImportFileError`, sem causa nem mensagem.
+    Streaming com o módulo `csv` da stdlib: memória limitada a um lote mais uma linha, qualquer
+    que seja o tamanho do arquivo. Linha física ou célula acima de `MAX_CELL_BYTES` recusa o
+    arquivo (IMPORT_CSV_PARSE_ERROR). UTF-8 estrito, linha curta completada e longa truncada. Só as
+    colunas lidas entram em `CsvRow` (R27). Qualquer falha vira `ImportFileError` só com o código,
+    levantado fora do `except`, sem causa nem contexto.
     """
-    names = [f"c{position}" for position in range(source.width)]
-    keep = [pl.col(f"c{position}").alias(name) for position, name in source.columns]
+    code: str | None = None
     try:
-        frame = pl.scan_csv(
-            source.path,
-            has_header=False,
-            skip_lines=1,
-            separator=source.delimiter,
-            schema=dict.fromkeys(names, pl.String),
-            infer_schema=False,
-            encoding="utf8",
-            truncate_ragged_lines=True,
-            missing_columns="insert",
-            extra_columns="ignore",
-            row_index_name=_LINE,
-            row_index_offset=2,
-        ).select(pl.col(_LINE), *keep)
-        pending: list[CsvRow] = []
-        for chunk in frame.collect_batches(chunk_size=batch_size):
-            pending.extend(_rows(chunk))
-            while len(pending) >= batch_size:
-                yield pending[:batch_size]
-                pending = pending[batch_size:]
-        if pending:
-            yield pending
-    except pl.exceptions.PolarsError:
-        raise ImportFileError(_failure_code(source.path)) from None
-
-
-def _rows(chunk: pl.DataFrame) -> Iterator[CsvRow]:
-    """Linhas do pedaço; célula nula, vazia ou só com espaços não entra (R1)."""
-    for record in chunk.iter_rows(named=True):
-        line = record.pop(_LINE)
-        cells = {name: value for name, value in record.items() if value and value.strip()}
-        yield CsvRow(line=line, cells=cells)
-
-
-def _failure_code(path: Path) -> str:
-    """Escolhe o código sem ler a mensagem do Polars: nova decodificação em blocos de 1 MiB."""
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    try:
-        with path.open("rb") as arquivo:
-            while block := arquivo.read(_BLOCK):
-                decoder.decode(block)
-        decoder.decode(b"", final=True)
+        yield from _stream(source, batch_size)
     except UnicodeDecodeError:
-        return IMPORT_ENCODING_INVALID
-    return IMPORT_CSV_PARSE_ERROR
+        code = IMPORT_ENCODING_INVALID
+    except (csv.Error, OSError, ValueError, MemoryError):
+        code = IMPORT_CSV_PARSE_ERROR
+    if code is not None:
+        raise ImportFileError(code)
+
+
+def _stream(source: CsvSource, batch_size: int) -> Iterator[list[CsvRow]]:
+    columns = source.columns
+    pending: list[CsvRow] = []
+    with source.path.open("rb") as arquivo:
+        arquivo.readline(MAX_HEADER_BYTES + 1)  # o cabeçalho (com BOM) já foi lido em `open_*`
+        reader = csv.reader(
+            _lines(arquivo), delimiter=source.delimiter, quotechar='"', strict=False
+        )
+        for number, record in enumerate(reader, start=2):
+            cells = {
+                name: record[position]
+                for position, name in columns
+                if position < len(record) and record[position].strip()
+            }
+            pending.append(CsvRow(line=number, cells=cells))
+            if len(pending) >= batch_size:
+                yield pending
+                pending = []
+    if pending:
+        yield pending
+
+
+def _lines(arquivo: BinaryIO) -> Iterator[str]:
+    """Linhas físicas decodificadas em UTF-8 estrito; acima do teto, recusa sem ler o resto."""
+    while raw := arquivo.readline(MAX_CELL_BYTES + 1):
+        if len(raw) > MAX_CELL_BYTES and not raw.endswith(b"\n"):
+            raise csv.Error  # sem mensagem: nunca carrega conteúdo do arquivo
+        yield raw.decode("utf-8")
