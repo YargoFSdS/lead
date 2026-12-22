@@ -4,8 +4,20 @@ from __future__ import annotations
 
 import pytest
 
-from app.domain.enums import ContactOrigin, ContactType
-from app.services.ingestion.companies import BatchPlan, PlannedCompany, plan_batch
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    DomainLinkKind,
+    DomainSource,
+)
+from app.services.ingestion import companies as companies_module
+from app.services.ingestion.companies import (
+    BatchPlan,
+    PlannedCompany,
+    PlannedContact,
+    PlannedLink,
+    plan_batch,
+)
 from app.services.ingestion.rows import CsvRow
 
 
@@ -13,12 +25,17 @@ def _row(line: int = 2, **cells: str) -> CsvRow:
     return CsvRow(line=line, cells=cells)
 
 
-def _plan(rows: list[CsvRow], seen: set[str] | None = None) -> BatchPlan:
+def _plan(rows: list[CsvRow], seen: set[str] | None = None, *, free: bool = False) -> BatchPlan:
     return plan_batch(
         rows,
         seen_cnpjs=set() if seen is None else seen,
-        is_free_domain=lambda _domain: False,
+        is_free_domain=lambda _domain: free,
     )
+
+
+def _drop(plan: BatchPlan, suppressed: set[tuple[ContactType, str]]) -> BatchPlan:
+    # Chamada pelo módulo para que a falta da função apareça como AttributeError na fase vermelha.
+    return companies_module.drop_suppressed(plan, suppressed)
 
 
 def test_cnpj_only_row_gives_one_company_without_contact_or_link() -> None:
@@ -162,3 +179,143 @@ def test_rejected_row_with_email_and_phone_yields_no_contact_nor_link() -> None:
     assert plan.links == ()
     assert ContactType.EMAIL not in {c.type for c in plan.contacts}
     assert ContactOrigin.IMPORT not in {c.origin for c in plan.contacts}
+
+
+CNPJ = "11222333000181"
+CONTACT_EMAIL = "contato@empresa.example"
+
+
+def test_website_with_www_becomes_canonical_website_link() -> None:
+    plan = _plan([_row(cnpj="11222333000181", website="https://www.empresa.example/home")])
+
+    assert plan.links == (
+        PlannedLink(CNPJ, "empresa.example", DomainLinkKind.WEBSITE, DomainSource.INFORMED, None),
+    )
+
+
+@pytest.mark.parametrize("website", ["ftp://interno/abc", "localhost", "http://192.0.2.10"])
+def test_invalid_website_gives_no_link_and_warns(website: str) -> None:
+    plan = _plan([_row(cnpj="11222333000181", website=website)])
+
+    assert plan.links == ()
+    assert plan.warnings["website_invalid"] == 1
+
+
+def test_email_gives_import_contact_and_import_email_link() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="Contato@Empresa.Example")])
+
+    assert plan.contacts == (
+        PlannedContact(CNPJ, ContactType.EMAIL, CONTACT_EMAIL, ContactOrigin.IMPORT),
+    )
+    assert plan.links == (
+        PlannedLink(
+            CNPJ,
+            "empresa.example",
+            DomainLinkKind.EMAIL,
+            DomainSource.IMPORT_EMAIL,
+            (ContactType.EMAIL, CONTACT_EMAIL),
+        ),
+    )
+
+
+def test_email_in_free_provider_gives_contact_but_no_link() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="Contato@Empresa.Example")], free=True)
+
+    assert plan.contacts == (
+        PlannedContact(CNPJ, ContactType.EMAIL, CONTACT_EMAIL, ContactOrigin.IMPORT),
+    )
+    assert plan.links == ()
+
+
+def test_personal_looking_email_is_kept_as_import_contact() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="maria.silva@empresa.example")])
+
+    assert plan.contacts == (
+        PlannedContact(
+            CNPJ, ContactType.EMAIL, "maria.silva@empresa.example", ContactOrigin.IMPORT
+        ),
+    )
+
+
+def test_invalid_email_gives_no_contact_and_warns() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="sem-arroba")])
+
+    assert plan.contacts == ()
+    assert plan.warnings["email_invalid"] == 1
+
+
+def test_valid_phone_gives_e164_import_contact() -> None:
+    plan = _plan([_row(cnpj="11222333000181", telefone="(21) 3000-0000")])
+
+    assert plan.contacts == (
+        PlannedContact(CNPJ, ContactType.PHONE, "+552130000000", ContactOrigin.IMPORT),
+    )
+
+
+def test_invalid_phone_gives_no_contact_and_warns() -> None:
+    plan = _plan([_row(cnpj="11222333000181", telefone="123")])
+
+    assert plan.contacts == ()
+    assert plan.warnings["phone_invalid"] == 1
+
+
+def test_website_and_email_in_same_domain_give_two_links() -> None:
+    plan = _plan(
+        [
+            _row(
+                cnpj="11222333000181",
+                website="https://empresa.example",
+                email="contato@empresa.example",
+            )
+        ]
+    )
+
+    assert [(link.kind, link.fqdn) for link in plan.links] == [
+        (DomainLinkKind.WEBSITE, "empresa.example"),
+        (DomainLinkKind.EMAIL, "empresa.example"),
+    ]
+
+
+def test_drop_suppressed_removes_contact_and_derived_link_only() -> None:
+    plan = _plan(
+        [
+            _row(
+                cnpj="11222333000181",
+                website="https://empresa.example",
+                email="contato@empresa.example",
+            )
+        ]
+    )
+    before = (plan.companies, plan.contacts, plan.links, plan.rejections, dict(plan.warnings))
+
+    dropped = _drop(plan, {(ContactType.EMAIL, CONTACT_EMAIL)})
+
+    assert dropped.contacts == ()
+    assert [link.kind for link in dropped.links] == [DomainLinkKind.WEBSITE]
+    assert dropped.contacts_suppressed == 1
+    assert dropped.companies == plan.companies
+    assert dropped.rejections == plan.rejections
+    assert (plan.companies, plan.contacts, plan.links, plan.rejections, dict(plan.warnings)) == (
+        before
+    )
+
+
+def test_drop_suppressed_with_empty_set_returns_equal_plan() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="contato@empresa.example")])
+
+    assert _drop(plan, set()) == plan
+
+
+def test_same_suppressed_email_in_two_companies_counts_two() -> None:
+    plan = _plan(
+        [
+            _row(line=2, cnpj="11222333000181", email=CONTACT_EMAIL),
+            _row(line=3, cnpj="12ABC34501DE35", email=CONTACT_EMAIL),
+        ]
+    )
+
+    dropped = _drop(plan, {(ContactType.EMAIL, CONTACT_EMAIL)})
+
+    assert dropped.contacts == ()
+    assert dropped.links == ()
+    assert dropped.contacts_suppressed == 2

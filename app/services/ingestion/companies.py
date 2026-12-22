@@ -6,9 +6,17 @@ Funções puras: não importam banco, HTTP nem relógio. Recebem tudo por parâm
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from app.core.normalize import CnpjError, normalize_cnpj, strip_cpf
+from app.core.normalize import (
+    CnpjError,
+    email_domain,
+    normalize_cnpj,
+    normalize_email,
+    normalize_fqdn,
+    normalize_phone_br,
+    strip_cpf,
+)
 from app.domain.enums import ContactOrigin, ContactType, DomainLinkKind, DomainSource
 from app.services.ingestion.rows import CsvRow
 from app.services.ingestion.text import clean_text, normalize_uf
@@ -17,6 +25,9 @@ REJECT_CNPJ_MISSING = "IMPORT_CNPJ_MISSING"
 REJECT_DUPLICATE_IN_FILE = "IMPORT_DUPLICATE_IN_FILE"
 WARN_UF_INVALID = "uf_invalid"
 WARN_VALUE_TRUNCATED = "value_truncated"
+WARN_WEBSITE_INVALID = "website_invalid"
+WARN_EMAIL_INVALID = "email_invalid"
+WARN_PHONE_INVALID = "phone_invalid"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +76,8 @@ def plan_batch(
 ) -> BatchPlan:
     """Planeja um lote do CSV genérico. Acrescenta a `seen_cnpjs` os CNPJs aceitos."""
     companies: list[PlannedCompany] = []
+    contacts: list[PlannedContact] = []
+    links: list[PlannedLink] = []
     rejections: list[tuple[int, str]] = []
     warnings: dict[str, int] = {}
     cpf_removed = 0
@@ -94,13 +107,87 @@ def plan_batch(
                 _count(warnings, WARN_VALUE_TRUNCATED)
         cpf_removed += legal_cpf + trade_cpf
         companies.append(PlannedCompany(cnpj, legal_name, trade_name, city, state))
+        row_contacts, row_links = _plan_contacts(cnpj, row.cells, is_free_domain, warnings)
+        contacts.extend(row_contacts)
+        links.extend(row_links)
 
     return BatchPlan(
         companies=tuple(companies),
+        contacts=tuple(contacts),
+        links=tuple(links),
         rejections=tuple(rejections),
         warnings=warnings,
         cpf_removed=cpf_removed,
     )
+
+
+def drop_suppressed(plan: BatchPlan, suppressed: set[tuple[ContactType, str]]) -> BatchPlan:
+    """R10: retira os contatos suprimidos e os vínculos derivados deles. Não muda `plan`."""
+    dropped = [c for c in plan.contacts if (c.type, c.value) in suppressed]
+    if not dropped:
+        return plan
+    kept_contacts = tuple(c for c in plan.contacts if (c.type, c.value) not in suppressed)
+    kept_links = tuple(
+        link
+        for link in plan.links
+        if link.from_contact is None or link.from_contact not in suppressed
+    )
+    return replace(
+        plan,
+        contacts=kept_contacts,
+        links=kept_links,
+        contacts_suppressed=plan.contacts_suppressed + len(dropped),
+    )
+
+
+def _plan_contacts(
+    cnpj: str,
+    cells: Mapping[str, str],
+    is_free_domain: Callable[[str], bool],
+    warnings: dict[str, int],
+) -> tuple[list[PlannedContact], list[PlannedLink]]:
+    """R7 (site), R8 (e-mail) e R9 (telefone) de uma linha aceita."""
+    contacts: list[PlannedContact] = []
+    links: list[PlannedLink] = []
+
+    website = cells.get("website")
+    if website:
+        fqdn = normalize_fqdn(website)
+        if fqdn is None:
+            _count(warnings, WARN_WEBSITE_INVALID)
+        else:
+            links.append(
+                PlannedLink(cnpj, fqdn, DomainLinkKind.WEBSITE, DomainSource.INFORMED, None)
+            )
+
+    raw_email = cells.get("email")
+    if raw_email:
+        email = normalize_email(raw_email)
+        if email is None:
+            _count(warnings, WARN_EMAIL_INVALID)
+        else:
+            contacts.append(PlannedContact(cnpj, ContactType.EMAIL, email, ContactOrigin.IMPORT))
+            domain = email_domain(email)
+            if not is_free_domain(domain):
+                links.append(
+                    PlannedLink(
+                        cnpj,
+                        domain,
+                        DomainLinkKind.EMAIL,
+                        DomainSource.IMPORT_EMAIL,
+                        (ContactType.EMAIL, email),
+                    )
+                )
+
+    raw_phone = cells.get("telefone")
+    if raw_phone:
+        phone = normalize_phone_br(raw_phone)
+        if phone is None:
+            _count(warnings, WARN_PHONE_INVALID)
+        else:
+            contacts.append(PlannedContact(cnpj, ContactType.PHONE, phone, ContactOrigin.IMPORT))
+
+    return contacts, links
 
 
 def _clean_name(raw: str | None) -> tuple[str | None, bool, int]:
