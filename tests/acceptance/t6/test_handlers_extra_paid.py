@@ -31,6 +31,7 @@ from app.core.errors import (
     RetryableError,
 )
 from app.core.hashing import value_hash
+from app.core.logging import mask_text
 from app.domain.deps import Deps
 from app.domain.enums import (
     ContactOrigin,
@@ -675,8 +676,10 @@ def test_log_final_t6_paid_done_no_done_e_no_skipped(
 
     finais = [r for r in (json.loads(x) for x in log_lines) if r.get("event") == "t6.paid.done"]
     assert len(finais) == 2
-    assert finais[0]["job_id"] == str(cenario.job_id)
-    assert finais[0]["company_id"] == str(cenario.company_id)
+    # o log passa por mask_text (R8): um UUID aleatório cuja cauda tem 11 dígitos seguidos sai
+    # mascarado (limitação de app/core/logging.py, congelado); o esperado aplica a mesma máscara.
+    assert finais[0]["job_id"] == mask_text(str(cenario.job_id))
+    assert finais[0]["company_id"] == mask_text(str(cenario.company_id))
     assert finais[0]["counters"] == {"email.status.deliverable": 1}
     assert finais[1]["counters"] == {}
     assert EMAIL_A not in "\n".join(log_lines)
