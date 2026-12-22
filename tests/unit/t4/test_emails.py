@@ -287,3 +287,13 @@ def test_ponto_final_de_frase_continua_extraido() -> None:
     assert [c for c, _, _ in find_emails("(contato@empresa.example), ou nós")] == [
         "contato@empresa.example"
     ]
+
+
+def test_senha_em_url_com_usuario_nao_vira_email() -> None:
+    from app.services.contact_extraction.emails import find_emails
+
+    assert find_emails("veja https://ana:senha@intranet.example/x e ftp://u:p.q@host.example") == []
+    assert [r for r, _, _ in find_emails("rh@empresa.com.br e a:b@c.example")] == [
+        "rh@empresa.com.br",
+        "a:b@c.example"[2:],
+    ]

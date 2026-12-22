@@ -2,8 +2,13 @@
 
 Parse, extração, seleção de links e `page_needs_js` rodam num `ProcessPoolExecutor` da stdlib cujo
 worker tem limite de memória (`RLIMIT_AS`) e cada chamada tem prazo de parede. Estouro de tempo ou
-de memória mata o worker, recicla o pool e devolve o valor `default` do chamador (a página vira
+de memória mata o worker e devolve o valor `default` do chamador (a página vira
 `skipped_oversized`), sem travar o processo principal nem deixar o filho preso.
+
+O "pool" são `SLOTS` executores de um worker cada. A chamada adquire um slot ANTES de começar o
+prazo (tempo de fila não conta) e, no estouro, só o executor daquela chamada é morto e recriado: as
+vizinhas em voo seguem intactas. Cancelamento (desligamento) também mata o filho da chamada;
+`shutdown_pool()` mata todos (chamada pelo encerramento do worker; `atexit` é rede de segurança).
 
 Não há API pública para configurar em produção: os padrões abaixo valem. Os testes trocam o pool
 por execução em linha com `use_inline()`.
@@ -15,6 +20,7 @@ dela é a do processo principal.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import multiprocessing
 import resource
@@ -23,12 +29,53 @@ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from functools import partial
 from typing import Any, Final
 
-WORKERS: Final = 2
-MEMORY_LIMIT_BYTES: Final = 1 << 30  # 1 GiB de espaço de endereçamento por worker
-TIMEOUT_SECONDS: Final = 10.0  # prazo de parede por chamada, incluindo a partida do worker
+SLOTS: Final = 2  # executores de 1 worker cada = chamadas simultâneas em filhos
+# Espaço de endereçamento por worker. 512 MiB: a página de 2.600 filiais e a partida do worker
+# (imports do extrator) cabem com folga; o teto de nós/tags limita o resto.
+MEMORY_LIMIT_BYTES: Final = 512 * (1 << 20)
+TIMEOUT_SECONDS: Final = 10.0  # prazo de parede por chamada (sem fila), incluindo a partida
 
-_pool: ProcessPoolExecutor | None = None
 _inline: bool = False
+
+
+class _Slot:
+    """Um executor de 1 worker, criado sob demanda e recriado depois de morto."""
+
+    def __init__(self) -> None:
+        self.executor: ProcessPoolExecutor | None = None
+
+    def get(self) -> ProcessPoolExecutor:
+        if self.executor is None:
+            self.executor = ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=_init_worker,
+                initargs=(MEMORY_LIMIT_BYTES,),
+            )
+        return self.executor
+
+    def kill(self) -> None:
+        """Mata o worker deste slot e descarta o executor (só ele; sem tocar nos vizinhos)."""
+        executor, self.executor = self.executor, None
+        if executor is None:
+            return
+        for process in list(executor._processes.values()):
+            with contextlib.suppress(Exception):  # o processo pode já ter terminado
+                process.kill()
+        with contextlib.suppress(Exception):
+            executor.shutdown(wait=False)
+
+
+class _Pool:
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.slots = [_Slot() for _ in range(SLOTS)]
+        self.idle: asyncio.Queue[_Slot] = asyncio.Queue()
+        for slot in self.slots:
+            self.idle.put_nowait(slot)
+
+
+_pool: _Pool | None = None
 
 
 def use_inline(enabled: bool) -> None:
@@ -36,7 +83,7 @@ def use_inline(enabled: bool) -> None:
     global _inline
     _inline = enabled
     if enabled:
-        _discard_pool()
+        shutdown_pool()
 
 
 def _init_worker(memory_bytes: int) -> None:
@@ -46,28 +93,31 @@ def _init_worker(memory_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
 
 
-def _get_pool() -> ProcessPoolExecutor:
+def _get_pool() -> _Pool:
     global _pool
+    loop = asyncio.get_running_loop()
+    if _pool is not None and _pool.loop is not loop:
+        shutdown_pool()  # a fila é presa ao loop; outro loop (testes) recomeça do zero
     if _pool is None:
-        _pool = ProcessPoolExecutor(
-            max_workers=WORKERS,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=_init_worker,
-            initargs=(MEMORY_LIMIT_BYTES,),
-        )
+        _pool = _Pool(loop)
     return _pool
 
 
-def _discard_pool() -> None:
-    """Mata os workers e descarta o pool; o próximo uso cria um novo."""
+def shutdown_pool() -> None:
+    """Mata todos os workers e descarta o pool. Chame no encerramento do processo (idempotente)."""
     global _pool
     pool, _pool = _pool, None
     if pool is None:
         return
-    for process in list(pool._processes.values()):
-        with contextlib.suppress(Exception):  # o processo pode já ter terminado
-            process.kill()
-    pool.shutdown(wait=False, cancel_futures=True)
+    for slot in pool.slots:
+        slot.kill()
+
+
+def _discard_pool() -> None:
+    shutdown_pool()
+
+
+atexit.register(shutdown_pool)
 
 
 async def run_isolated[T](
@@ -80,28 +130,34 @@ async def run_isolated[T](
     """Executa `fn(*args, **kwargs)` isolado; estouro de tempo ou memória devolve `default`.
 
     `fn` e os argumentos precisam ser picklable (função de módulo, dados simples). Exceção comum
-    de `fn` propaga (é bug); só tempo, memória e morte do worker viram `default`.
+    de `fn` propaga (é bug); só tempo, memória e morte do worker viram `default`. O prazo começa
+    depois de obter o slot. Cancelar a chamada mata o filho dela.
     """
     call = partial(fn, *args, **kwargs)
     if _inline:
         return await asyncio.to_thread(call)
     limit = TIMEOUT_SECONDS if limit_seconds is None else limit_seconds
-    loop = asyncio.get_running_loop()
-    for attempt in (1, 2):
-        pool = _get_pool()
-        try:
-            return await asyncio.wait_for(loop.run_in_executor(pool, call), limit)
-        except TimeoutError:
-            if _pool is pool:
-                _discard_pool()
-            return default
-        except MemoryError:
-            return default
-        except BrokenExecutor:
-            # O worker morreu (memória, falha do parser) ou foi morto por outra chamada que
-            # estourou o prazo. Uma nova tentativa limpa; se repetir, a página é a causa.
-            if _pool is pool:
-                _discard_pool()
-            if attempt == 2:
+    pool = _get_pool()
+    slot = await pool.idle.get()  # fila sem prazo: só a execução é cronometrada
+    try:
+        for attempt in (1, 2):
+            future = asyncio.get_running_loop().run_in_executor(slot.get(), call)
+            try:
+                return await asyncio.wait_for(future, limit)
+            except TimeoutError:
+                slot.kill()
                 return default
-    return default  # pragma: no cover
+            except MemoryError:
+                return default
+            except BrokenExecutor:
+                # O worker morreu (memória, falha do parser). Uma nova tentativa limpa; se
+                # repetir, a página é a causa.
+                slot.kill()
+                if attempt == 2:
+                    return default
+            except asyncio.CancelledError:
+                slot.kill()  # desligamento: não deixa o filho rodando
+                raise
+        return default  # pragma: no cover
+    finally:
+        pool.idle.put_nowait(slot)

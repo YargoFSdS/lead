@@ -125,7 +125,7 @@ def test_tree_exceeds_limits_mede_nos_e_profundidade() -> None:
 
     assert not tree_exceeds_limits(LexborHTMLParser("<body><p>oi</p></body>"))
     assert tree_exceeds_limits(LexborHTMLParser("<body>" + "<i></i>" * (MAX_NODES + 1)))
-    assert tree_exceeds_limits(LexborHTMLParser("<body>" + "<div>" * 1100))
+    assert tree_exceeds_limits(LexborHTMLParser("<body>" + "<div>" * 2100))
 
 
 def test_lt_depois_de_atributo_longo_sem_gt_e_linear() -> None:
@@ -183,3 +183,96 @@ def test_muitos_links_em_arvore_funda_nao_e_quadratico() -> None:
 
     assert time.perf_counter() - inicio < LIMITE
     assert [link.kind for link in links] == [PageKind.CONTACT]
+
+
+# --- quarta rodada: páginas reais que a estimativa conservadora recusava por engano ---------------
+
+CORPO = (
+    '<p>Fale conosco: <a href="mailto:contato@empresa.com.br">contato@empresa.com.br</a>'
+    " (11) 3333-4444</p>"
+)
+
+
+def _posts_json() -> str:
+    import json
+
+    posts = [
+        {
+            "title": f"Post {i}",
+            "content": f'<div class="post"><h2><a href="/p/{i}">Post {i}</a></h2>'
+            "<p>Texto <strong>forte</strong> e <span>mais</span></p></div>",
+        }
+        for i in range(300)
+    ]
+    return json.dumps(posts).replace("/", "\\/")
+
+
+LEGITIMAS: dict[str, Callable[[], str]] = {
+    "json-em-linha-com-barra-escapada": lambda: (
+        f"<html><head><script>var dados={_posts_json()};</script></head><body>{CORPO}"
+        + "<div><p>linha</p></div>" * 400
+        + "</body></html>"
+    ),
+    "tabela-antiga-td-font-sem-fechar": lambda: (
+        "<html><body><table>"
+        + "".join(
+            f"<tr><td><font size=2>Filial {i}<td><font size=2>(11) 3333-{i:04d}" for i in range(300)
+        )
+        + f"</table>{CORPO}</body></html>"
+    ),
+    "ancoras-name-sem-fechar": lambda: (
+        "<html><body>"
+        + "".join(f"<a name=s{i}><h3>Secao {i}</h3><p>texto</p>" for i in range(1100))
+        + CORPO
+        + "</body></html>"
+    ),
+    "li-span-sem-fechar": lambda: (
+        "<html><body><ul>"
+        + "".join(f"<li><span class=x>item {i}" for i in range(1100))
+        + f"</ul>{CORPO}</body></html>"
+    ),
+    "svg-use-sem-fechar": lambda: (
+        "<html><body><svg>" + "<use href='#a'>" * 1100 + f"</svg>{CORPO}</body></html>"
+    ),
+}
+
+
+@pytest.mark.parametrize("nome", LEGITIMAS)
+def test_pagina_real_com_marcacao_frouxa_passa_e_extrai(nome: str) -> None:
+    html = LEGITIMAS[nome]()
+
+    assert not is_oversized(html)
+    resultado = _extrai(html)
+    assert resultado.counters["skipped_oversized"] == 0
+    assert "contato@empresa.com.br" in {c.contact.normalized_value for c in resultado.contacts}
+    assert _links(html) is not None
+
+
+def test_79_mil_divs_aninhados_continua_recusado() -> None:
+    html = "<body>" + "<div>" * 79_000 + "x"
+
+    assert is_oversized(html)
+
+
+def test_muitos_li_com_div_aninhado_em_cada_um_continua_recusado() -> None:
+    assert is_oversized("<body>" + "<ul><li><div>" * 3000)
+
+
+def test_falha_do_parser_vira_html_too_large(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.providers.http import html_structure
+
+    def explode(_: str) -> None:
+        raise MemoryError
+
+    monkeypatch.setattr(html_structure, "LexborHTMLParser", explode)
+
+    with pytest.raises(HtmlTooLarge):
+        parse_html("<body>oi")
+
+
+def test_nos_dentro_de_template_contam_na_camada_2() -> None:
+    from selectolax.lexbor import LexborHTMLParser
+
+    html = "<body><template>" + "<i></i>" * (MAX_NODES + 1) + "</template>"
+
+    assert tree_exceeds_limits(LexborHTMLParser(html))

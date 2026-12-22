@@ -23,10 +23,12 @@ _CPF_RE: Final = re.compile(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}")
 _DIGITS_RE: Final = re.compile(r"\d{7,}")
 # Redação própria, mais larga que a extração (R22, R23): errar para o lado de esconder.
 _TOKEN_RE: Final = re.compile(r"\S+")
-_AT_SIGNS: Final = "@\uff20"  # @ e ＠ (largura total)
+_AT_SIGNS: Final = "@\uff20\ufe6b"  # @, ＠ (largura total) e ﹫ (pequeno)
+_AT_WORDS: Final = frozenset(["at", "arroba"])
 _BRACKET_AT_RE: Final = re.compile(r"\[\s*(?:@|at)\s*\]", re.IGNORECASE)
 # 8 ou mais dígitos com separadores comuns de telefone/CPF/CNPJ no meio (`+351 912 345 678`).
-_DIGIT_RUN_RE: Final = re.compile(r"\d[\d\s().+-]{6,}\d")
+# Separadores: hífens Unicode (\u2010-\u2015, \u2212, \uff0d) e `/ _ · * : , ;`.
+_DIGIT_RUN_RE: Final = re.compile(r"\d[\d\s().+\-\u2010-\u2015\u2212\uff0d/_\u00b7*:,;]{6,}\d")
 _MIN_DIGITS_REDACTED: Final = 8
 _CONTROL_RE: Final = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
@@ -57,7 +59,12 @@ def _address_like_spans(text: str) -> list[Span]:
     marked: set[int] = set()
     for i, (start, end) in enumerate(tokens):
         token = text[start:end]
-        if "@" not in token and "\uff20" not in token:
+        if token.strip("()[]{}<>").lower() in _AT_WORDS:
+            # `nome (arroba) dominio.tld` / `nome at dominio.tld`, sem colchete
+            if 0 < i < count - 1 and "." in text[slice(*tokens[i + 1])]:
+                marked.update((i - 1, i, i + 1))
+            continue
+        if not any(sign in token for sign in _AT_SIGNS):
             continue
         marked.add(i)
         if token[0] in _AT_SIGNS and i > 0:

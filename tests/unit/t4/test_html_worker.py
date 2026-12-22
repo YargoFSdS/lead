@@ -7,6 +7,7 @@ import os
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
@@ -113,3 +114,102 @@ async def test_modo_em_linha_executa_no_mesmo_processo() -> None:
     html_worker.use_inline(True)
 
     assert await html_worker.run_isolated(_pid, default=-1) == os.getpid()
+
+
+def _aquece() -> list[object]:
+    return [html_worker.run_isolated(_ola, default="x", limit_seconds=30.0) for _ in range(2)]
+
+
+async def test_tempo_de_fila_nao_conta_no_prazo() -> None:
+    """6 chamadas de 0,5 s, prazo de 1 s, 2 slots: a fila passa de 1 s e nenhuma cai."""
+    await asyncio.gather(*_aquece())  # type: ignore[arg-type]
+    inicio = time.perf_counter()
+    resultados = await asyncio.gather(
+        *[
+            html_worker.run_isolated(_dorme, 0.5, default="perdida", limit_seconds=1.0)
+            for _ in range(6)
+        ]
+    )
+
+    assert resultados == ["terminou"] * 6
+    assert time.perf_counter() - inicio > 1.2  # houve fila de verdade
+
+
+async def test_hostis_nao_cancelam_as_honestas_da_fila() -> None:
+    hostis = [
+        html_worker.run_isolated(_dorme, 60.0, default="pulou", limit_seconds=1.5) for _ in range(2)
+    ]
+    honestas = [
+        html_worker.run_isolated(_dorme, 0.1, default="perdida", limit_seconds=20.0)
+        for _ in range(2)
+    ]
+    resultados = await asyncio.gather(*hostis, *honestas, return_exceptions=True)
+
+    assert resultados == ["pulou", "pulou", "terminou", "terminou"]
+
+
+async def test_vizinha_em_voo_no_instante_do_kill_termina() -> None:
+    async def vizinha() -> str:
+        await asyncio.sleep(0.5)  # entra no outro slot, já com o hostil em curso
+        return await html_worker.run_isolated(_dorme, 2.5, default="perdida", limit_seconds=20.0)
+
+    hostil, honesta = await asyncio.gather(
+        html_worker.run_isolated(_dorme, 60.0, default="pulou", limit_seconds=2.0), vizinha()
+    )
+
+    assert (hostil, honesta) == ("pulou", "terminou")
+
+
+def _filhos() -> list[Any]:
+    pool = html_worker._get_pool()
+    return [p for s in pool.slots if s.executor for p in s.executor._processes.values()]
+
+
+async def test_cancelamento_mata_o_filho_da_chamada() -> None:
+    tarefa = asyncio.create_task(html_worker.run_isolated(_dorme, 600.0, default="x"))
+    await asyncio.sleep(1.5)
+    filhos = _filhos()
+    assert filhos
+    tarefa.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tarefa
+    for filho in filhos:
+        filho.join(5.0)
+        assert not filho.is_alive()
+
+
+async def test_shutdown_pool_mata_todos_os_filhos() -> None:
+    await asyncio.gather(*_aquece())  # type: ignore[arg-type]
+    filhos = _filhos()
+    assert filhos
+
+    html_worker.shutdown_pool()
+
+    for filho in filhos:
+        filho.join(5.0)
+        assert not filho.is_alive()
+
+
+def test_limite_de_memoria_e_512_mib() -> None:
+    assert html_worker.MEMORY_LIMIT_BYTES == 512 * 1024 * 1024
+
+
+async def test_pagina_de_2600_filiais_cabe_no_limite_de_512_mib() -> None:
+    linhas = "".join(
+        f"<tr><td>Filial {i}</td><td><a href='mailto:f{i}@empresa.com.br'>f{i}@empresa.com.br</a>"
+        f"</td><td>(11) 3{i:03d}-0000</td><td><span class=x><i class=icon></i></span></td></tr>"
+        for i in range(2600)
+    )
+    resultado = await html_worker.run_isolated(
+        extract_contacts,
+        f"<html><body><table>{linhas}</table></body></html>",
+        default=skipped_result(),
+        page_url="https://empresa.com.br/",
+        page_kind=PageKind.HOME,
+        site_fqdn="empresa.com.br",
+        captured_at=datetime(2026, 12, 22, tzinfo=UTC),
+        limit_seconds=30.0,
+    )
+
+    assert resultado.counters["skipped_oversized"] == 0
+    assert len(resultado.contacts) > 0

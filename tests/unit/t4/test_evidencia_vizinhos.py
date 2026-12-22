@@ -76,3 +76,50 @@ def test_pontuacao_colada_ao_valor_proprio_nao_vira_redacao() -> None:
     texto = _evidencia(f"<p>Contato: ({PROPRIO}), obrigado</p>", PROPRIO)
 
     assert "[…]" not in texto
+
+
+# --- quarta rodada: separadores Unicode, arroba pequeno e "token at token.tld" ----------------
+
+VIZINHOS_4 = {
+    "tel-en-dash": (f"<p>Ana Souza 98888\u20137777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-hifen-nao-quebra": (f"<p>Ana (11) 98888\u20117777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-menos": (f"<p>Ana 11 98888\u22127777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-hifen-largo": (f"<p>Ana 98888\uff0d7777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-travessao": (f"<p>Ana Whats: 98888\u20147777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-barra": (f"<p>Ana 11/98888/7777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-sublinhado": (f"<p>Ana 11_98888_7777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-ponto-medio": (f"<p>Ana 98888\u00b77777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-asterisco": (f"<p>Ana 98888*7777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-dois-pontos": (f"<p>Ana 98888:7777 {PROPRIO}</p>", ("98888", "7777")),
+    "tel-virgula": (f"<p>Ana 9.8888,7777 {PROPRIO}</p>", ("8888", "7777")),
+    "cpf-hifen-unicode": (f"<p>CPF 123\u2010456\u2010789\u201009 {PROPRIO}</p>", ("456", "789")),
+    "cpf-barra": (f"<p>CPF 123/456/789/09 {PROPRIO}</p>", ("456", "789")),
+    "arroba-pequeno": (f"<p>ana.souza\ufe6bgmail.com {PROPRIO}</p>", ("souza", "gmail")),
+    "arroba-palavra": (f"<p>ana.souza arroba gmail.com {PROPRIO}</p>", ("souza", "gmail")),
+    "at-palavra-maiusculo": (f"<p>ana.souza AT gmail.com {PROPRIO}</p>", ("souza", "gmail")),
+    "at-entre-parenteses": (f"<p>ana.souza (at) gmail.com {PROPRIO}</p>", ("souza", "gmail")),
+}
+
+
+@pytest.mark.parametrize("nome", VIZINHOS_4)
+def test_separadores_unicode_e_arrobas_alternativos_nao_vazam(nome: str) -> None:
+    html, proibidos = VIZINHOS_4[nome]
+    evidencia = _evidencia(f"<body>{html}", PROPRIO)
+
+    for pedaco in proibidos:
+        assert pedaco not in evidencia
+
+
+def test_rotulo_json_ld_nao_vaza_telefone_com_separador_unicode() -> None:
+    html = (
+        '<script type="application/ld+json">{"@type":"Organization","email":"rh@empresa.com.br",'
+        '"contactPoint":{"@type":"ContactPoint",'
+        '"contactType":"ana.souza arroba gmail.com 98888\u20137777","telephone":"+551133334444"}}'
+        "</script>"
+    )
+    achados = [c for c in _extrai(html).contacts if c.contact.type is ContactType.PHONE]
+
+    assert achados
+    for c in achados:
+        assert "98888" not in c.excerpt
+        assert "souza" not in c.excerpt

@@ -112,8 +112,18 @@ def clean_email(candidate: str) -> tuple[str | None, EmailVerdict]:
     return value, EmailVerdict.OK
 
 
+# `https://ana:senha@intranet.example/x`: o que vem depois de `://usuario:` é senha, não e-mail.
+_USERINFO_BEFORE_RE = re.compile(r"://[^\s/@:?#]{0,64}:\Z")
+_USERINFO_LOOKBACK = 80
+
+
 def find_emails(text: str) -> list[tuple[str, int, int]]:
-    return [(m.group(0), m.start(), m.end()) for m in EMAIL_RE.finditer(text)]
+    return [
+        (m.group(0), m.start(), m.end())
+        for m in EMAIL_RE.finditer(text)
+        if _USERINFO_BEFORE_RE.search(text[max(0, m.start() - _USERINFO_LOOKBACK) : m.start()])
+        is None
+    ]
 
 
 def parse_mailto(href: str) -> list[str]:
