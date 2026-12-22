@@ -109,12 +109,6 @@ N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] =
     ("app.providers.email.factory", "build_email_verifier", "T6", lambda f, d: f(d.settings)),
     ("app.services.phone_validation.validator", "validate_phone", "T6", lambda f, d: f("")),
     (
-        "app.worker.estimate",
-        "estimate_job",
-        "T7",
-        lambda f, d: f(d, import_id=uuid4(), max_companies=None, options=JobOptions()),
-    ),
-    (
         "app.services.review.decisions",
         "apply_review_decisions",
         "T8",
