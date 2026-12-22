@@ -1,6 +1,6 @@
 """Score do contato (T5). Spec 05, §6.3 (R12–R21).
 
-`score_breakdown` é a implementação pura. `score_contact` segue stub da Fase 0 até a T5-13.
+`score_breakdown` é a implementação pura; `score_contact` é o total dela.
 """
 
 from typing import Final
@@ -69,7 +69,7 @@ _INVALID_CHECK_CEILING: Final = 25
 
 
 def score_contact(data: ContactScoreInput) -> int:
-    raise NotImplementedError("T5: score_contact")
+    return score_breakdown(data).total
 
 
 def score_breakdown(data: ContactScoreInput) -> ContactScore:

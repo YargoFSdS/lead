@@ -1,15 +1,14 @@
 """Classificador de contatos por regras (spec 05 §5 e §6.1).
 
-`build_contact_classifier` é o caminho fixo da spec 00 §5.9; até a T5-13 devolve o fake.
+`build_contact_classifier` é o caminho fixo da spec 00 §5.9.
 """
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from app.core.settings import Settings
 from app.domain.enums import ContactType, Department
 from app.domain.models import ContactClassification, ExtractedContact
 from app.domain.ports import ContactClassifier
-from app.providers.fakes import FakeContactClassifier
 from app.services.classification.context_rules import match_label, match_page_kind, match_structured
 from app.services.classification.local_rules import match_brand, match_local
 from app.services.classification.rules import CONFIDENCE, RuleMatch
@@ -69,4 +68,8 @@ def _to_classification(match: RuleMatch | None) -> ContactClassification:
 
 
 def build_contact_classifier(settings: Settings) -> ContactClassifier:
-    return FakeContactClassifier()
+    return RuleBasedContactClassifier()
+
+
+if TYPE_CHECKING:
+    _c: ContactClassifier = RuleBasedContactClassifier()
