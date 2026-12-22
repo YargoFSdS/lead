@@ -1,8 +1,9 @@
 """Steps da trilha T1 (importação de empresas), usados pelos `.feature` de `tests/acceptance/t1/`.
 
 T1-01: os steps da importação de arquivo (gerar, importar, resultado do arquivo) têm corpo completo.
+T1-02: os steps de banco (empresas, importações, contatos, vínculos de domínio) também.
 Os demais estão declarados com o texto definitivo e `NotImplementedError("T1-NN: …")`; cada um
-é ativado na tarefa do NN (02 banco, 03 log/privacidade/supressão/falha/lotes, 05 linha de comando).
+é ativado na tarefa do NN (03 log/privacidade/supressão/falha/lotes, 05 linha de comando).
 """
 
 from __future__ import annotations
@@ -22,11 +23,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.clock import FrozenClock
 from app.core.errors import AppError
 from app.domain.deps import Deps
-from app.domain.enums import ImportStatus
+from app.domain.enums import (
+    CompanyDomainState,
+    ContactOrigin,
+    ContactType,
+    DomainLinkStatus,
+    DomainSource,
+    Eligibility,
+    ImportKind,
+    ImportStatus,
+)
 from app.domain.models import ImportSummary
-from app.repositories.models import ImportRow
+from app.repositories import companies as companies_repo
+from app.repositories.models import CompanyRow, ImportRow
 from app.services.ingestion import runner
 from tests.acceptance.t1._arquivos import empresas_ficticias, escreve_csv
+from tests.acceptance.t1._banco import Banco
+from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
 # Variações de formato do arquivo (R1): cada uma diz delimitador, BOM e colunas do cabeçalho.
@@ -398,13 +411,32 @@ def t1_unica_entrada_linha_zero(
         r" elegibilidade (?P<elegibilidade>[A-Z_]+) e estado de domínio (?P<estado>[A-Z_]+)"
     )
 )
-def t1_empresa_ja_existe(cnpj: str, razao: str, elegibilidade: str, estado: str) -> None:
-    raise NotImplementedError("T1-02: a empresa já existe com razão social, elegibilidade e estado")
+def t1_empresa_ja_existe(
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    make_company: Callable[..., CompanyRow],
+    cnpj: str,
+    razao: str,
+    elegibilidade: str,
+    estado: str,
+) -> None:
+    empresa = make_company(name=razao, cnpj=cnpj)
+    run(
+        companies_repo.set_eligibility(
+            db_session, empresa.id, Eligibility(elegibilidade), now=TEST_NOW
+        )
+    )
+    atualizada = run(
+        companies_repo.set_domain_state(
+            db_session, empresa.id, CompanyDomainState(estado), now=TEST_NOW
+        )
+    )
+    assert atualizada, "estado de domínio não foi aplicado"
 
 
 @given(parsers.re(r'que "(?P<dominio>[^"]*)" está na lista de provedores gratuitos'))
-def t1_provedor_gratuito(dominio: str) -> None:
-    raise NotImplementedError("T1-02: que domínio está na lista de provedores gratuitos")
+def t1_provedor_gratuito(t1: T1State, dominio: str) -> None:
+    t1.is_free_domain = lambda candidato: candidato == dominio
 
 
 @given(parsers.re(r'o e-mail "(?P<valor>[^"]*)" está na lista de supressão'))
@@ -437,65 +469,108 @@ def t1_comando_executado(comando: str) -> None:
 
 
 @then(parsers.re(r"existem exatamente (?P<n>\d+) empresas no banco"))
-def t1_empresas_no_banco(n: str) -> None:
-    raise NotImplementedError("T1-02: existem exatamente N empresas no banco")
+def t1_empresas_no_banco(db_session: AsyncSession, run: Callable[..., Any], n: str) -> None:
+    assert len(Banco(db_session, run).empresas()) == int(n)
 
 
 @then(parsers.re(r"existe exatamente (?P<n>\d+) importação de empresas registrada"))
-def t1_importacao_registrada(n: str) -> None:
-    raise NotImplementedError("T1-02: existe exatamente N importação de empresas registrada")
+def t1_importacao_registrada(db_session: AsyncSession, run: Callable[..., Any], n: str) -> None:
+    assert len(Banco(db_session, run).importacoes(ImportKind.COMPANIES)) == int(n)
+
+
+@then(parsers.re(r"existem exatamente (?P<n>\d+) importações de empresas registradas"))
+def t1_importacoes_registradas(db_session: AsyncSession, run: Callable[..., Any], n: str) -> None:
+    assert len(Banco(db_session, run).importacoes(ImportKind.COMPANIES)) == int(n)
 
 
 @then(parsers.re(r"não existe importação registrada"))
-def t1_nenhuma_importacao_registrada() -> None:
-    raise NotImplementedError("T1-02: não existe importação registrada")
+def t1_nenhuma_importacao_registrada(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    assert Banco(db_session, run).importacoes() == []
 
 
 @then(parsers.re(r"nenhum CNPJ aparece em mais de uma empresa"))
-def t1_nenhum_cnpj_repetido() -> None:
-    raise NotImplementedError("T1-02: nenhum CNPJ aparece em mais de uma empresa")
+def t1_nenhum_cnpj_repetido(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    cnpjs = [empresa.cnpj for empresa in Banco(db_session, run).empresas()]
+    assert len(set(cnpjs)) == len(cnpjs)
 
 
 @then(parsers.re(r"nenhuma empresa teve a data de atualização alterada"))
-def t1_nenhuma_data_alterada() -> None:
-    raise NotImplementedError("T1-02: nenhuma empresa teve a data de atualização alterada")
+def t1_nenhuma_data_alterada(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    empresas = Banco(db_session, run).empresas()
+    assert empresas, "nenhuma empresa no banco"
+    assert all(empresa.updated_at == TEST_NOW for empresa in empresas)
 
 
 @then(parsers.re(r"o resultado aponta para a mesma importação da primeira vez"))
-def t1_mesma_importacao() -> None:
-    raise NotImplementedError("T1-02: o resultado aponta para a mesma importação da primeira vez")
+def t1_mesma_importacao(t1: T1State) -> None:
+    assert len(t1.summaries) >= 2, "a reimportação não gerou resumo"
+    primeiro, ultimo = t1.summaries[0], t1.summaries[-1]
+    assert ultimo.import_id == primeiro.import_id
+    assert ultimo.already_imported
 
 
 @then(parsers.re(r'existe uma empresa com CNPJ "(?P<cnpj>[^"]*)" e raiz "(?P<raiz>[^"]*)"'))
-def t1_existe_empresa_com_raiz(cnpj: str, raiz: str) -> None:
-    raise NotImplementedError("T1-02: existe uma empresa com CNPJ e raiz")
+def t1_existe_empresa_com_raiz(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, raiz: str
+) -> None:
+    assert Banco(db_session, run).empresa(cnpj).cnpj_root == raiz
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" tem raiz "(?P<raiz>[^"]*)" e é matriz'))
-def t1_empresa_matriz(cnpj: str, raiz: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem raiz e é matriz")
+def t1_empresa_matriz(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, raiz: str
+) -> None:
+    empresa = Banco(db_session, run).empresa(cnpj)
+    assert empresa.cnpj_root == raiz
+    assert empresa.is_head is True
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" tem raiz "(?P<raiz>[^"]*)" e não é matriz'))
-def t1_empresa_filial(cnpj: str, raiz: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem raiz e não é matriz")
+def t1_empresa_filial(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, raiz: str
+) -> None:
+    empresa = Banco(db_session, run).empresa(cnpj)
+    assert empresa.cnpj_root == raiz
+    assert empresa.is_head is False
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" tem razão social "(?P<razao>[^"]*)"'))
-def t1_empresa_razao_social(cnpj: str, razao: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem razão social")
+def t1_empresa_razao_social(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, razao: str
+) -> None:
+    assert Banco(db_session, run).empresa(cnpj).legal_name == razao
+
+
+@then(
+    parsers.re(
+        r'a empresa "(?P<cnpj>[^"]*)" tem razão social "(?P<razao>[^"]*)"'
+        r' e nome fantasia "(?P<fantasia>[^"]*)"'
+    )
+)
+def t1_empresa_razao_e_fantasia(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, razao: str, fantasia: str
+) -> None:
+    empresa = Banco(db_session, run).empresa(cnpj)
+    assert empresa.legal_name == razao
+    assert empresa.trade_name == fantasia
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" tem nome fantasia "(?P<fantasia>[^"]*)"'))
-def t1_empresa_nome_fantasia(cnpj: str, fantasia: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem nome fantasia")
+def t1_empresa_nome_fantasia(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, fantasia: str
+) -> None:
+    assert Banco(db_session, run).empresa(cnpj).trade_name == fantasia
 
 
 @then(
     parsers.re(r'a empresa "(?P<cnpj>[^"]*)" tem cidade "(?P<cidade>[^"]*)" e UF "(?P<uf>[^"]*)"')
 )
-def t1_empresa_cidade_uf(cnpj: str, cidade: str, uf: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem cidade e UF")
+def t1_empresa_cidade_uf(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, cidade: str, uf: str
+) -> None:
+    empresa = Banco(db_session, run).empresa(cnpj)
+    assert empresa.city == cidade
+    assert empresa.state == uf
 
 
 @then(
@@ -504,8 +579,16 @@ def t1_empresa_cidade_uf(cnpj: str, cidade: str, uf: str) -> None:
         r" e estado de domínio (?P<estado>[A-Z_]+)"
     )
 )
-def t1_empresa_continua(cnpj: str, elegibilidade: str, estado: str) -> None:
-    raise NotImplementedError("T1-02: a empresa continua com elegibilidade e estado")
+def t1_empresa_continua(
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    cnpj: str,
+    elegibilidade: str,
+    estado: str,
+) -> None:
+    empresa = Banco(db_session, run).empresa(cnpj)
+    assert empresa.eligibility == Eligibility(elegibilidade)
+    assert empresa.domain_state == CompanyDomainState(estado)
 
 
 @then(
@@ -514,28 +597,69 @@ def t1_empresa_continua(cnpj: str, elegibilidade: str, estado: str) -> None:
         r' com o domínio "(?P<dominio>[^"]*)"'
     )
 )
-def t1_empresa_vinculo_candidate(cnpj: str, origem: str, dominio: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem vínculo CANDIDATE com o domínio")
+def t1_empresa_vinculo_candidate(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, origem: str, dominio: str
+) -> None:
+    banco = Banco(db_session, run)
+    vinculos = banco.vinculos(banco.empresa(cnpj).id)
+    assert any(
+        vinculo.status == DomainLinkStatus.CANDIDATE
+        and vinculo.source == DomainSource(origem)
+        and vinculo.decided_by is None
+        and dominio_linkado.fqdn == dominio
+        for vinculo, dominio_linkado in vinculos
+    ), "vínculo CANDIDATE com a origem e o domínio não encontrado"
 
 
 @then(parsers.re(r'não existe domínio "(?P<dominio>[^"]*)" na tabela de domínios'))
-def t1_nao_existe_dominio(dominio: str) -> None:
-    raise NotImplementedError("T1-02: não existe domínio na tabela de domínios")
+def t1_nao_existe_dominio(db_session: AsyncSession, run: Callable[..., Any], dominio: str) -> None:
+    assert Banco(db_session, run).dominios(dominio) == []
 
 
 @then(parsers.re(r'nenhum vínculo da empresa "(?P<cnpj>[^"]*)" está CONFIRMED'))
-def t1_nenhum_vinculo_confirmado(cnpj: str) -> None:
-    raise NotImplementedError("T1-02: nenhum vínculo da empresa está CONFIRMED")
+def t1_nenhum_vinculo_confirmado(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str
+) -> None:
+    banco = Banco(db_session, run)
+    vinculos = banco.vinculos(banco.empresa(cnpj).id)
+    assert all(vinculo.status != DomainLinkStatus.CONFIRMED for vinculo, _ in vinculos)
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" não tem nenhum vínculo de domínio'))
-def t1_empresa_sem_vinculo(cnpj: str) -> None:
-    raise NotImplementedError("T1-02: a empresa não tem nenhum vínculo de domínio")
+def t1_empresa_sem_vinculo(db_session: AsyncSession, run: Callable[..., Any], cnpj: str) -> None:
+    banco = Banco(db_session, run)
+    assert banco.vinculos(banco.empresa(cnpj).id) == []
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" não tem nenhum contato'))
-def t1_empresa_sem_contato(cnpj: str) -> None:
-    raise NotImplementedError("T1-02: a empresa não tem nenhum contato")
+def t1_empresa_sem_contato(db_session: AsyncSession, run: Callable[..., Any], cnpj: str) -> None:
+    banco = Banco(db_session, run)
+    assert banco.contatos(banco.empresa(cnpj).id) == []
+
+
+@then(parsers.re(r"a empresa do arquivo não tem nenhum contato"))
+def t1_empresa_do_arquivo_sem_contato(db_session: AsyncSession, run: Callable[..., Any]) -> None:
+    banco = Banco(db_session, run)
+    empresas = banco.empresas()
+    assert len(empresas) == 1, f"{len(empresas)} empresas no banco, não 1"
+    assert banco.contatos(empresas[0].id) == []
+
+
+@then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" tem exatamente (?P<n>\d+) contatos'))
+def t1_empresa_quantos_contatos(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, n: str
+) -> None:
+    banco = Banco(db_session, run)
+    assert len(banco.contatos(banco.empresa(cnpj).id)) == int(n)
+
+
+def _tem_contato(
+    banco: Banco, cnpj: str, tipo: ContactType, valor: str, origem: ContactOrigin
+) -> bool:
+    return any(
+        contato.type == tipo and contato.normalized_value == valor and contato.origin == origem
+        for contato in banco.contatos(banco.empresa(cnpj).id)
+    )
 
 
 @then(
@@ -544,8 +668,11 @@ def t1_empresa_sem_contato(cnpj: str) -> None:
         r" de origem (?P<origem>[A-Z_]+)"
     )
 )
-def t1_contato_email(cnpj: str, valor: str, origem: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem o contato de e-mail de origem")
+def t1_contato_email(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, valor: str, origem: str
+) -> None:
+    banco = Banco(db_session, run)
+    assert _tem_contato(banco, cnpj, ContactType.EMAIL, valor, ContactOrigin(origem))
 
 
 @then(
@@ -554,8 +681,11 @@ def t1_contato_email(cnpj: str, valor: str, origem: str) -> None:
         r" de origem (?P<origem>[A-Z_]+)"
     )
 )
-def t1_contato_telefone(cnpj: str, valor: str, origem: str) -> None:
-    raise NotImplementedError("T1-02: a empresa tem o contato de telefone de origem")
+def t1_contato_telefone(
+    db_session: AsyncSession, run: Callable[..., Any], cnpj: str, valor: str, origem: str
+) -> None:
+    banco = Banco(db_session, run)
+    assert _tem_contato(banco, cnpj, ContactType.PHONE, valor, ContactOrigin(origem))
 
 
 @then(
@@ -564,15 +694,35 @@ def t1_contato_telefone(cnpj: str, valor: str, origem: str) -> None:
         r" não está marcado como pessoa física nem como desofuscado"
     )
 )
-def t1_contato_sem_marca(valor: str, cnpj: str) -> None:
-    raise NotImplementedError(
-        "T1-02: o contato não está marcado como pessoa física nem desofuscado"
-    )
+def t1_contato_sem_marca(
+    db_session: AsyncSession, run: Callable[..., Any], valor: str, cnpj: str
+) -> None:
+    banco = Banco(db_session, run)
+    contatos = [c for c in banco.contatos(banco.empresa(cnpj).id) if c.normalized_value == valor]
+    assert len(contatos) == 1
+    assert contatos[0].looks_personal is False
+    assert contatos[0].deobfuscated is False
 
 
 @then(parsers.re(r'a empresa "(?P<cnpj>[^"]*)" não tem UF, contatos nem vínculos de domínio'))
-def t1_empresa_vazia(cnpj: str) -> None:
-    raise NotImplementedError("T1-02: a empresa não tem UF, contatos nem vínculos de domínio")
+def t1_empresa_vazia(db_session: AsyncSession, run: Callable[..., Any], cnpj: str) -> None:
+    banco = Banco(db_session, run)
+    empresa = banco.empresa(cnpj)
+    assert empresa.state is None
+    assert banco.contatos(empresa.id) == []
+    assert banco.vinculos(empresa.id) == []
+
+
+@then(parsers.re(r'as (?P<n>\d+) empresas pertencem à importação de "(?P<nome>[^"]*)"'))
+def t1_empresas_da_importacao(
+    db_session: AsyncSession, run: Callable[..., Any], n: str, nome: str
+) -> None:
+    banco = Banco(db_session, run)
+    importacoes = banco.importacoes_por_nome(nome)
+    assert len(importacoes) == 1, f"{len(importacoes)} importações com esse nome, não 1"
+    empresas = banco.empresas()
+    assert len(empresas) == int(n)
+    assert all(empresa.import_id == importacoes[0].id for empresa in empresas)
 
 
 @then(parsers.re(r"o log da importação conta (?P<n>\d+) avisos do tipo \"(?P<tipo>[^\"]*)\""))
