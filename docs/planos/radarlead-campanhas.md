@@ -1,6 +1,6 @@
 # Plano — Campanhas no RadarLead (ADR-0009, passo 1)
 
-> Base: `docs/adr/0009-campanhas-no-radarlead.md` (C1–C5 aceitas pelo dono em 2026-12-22) e `docs/adr/0008-radarlead-como-entrada-da-t1.md` · Planejador: fable · Data: 2026-12-22 · Status: rascunho, aguardando D1–D8 (dono) e P1–P6 (Pedro)
+> Base: `docs/adr/0009-campanhas-no-radarlead.md` (C1–C5 aceitas pelo dono em 2026-12-22) e `docs/adr/0008-radarlead-como-entrada-da-t1.md` · Planejador: fable · Data: 2026-12-22 · Status: aprovado pelo dono em 2026-12-22 (D1–D8 como propostas; P1 seguir com a proposta, revisão do Pedro no ramo); P2–P6 seguem a proposta até o Pedro responder
 > Repositório alvo: `/home/usuario/Documentos/radarlead` (commit `10021ab`, ramo `main`). Nada foi alterado lá. Este plano faz o papel de spec: as regras `R#` abaixo são o contrato das tarefas.
 
 ## Resumo
