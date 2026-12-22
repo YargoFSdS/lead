@@ -356,6 +356,8 @@ class Worker:
         )
         self._tasks: dict[asyncio.Task[None], ClaimedItem] = {}
         self._remaining_items: int | None = None
+        self._stopping = False
+        self._immediate = False
         self._rotation = 0  # ponteiro do rodízio entre jobs (R8), só em memória
         self.last_cycle_seeded = False
 
@@ -382,6 +384,8 @@ class Worker:
         """Um ciclo (spec 07 §6, com a ordem do plano D1): varre, finaliza, admite, semeia."""
         deps = self._deps
         self.last_cycle_seeded = False
+        if self._stopping:  # R22: para de admitir, semear e reservar
+            return 0
         await admission.sweep(deps)
         busy = {item.job_id for item in self._tasks.values()}
         for job in await admission.active_jobs(deps):
@@ -466,7 +470,21 @@ class Worker:
         await asyncio.sleep(0)  # deixa os callbacks de saída rodarem
 
     def request_shutdown(self, *, immediate: bool = False) -> None:
-        raise NotImplementedError("T7: Worker.request_shutdown")
+        """R22: para de admitir, semear e reservar; `immediate` cancela tudo sem esperar."""
+        self._stopping = True
+        self._immediate = self._immediate or immediate
 
     async def shutdown(self) -> None:
-        raise NotImplementedError("T7: Worker.shutdown")
+        """Desligamento gracioso (R22): espera o prazo, cancela o resto e aguarda a devolução."""
+        self._stopping = True
+        tasks = [t for t in self._tasks if not t.done()]
+        if tasks and not self._immediate:
+            _, pending = await asyncio.wait(tasks, timeout=self._shutdown_grace_seconds)
+        else:
+            pending = set(tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending)  # a devolução do item é rápida (executor, com shield)
+        await asyncio.sleep(0)  # deixa os callbacks de saída rodarem
+        logger.info("worker.stop")

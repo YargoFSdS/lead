@@ -178,20 +178,3 @@ async def test_sessao_serial_solta_a_trava_quando_o_bloco_levanta() -> None:
             raise RuntimeError("falha")
     async with asyncio.timeout(1), fabrica():
         pass
-
-
-def test_stubs_de_producao_levantam_not_implemented() -> None:
-    from app.worker import runner
-
-    def chama(simbolo: str, fn: Any, *args: Any, **kw: Any) -> None:
-        async def _roda() -> None:
-            result = fn(*args, **kw)
-            if asyncio.iscoroutine(result):
-                await result
-
-        with pytest.raises(NotImplementedError, match=f"^T7: {simbolo}$"):
-            asyncio.run(_roda())
-
-    w = runner.Worker(None, {})  # type: ignore[arg-type]
-    chama("Worker.request_shutdown", w.request_shutdown)
-    chama("Worker.shutdown", w.shutdown)

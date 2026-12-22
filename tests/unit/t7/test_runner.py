@@ -8,9 +8,11 @@ import inspect
 import json
 import pkgutil
 import random
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -20,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
 from app.core.errors import ConfigError
+from app.core.tariffs import load_tariffs
 from app.domain import constants
 from app.domain.counters import COUNTER_KEYS
 from app.domain.deps import Deps
@@ -32,8 +35,11 @@ from app.worker import executor, runner
 from app.worker.runner import Worker
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
-from tests.fixtures.t7.handlers import BlockingHandler, ScriptedHandler
+from tests.fixtures.t7.ambiente import monta_deps
+from tests.fixtures.t7.handlers import BlockingHandler, ChargingHandler, ScriptedHandler
 from tests.fixtures.t7.lotes import cria_job, cria_lote, poe_itens
+
+TARIFFS_T7 = Path(__file__).resolve().parents[2] / "fixtures" / "t7" / "tariffs.toml"
 
 Q = JobStatus.QUEUED
 R = JobStatus.RUNNING
@@ -590,3 +596,153 @@ def test_todo_counter_dos_modulos_do_worker_esta_em_counter_keys() -> None:
         }
     assert achados
     assert achados <= COUNTER_KEYS
+
+
+# ---------- desligamento gracioso (R22) ----------
+
+
+async def _espera_handler(handler: BlockingHandler, n: int) -> None:
+    async with asyncio.timeout(5):
+        while handler.started < n:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+
+
+async def _worker_preso(
+    deps: Deps,
+    fabrica: Fabrica,
+    cnpj_factory: CnpjFactory,
+    *,
+    attempt_count: int = 0,
+    **kw: Any,
+) -> tuple[Worker, BlockingHandler, UUID]:
+    deps = _com_concorrencia(deps, 1, fabrica)
+    async with fabrica() as s:
+        import_id, empresas = await cria_lote(s, cnpj_factory, 1, now=TEST_NOW)
+        job = await cria_job(s, import_id, seeded=True, now=TEST_NOW)
+        await poe_itens(
+            s,
+            job,
+            [c for c, _ in empresas],
+            Step.REGISTRY,
+            attempt_count=attempt_count,
+            now=TEST_NOW,
+        )
+        await s.commit()
+    handler = BlockingHandler(Step.REGISTRY, default=_FIM)
+    w = Worker(deps, {Step.REGISTRY: handler}, rng=random.Random(0), **kw)
+    assert await w.run_cycle() == 1
+    await _espera_handler(handler, 1)
+    return w, handler, job
+
+
+@db_test
+async def test_shutdown_para_de_reservar_e_espera_as_tarefas_em_andamento(
+    deps: Deps, clock: FrozenClock, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    w, handler, job = await _worker_preso(deps, committed_session_factory, cnpj_factory)
+    w.request_shutdown()
+    assert await w.run_cycle() == 0
+    assert w.last_cycle_seeded is False
+    tarefa = asyncio.create_task(w.shutdown())
+    await asyncio.sleep(0.01)
+    assert not tarefa.done()  # ainda dentro do prazo
+    handler.release.set()
+    await asyncio.wait_for(tarefa, 5)
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.DONE
+    assert clock.slept == []
+
+
+@pytest.mark.parametrize("iniciais", [0, 2])
+@db_test
+async def test_prazo_esgotado_devolve_o_item_com_a_tentativa(
+    iniciais: int,
+    deps: Deps,
+    clock: FrozenClock,
+    committed_session_factory: Fabrica,
+    cnpj_factory: CnpjFactory,
+) -> None:
+    w, _, job = await _worker_preso(
+        deps,
+        committed_session_factory,
+        cnpj_factory,
+        attempt_count=iniciais,
+        shutdown_grace_seconds=0.01,
+    )
+    (antes,) = await _lê_itens(committed_session_factory, job)
+    assert antes.attempt_count == iniciais + 1
+    w.request_shutdown()
+    await asyncio.wait_for(w.shutdown(), 5)
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.PENDING
+    assert item.attempt_count == iniciais
+    assert item.locked_until is None
+    async with committed_session_factory() as s:
+        row = await _job(s, job)
+        assert row.status is JobStatus.RUNNING  # estados de job não mudam
+    assert w._tasks == {}
+    assert clock.slept == []
+
+
+@db_test
+async def test_prazo_esgotado_com_cobranca_aberta_libera_a_reserva(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    fabrica = committed_session_factory
+    deps = _com_concorrencia(deps, 1, fabrica)
+    deps = monta_deps(deps, fabrica=fabrica, tariffs=load_tariffs(TARIFFS_T7))
+    async with fabrica() as s:
+        import_id, empresas = await cria_lote(s, cnpj_factory, 1, now=TEST_NOW)
+        job = await cria_job(
+            s, import_id, seeded=True, options=JobOptions(search_enabled=True), now=TEST_NOW
+        )
+        await poe_itens(s, job, [c for c, _ in empresas], Step.DOMAIN_PAID, now=TEST_NOW)
+        await s.commit()
+    handler = ChargingHandler(
+        Step.DOMAIN_PAID,
+        deps.budget,
+        provider="fake-search",
+        operation="search",
+        hold=asyncio.Event(),
+    )
+    w = Worker(deps, {Step.DOMAIN_PAID: handler}, rng=random.Random(0), shutdown_grace_seconds=0.01)
+    assert await w.run_cycle() == 1
+    async with asyncio.timeout(5):
+        while handler.paid_calls < 1:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+    w.request_shutdown()
+    await asyncio.wait_for(w.shutdown(), 5)
+    async with fabrica() as s:
+        row = await _job(s, job)
+        assert row.reserved_usd == Decimal(0)
+        assert row.spent_usd == Decimal(0)
+        usos = list(await s.scalars(select(ProviderUsageRow).where(ProviderUsageRow.job_id == job)))
+    assert [(u.units, u.actual_cost_usd) for u in usos] == [(0, Decimal(0))]
+
+
+@db_test
+async def test_shutdown_imediato_nao_espera_o_prazo(
+    deps: Deps, clock: FrozenClock, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    w, _, job = await _worker_preso(
+        deps, committed_session_factory, cnpj_factory, shutdown_grace_seconds=30
+    )
+    w.request_shutdown()
+    w.request_shutdown(immediate=True)
+    inicio = time.perf_counter()
+    await asyncio.wait_for(w.shutdown(), 5)
+    assert time.perf_counter() - inicio < 1
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.PENDING
+    assert item.attempt_count == 0
+    assert clock.slept == []
+
+
+@db_test
+async def test_shutdown_sem_tarefas_retorna(
+    deps: Deps, clock: FrozenClock, committed_session_factory: Fabrica
+) -> None:
+    w = Worker(_com_concorrencia(deps, 1, committed_session_factory), {})
+    w.request_shutdown()
+    await asyncio.wait_for(w.shutdown(), 1)
+    assert clock.slept == []
