@@ -300,12 +300,12 @@ def _plan_contacts(
             _count(warnings, WARN_EMAIL_INVALID)
         else:
             contacts.append(PlannedContact(cnpj, ContactType.EMAIL, email, ContactOrigin.IMPORT))
-            domain = email_domain(email)
-            if not is_free_domain(domain):
+            fqdn = normalize_fqdn(email_domain(email))
+            if fqdn is not None and not is_free_domain(fqdn):
                 links.append(
                     PlannedLink(
                         cnpj,
-                        domain,
+                        fqdn,
                         DomainLinkKind.EMAIL,
                         DomainSource.IMPORT_EMAIL,
                         (ContactType.EMAIL, email),

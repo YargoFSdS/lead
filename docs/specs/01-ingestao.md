@@ -274,6 +274,9 @@ Um valor por célula. `normalize_email(raw)` (spec 00 R4: minúsculas, sintaxe, 
 | Suprimido (R10) | não | não |
 | Válido, `is_free_domain(email_domain(valor))` verdadeiro | sim | não |
 | Válido, domínio não gratuito | sim | sim, com `email_domain(valor)` passado a `get_or_create_domain` |
+| Válido, mas `normalize_fqdn(email_domain(valor))` devolve `None` (ex.: `contato@empresa.internal`) | sim | não; sem aviso nem contador novo (decisão do orquestrador em 2026-12-22, a confirmar pelo dono) |
+
+O domínio passado a `get_or_create_domain` e a `is_free_domain` é o já normalizado por `normalize_fqdn`.
 
 O contato é gravado por `upsert_contact(session, ContactUpsert(type=EMAIL, normalized_value=..., origin=IMPORT, company_id=...), pepper=deps.settings.pepper, now=...)`: `department=UNKNOWN`, sem `rule_id`, sem `evidence_id`. Contato já existente para a empresa: o repositório só avança `last_seen_at`. A T1 não grava nada em `contact_checks`. `is_free_domain` é `is_free_email_domain` (lista única da spec 00, que também reconhece pelo domínio registrável), salvo injeção em teste.
 

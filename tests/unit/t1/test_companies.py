@@ -227,6 +227,30 @@ def test_email_in_free_provider_gives_contact_but_no_link() -> None:
     assert plan.links == ()
 
 
+def test_email_whose_domain_normalize_fqdn_refuses_gives_contact_but_no_link() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="Contato@Empresa.Internal")])
+
+    assert plan.contacts == (
+        PlannedContact(CNPJ, ContactType.EMAIL, "contato@empresa.internal", ContactOrigin.IMPORT),
+    )
+    assert plan.links == ()
+    assert plan.warnings == {}
+
+
+def test_email_link_uses_domain_normalized_by_normalize_fqdn() -> None:
+    plan = _plan([_row(cnpj="11222333000181", email="Contato@WWW.Empresa.Example")])
+
+    assert plan.links == (
+        PlannedLink(
+            CNPJ,
+            "empresa.example",
+            DomainLinkKind.EMAIL,
+            DomainSource.IMPORT_EMAIL,
+            (ContactType.EMAIL, "contato@www.empresa.example"),
+        ),
+    )
+
+
 def test_personal_looking_email_is_kept_as_import_contact() -> None:
     plan = _plan([_row(cnpj="11222333000181", email="maria.silva@empresa.example")])
 
