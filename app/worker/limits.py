@@ -1,21 +1,27 @@
 """Limites de taxa (stub da Fase 0; T7 substitui). Spec 00, §5.9."""
 
 import asyncio
+import math
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 
 from app.core.clock import Clock
+from app.core.logging import get_logger
 from app.core.settings import Settings
 from app.domain.constants import (
     DEFAULT_PROVIDER_LIMIT,
     PROVIDER_LIMITS,
     RATE_LIMIT_MAX_HOSTS,
+    RETRY_AFTER_MAX_SECONDS,
     ProviderLimit,
 )
 from app.domain.ports import RateLimits
 from app.providers.fakes import FakeRateLimits
+
+logger = get_logger(__name__)
+_EPSILON = 1e-9
 
 
 def build_rate_limits(settings: Settings, *, clock: Clock) -> RateLimits:
@@ -28,6 +34,17 @@ class _Slot:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     interested: int = 0
+
+
+@dataclass
+class _ProviderState:
+    """Semáforo, balde de tokens e adiamento de um provedor (R20)."""
+
+    semaphore: asyncio.Semaphore
+    tokens: float
+    last: float
+    defer_until: float = 0.0
+    gate: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class InMemoryRateLimits:
@@ -47,6 +64,7 @@ class InMemoryRateLimits:
         self._max_hosts = max_hosts
         self._hosts: OrderedDict[str, _Slot] = OrderedDict()
         self._exclusive: dict[str, _Slot] = {}
+        self._providers: dict[str, _ProviderState] = {}
 
     def _evict_hosts(self) -> None:
         """Remove, do mais antigo ao mais novo, só entradas sem dono e sem fila."""
@@ -92,11 +110,55 @@ class InMemoryRateLimits:
             if slot.interested == 0 and self._exclusive.get(key) is slot:
                 del self._exclusive[key]
 
+    def _limit_for(self, provider: str) -> ProviderLimit:
+        return self._provider_limits.get(provider, self._default_limit)
+
+    def _state_for(self, provider: str) -> _ProviderState:
+        state = self._providers.get(provider)
+        if state is None:
+            limit = self._limit_for(provider)
+            state = self._providers[provider] = _ProviderState(
+                semaphore=asyncio.Semaphore(max(1, limit.max_concurrency)),
+                tokens=float(limit.burst),
+                last=self._clock.monotonic(),
+            )
+        return state
+
+    async def _take_token(self, provider: str, state: _ProviderState) -> None:
+        """Espera adiamento e token; recalcula o balde depois de cada sleep."""
+        limit = self._limit_for(provider)
+        burst = float(max(1, limit.burst))
+        rate = limit.rate_per_second
+        async with state.gate:
+            while True:
+                now = self._clock.monotonic()
+                state.tokens = min(burst, state.tokens + (now - state.last) * rate)
+                state.last = now
+                wait = state.defer_until - now
+                if wait <= 0:
+                    if state.tokens >= 1.0 - _EPSILON:
+                        state.tokens = max(0.0, state.tokens - 1.0)
+                        return
+                    wait = (1.0 - state.tokens) / rate
+                await self._clock.sleep(wait)
+
+    @asynccontextmanager
+    async def _provider_cm(self, provider: str) -> AsyncIterator[None]:
+        state = self._state_for(provider)
+        async with state.semaphore:
+            await self._take_token(provider, state)
+            yield
+
     def provider(self, provider: str) -> AbstractAsyncContextManager[None]:
-        raise NotImplementedError("T7: InMemoryRateLimits.provider")
+        return self._provider_cm(provider)
 
     def exclusive(self, key: str) -> AbstractAsyncContextManager[None]:
         return self._exclusive_cm(key)
 
     def defer_provider(self, provider: str, seconds: float) -> None:
-        raise NotImplementedError("T7: InMemoryRateLimits.defer_provider")
+        if not math.isfinite(seconds) or seconds <= 0:
+            return
+        capped = min(seconds, RETRY_AFTER_MAX_SECONDS)
+        state = self._state_for(provider)
+        state.defer_until = max(state.defer_until, self._clock.monotonic() + capped)
+        logger.warning("ratelimit.deferred", extra={"provider": provider, "seconds": capped})

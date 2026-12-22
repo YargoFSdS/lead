@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import pytest
 
 from app.core.clock import FrozenClock
+from app.domain.constants import ProviderLimit
 from app.worker.limits import InMemoryRateLimits
 
 
@@ -247,3 +248,143 @@ async def test_exclusive_mil_chaves_nao_deixam_resto() -> None:
         async with rl.exclusive(f"k{i}"):
             pass
     assert rl._exclusive == {}
+
+
+# --- T7-15: ritmo por provedor (R20) e adiamento ---------------------------
+
+
+def _prov(
+    limit: ProviderLimit | None = None, name: str = "p"
+) -> tuple[InMemoryRateLimits, FrozenClock]:
+    clock = FrozenClock(datetime(2026, 12, 22, tzinfo=UTC))
+    limits = {name: limit} if limit is not None else {}
+    return InMemoryRateLimits(clock=clock, provider_limits=limits), clock
+
+
+async def _pass(rl: InMemoryRateLimits, name: str = "p") -> None:
+    async with rl.provider(name):
+        pass
+
+
+async def test_balde_comeca_cheio_e_a_terceira_dorme_um_sobre_rate() -> None:
+    rl, clock = _prov(ProviderLimit(2.0, 2, 10))
+    await _pass(rl)
+    await _pass(rl)
+    assert clock.slept == []
+    await _pass(rl)
+    assert clock.slept == [pytest.approx(0.5)]
+
+
+async def test_balde_nao_acumula_alem_do_burst() -> None:
+    rl, clock = _prov(ProviderLimit(2.0, 2, 10))
+    await _pass(rl)
+    clock.advance(100)
+    for _ in range(2):
+        await _pass(rl)
+    assert clock.slept == []
+    await _pass(rl)
+    assert clock.slept == [pytest.approx(0.5)]
+
+
+async def test_seis_tarefas_ao_longo_de_dois_segundos() -> None:
+    rl, clock = _prov(ProviderLimit(2.0, 2, 10))
+    await asyncio.gather(*(_pass(rl) for _ in range(6)))
+    assert clock.monotonic() == pytest.approx(2.0)
+    assert sum(clock.slept) == pytest.approx(2.0)
+
+
+async def test_max_concurrency_nunca_excede_e_semaforo_volta() -> None:
+    rl, _ = _prov(ProviderLimit(1000.0, 1000, 2))
+    dentro = maximo = 0
+
+    async def tarefa(falha: bool) -> None:
+        nonlocal dentro, maximo
+        async with rl.provider("p"):
+            dentro += 1
+            maximo = max(maximo, dentro)
+            await _yield()
+            dentro -= 1
+            if falha:
+                raise RuntimeError("x")
+
+    res = await asyncio.gather(*(tarefa(i % 2 == 0) for i in range(6)), return_exceptions=True)
+    assert maximo == 2
+    assert sum(isinstance(r, RuntimeError) for r in res) == 3
+    async with asyncio.timeout(1):
+        async with rl.provider("p"), rl.provider("p"):
+            pass
+
+
+async def test_cancelar_quem_espera_token_nao_consome_token_nem_prende_semaforo() -> None:
+    class _Slow(FrozenClock):
+        async def sleep(self, seconds: float) -> None:
+            self.slept.append(seconds)
+            await asyncio.sleep(3600)  # cancelável, sem avançar o relógio
+
+    slow = _Slow(datetime(2026, 12, 22, tzinfo=UTC))
+    rl2 = InMemoryRateLimits(clock=slow, provider_limits={"p": ProviderLimit(1.0, 1, 1)})
+    await _pass(rl2)
+    t = asyncio.create_task(_pass(rl2))
+    await _yield()
+    assert slow.slept
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    slow.advance(1)  # um token inteiro: cancelamento não gastou nada nem prendeu o semáforo
+    async with asyncio.timeout(1):
+        await _pass(rl2)
+
+
+async def test_defer_provider_bloqueia_ate_o_instante() -> None:
+    rl, clock = _prov(ProviderLimit(10.0, 10, 10))
+    rl.defer_provider("p", 30)
+    await _pass(rl)
+    assert clock.monotonic() >= 30
+
+
+async def test_defer_menor_nao_encurta_o_maior() -> None:
+    rl, clock = _prov(ProviderLimit(10.0, 10, 10))
+    rl.defer_provider("p", 30)
+    rl.defer_provider("p", 5)
+    await _pass(rl)
+    assert clock.monotonic() >= 30
+
+
+async def test_defer_abusivo_e_limitado_ao_teto() -> None:
+    rl, clock = _prov(ProviderLimit(10.0, 10, 10))
+    rl.defer_provider("p", 86400)
+    await _pass(rl)
+    assert 3600 <= clock.monotonic() <= 3600 + 1
+
+
+@pytest.mark.parametrize("valor", [0, -1, float("nan"), float("inf"), float("-inf")])
+async def test_defer_invalido_e_ignorado(valor: float) -> None:
+    rl, clock = _prov(ProviderLimit(10.0, 10, 10))
+    rl.defer_provider("p", valor)
+    await _pass(rl)
+    assert clock.slept == []
+
+
+async def test_provedor_desconhecido_usa_default() -> None:
+    rl, clock = _prov(None, "outro")
+    await asyncio.gather(*(_pass(rl, "x") for _ in range(3)))
+    assert clock.slept == [pytest.approx(1.0), pytest.approx(1.0)]
+    assert clock.monotonic() == pytest.approx(2.0)
+
+
+async def test_provedores_sao_independentes() -> None:
+    rl, clock = _prov(ProviderLimit(1.0, 1, 1))
+    await _pass(rl, "a")
+    await _pass(rl, "b")
+    assert clock.slept == []
+
+
+async def test_toda_espera_e_clock_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def proibido(*_: object, **__: object) -> None:
+        raise AssertionError("asyncio.sleep real")
+
+    rl, clock = _prov(ProviderLimit(1.0, 1, 1))
+    await _pass(rl)
+    monkeypatch.setattr(asyncio, "sleep", proibido)
+    await _pass(rl)
+    assert clock.slept == [pytest.approx(1.0)]
