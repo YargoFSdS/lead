@@ -7,24 +7,18 @@ from __future__ import annotations
 
 import pytest
 
-from app.api.router import build_router, build_router_with
+from app.api.router import build_router
 from app.api.services import ApiServices
 from app.services.export.contacts import (
     ContactExportFilters,
     ExportStats,
     iter_contact_rows,
-    load_page,
 )
 from app.services.ingestion.importer import import_companies, import_review_decisions
 from app.services.scoring.score import score_contact
 from app.worker.estimate import estimate_job
 from app.worker.job_state import cancel_job
 from tests.unit.t8._dubles import FakeSessionFactory, make_deps
-
-
-def test_build_router_with_e_stub_levanta_com_prefixo_t8() -> None:
-    with pytest.raises(NotImplementedError, match="T8: build_router_with"):
-        build_router_with(make_deps(), ApiServices())
 
 
 def test_build_router_continua_com_a_rota_health() -> None:
@@ -41,16 +35,6 @@ def test_api_services_padrao_aponta_para_as_funcoes_dos_caminhos_fixos() -> None
     assert services.estimate_job is estimate_job
     assert services.cancel_job is cancel_job
     assert services.score_contact is score_contact
-
-
-async def test_load_page_e_stub_levanta_com_prefixo_t8() -> None:
-    with pytest.raises(NotImplementedError, match="T8: load_page"):
-        await load_page(
-            None,  # type: ignore[arg-type]
-            ContactExportFilters(),
-            after_cnpj=None,
-            page_size=10,
-        )
 
 
 def test_iter_contact_rows_e_stub_levanta_na_chamada_com_prefixo_t8() -> None:
