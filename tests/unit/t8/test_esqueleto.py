@@ -9,8 +9,6 @@ import pytest
 
 from app.api.router import build_router, build_router_with
 from app.api.services import ApiServices
-from app.domain.enums import ContactType
-from app.services.compliance.checker import PostgresSuppressionChecker
 from app.services.export.contacts import (
     ContactExportFilters,
     ExportStats,
@@ -72,20 +70,6 @@ def test_iter_contact_rows_e_stub_levanta_na_chamada_com_prefixo_t8() -> None:
             ExportStats(),
             page_size=10,
         )
-
-
-async def test_checker_is_suppressed_e_stub_levanta_com_prefixo_t8() -> None:
-    checker = PostgresSuppressionChecker(FakeSessionFactory(), pepper=b"pepper-de-teste")  # type: ignore[arg-type]
-
-    with pytest.raises(NotImplementedError, match="T8: is_suppressed"):
-        await checker.is_suppressed(ContactType.EMAIL, "contato@empresa.example")
-
-
-async def test_checker_filter_suppressed_e_stub_levanta_com_prefixo_t8() -> None:
-    checker = PostgresSuppressionChecker(FakeSessionFactory(), pepper=b"pepper-de-teste")  # type: ignore[arg-type]
-
-    with pytest.raises(NotImplementedError, match="T8: filter_suppressed"):
-        await checker.filter_suppressed([(ContactType.EMAIL, "contato@empresa.example")])
 
 
 def test_filtros_de_exportacao_tem_os_padroes_da_spec() -> None:
