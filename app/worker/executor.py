@@ -5,7 +5,10 @@ from __future__ import annotations
 import random
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Literal
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import (
     AppError,
@@ -14,6 +17,7 @@ from app.core.errors import (
     ProviderTimeoutError,
     RetryableError,
 )
+from app.core.logging import get_logger
 from app.domain.constants import (
     JOB_ITEM_MAX_ATTEMPTS,
     RETRY_AFTER_MAX_SECONDS,
@@ -21,10 +25,11 @@ from app.domain.constants import (
     RETRY_MAX_SECONDS,
 )
 from app.domain.deps import Deps
-from app.domain.enums import JobItemStatus, Step, StepOutcome
+from app.domain.enums import JobItemStatus, JobStatus, Step, StepOutcome
 from app.domain.models import StepResult
 from app.domain.pipeline import resolve_next_step
 from app.domain.ports import StepHandler
+from app.repositories import job_items, jobs
 from app.repositories.job_items import ERROR_CODE_RE
 from app.repositories.types import ClaimedItem
 from app.worker.retry import compute_retry_delay
@@ -34,6 +39,12 @@ COUNTER_RETRIES = "worker.retries"
 COUNTER_RATE_LIMITED = "worker.rate_limited"
 COUNTER_TIMEOUTS = "worker.timeouts"
 COUNTER_BUDGET_DENIED = "worker.budget_denied"
+COUNTER_LEASE_LOST = "worker.lease_lost"
+
+logger = get_logger(__name__)
+
+_OUTCOME_ATTEMPTS = 3  # R26
+_TRANSIENT_SQLSTATES = frozenset({"40P01", "40001"})
 
 # Códigos de erro do worker (spec 00 §5.1.3, item 5).
 CODE_STEP_TIMEOUT = "WORKER_STEP_TIMEOUT"
@@ -146,6 +157,122 @@ def _fail(code: str, counters: Mapping[str, int], error: BaseException) -> Outco
         event="worker.item.failed",
         error=error,
     )
+
+
+def _is_transient_db_error(error: Exception) -> bool:
+    orig = getattr(error, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    return sqlstate in _TRANSIENT_SQLSTATES
+
+
+def _required[T](value: T | None) -> T:
+    if value is None:
+        raise ValueError("plano de desfecho incompleto")
+    return value
+
+
+def _log_fields(item: ClaimedItem, **extra: object) -> dict[str, object]:
+    fields: dict[str, object] = {
+        "job_id": str(item.job_id),
+        "job_item_id": str(item.id),
+        "company_id": str(item.company_id),
+        "step": item.step.value,
+        "attempt": item.attempt,
+    }
+    fields.update({k: v for k, v in extra.items() if v is not None})
+    return fields
+
+
+async def record_outcome(
+    deps: Deps, item: ClaimedItem, plan: OutcomePlan, *, duration_ms: int | None = None
+) -> None:
+    """Grava o desfecho numa transação por tentativa (R5, R7, R15, R26). Nunca levanta."""
+    paused = False
+    try:
+        for attempt in range(1, _OUTCOME_ATTEMPTS + 1):
+            try:
+                kept, paused = await _write_outcome(deps, item, plan)
+                break
+            except Exception as error:
+                if attempt == _OUTCOME_ATTEMPTS or not _is_transient_db_error(error):
+                    raise
+                logger.warning("worker.record_retry", extra=_log_fields(item, retry=attempt))
+    except Exception as error:
+        # sem fail_item: o item continua RUNNING e é reexecutado quando a posse vencer (D7-2)
+        logger.error("worker.record_failed", extra=_log_fields(item, exc_type=type(error).__name__))
+        return
+    if not kept:
+        logger.warning("worker.item.lease_lost", extra=_log_fields(item))
+        return
+    if paused:
+        logger.warning("worker.job.paused_budget", extra={"job_id": str(item.job_id)})
+    logger.info(
+        plan.event,
+        extra=_log_fields(item, error_code=plan.error_code, duration_ms=duration_ms),
+    )
+
+
+async def _write_outcome(deps: Deps, item: ClaimedItem, plan: OutcomePlan) -> tuple[bool, bool]:
+    """Uma tentativa de gravação; devolve `(posse mantida, job pausado agora)`."""
+    now = deps.clock.now()
+    paused = False
+    async with deps.session_factory() as session:
+        if plan.kind == "complete":
+            kept = await job_items.complete_item(
+                session,
+                item,
+                status=_required(plan.status),
+                now=now,
+                next_step=plan.next_step,
+                counters=plan.result_counters,
+            )
+        elif plan.kind == "retry":
+            kept = await job_items.schedule_retry(
+                session,
+                item,
+                next_retry_at=now + timedelta(seconds=_required(plan.retry_delay)),
+                error_code=plan.error_code,
+                now=now,
+                counters=plan.worker_counters,
+            )
+        elif plan.kind == "fail":
+            kept = await job_items.fail_item(
+                session,
+                item,
+                error_code=_required(plan.error_code),
+                now=now,
+                counters=plan.worker_counters,
+            )
+        else:
+            kept = await job_items.mark_waiting_budget(
+                session, item, now=now, counters=plan.worker_counters
+            )
+            if kept:
+                paused = await _pause_for_budget(session, item, now)
+        if not kept:
+            await jobs.increment_counters(session, item.job_id, {COUNTER_LEASE_LOST: 1})
+        await session.commit()
+    return kept, paused
+
+
+async def _pause_for_budget(session: AsyncSession, item: ClaimedItem, now: datetime) -> bool:
+    """Pausa o job e estaciona os pagos, sem ler o job; devolve se a pausa foi feita agora.
+
+    `park_paid_items(job_id)` não olha o status do job, então só roda com o job pausado:
+    o segundo `set_job_status` (`PAUSED_BUDGET` -> `PAUSED_BUDGET`) é a sonda de "já estava".
+    """
+    paused_now = await jobs.set_job_status(
+        session, item.job_id, JobStatus.PAUSED_BUDGET, now=now, expected={JobStatus.RUNNING}
+    )
+    if paused_now or await jobs.set_job_status(
+        session,
+        item.job_id,
+        JobStatus.PAUSED_BUDGET,
+        now=now,
+        expected={JobStatus.PAUSED_BUDGET},
+    ):
+        await job_items.park_paid_items(session, item.job_id, now=now)
+    return paused_now
 
 
 async def run_item(
