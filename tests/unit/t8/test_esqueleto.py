@@ -16,11 +16,10 @@ from app.services.export.contacts import (
     load_page,
 )
 from app.services.ingestion.importer import import_companies, import_review_decisions
-from app.services.review.applier import apply_decisions
 from app.services.scoring.score import score_contact
 from app.worker.estimate import estimate_job
 from app.worker.job_state import cancel_job
-from tests.unit.t8._dubles import NOW, FakeSessionFactory, make_deps
+from tests.unit.t8._dubles import FakeSessionFactory, make_deps
 
 
 def test_build_router_with_e_stub_levanta_com_prefixo_t8() -> None:
@@ -42,11 +41,6 @@ def test_api_services_padrao_aponta_para_as_funcoes_dos_caminhos_fixos() -> None
     assert services.estimate_job is estimate_job
     assert services.cancel_job is cancel_job
     assert services.score_contact is score_contact
-
-
-async def test_apply_decisions_e_stub_levanta_com_prefixo_t8() -> None:
-    with pytest.raises(NotImplementedError, match="T8: apply_decisions"):
-        await apply_decisions(None, (), now=NOW)  # type: ignore[arg-type]
 
 
 async def test_load_page_e_stub_levanta_com_prefixo_t8() -> None:
