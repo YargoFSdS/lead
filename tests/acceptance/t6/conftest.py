@@ -15,9 +15,11 @@ from typing import Any
 
 import phonenumbers
 import pytest
-from pytest_bdd import given, parsers
+from pytest_bdd import given, parsers, then, when
+from sqlalchemy import func, select
 
 from app.core.clock import FrozenClock
+from app.core.hashing import value_hash
 from app.core.tariffs import Tariffs, load_tariffs
 from app.domain.deps import Deps
 from app.domain.enums import (
@@ -27,10 +29,11 @@ from app.domain.enums import (
     PhoneCheckStatus,
     PhoneLineType,
     Step,
+    StepOutcome,
 )
 from app.domain.models import JobOptions
 from app.domain.ports import StepHandler
-from app.repositories.models import CompanyRow
+from app.repositories.models import CompanyRow, ContactCheckRow
 from app.repositories.types import ContactCheckUpsert, ContactUpsert
 from app.services.email_validation.free_handler import ValidateFreeHandler
 from app.services.email_validation.paid_handler import ValidatePaidHandler
@@ -42,6 +45,7 @@ from tests.acceptance.t6._etapa import (
     empresa_da_vez,
     gravar_contato,
     gravar_verificacao,
+    ler_verificacao,
     publica_contato_no_site,
     roda_etapa,
 )
@@ -458,3 +462,190 @@ def _etapa_gratuita_ja_rodou(
     roda_etapa(Step.VALIDATE_FREE, nome, ctx, deps, handlers, db_session, run)
     assert ctx.error is None, f"preparação inválida: {ctx.error!r}"
     ctx.result = None
+
+
+# --- Quando: rodar a etapa ------------------------------------------------------------------------
+
+
+@when(parsers.re(r"a etapa (?P<etapa>[A-Z_]+) roda para a empresa"))
+def _quando_roda_etapa(
+    etapa: str,
+    ctx: Any,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+) -> None:
+    roda_etapa(Step[etapa], ctx.extra["empresa"], ctx, deps, handlers, db_session, run)
+
+
+@when(parsers.re(r"a etapa (?P<etapa>[A-Z_]+) roda para a empresa nesse job"))
+def _quando_roda_etapa_nesse_job(
+    etapa: str,
+    ctx: Any,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+) -> None:
+    assert ctx.job_id is not None, "preparação inválida: não há job no cenário"
+    roda_etapa(Step[etapa], ctx.extra["empresa"], ctx, deps, handlers, db_session, run)
+
+
+# --- Então: verificações --------------------------------------------------------------------------
+
+
+def _confere_verificacao(
+    deps: Deps,
+    session: Any,
+    run: Callable[..., Any],
+    ctx: Any,
+    tipo: ContactType,
+    valor: str,
+    estado: str,
+) -> Any:
+    """Linha de `contact_checks` com o estado dado; guarda a linha em `ctx.extra["check"]`."""
+    linha = ler_verificacao(deps, session, run, tipo, valor)
+    assert linha is not None, "não há verificação gravada para o contato"
+    assert linha.status == estado, f"estado gravado: {linha.status}, esperado: {estado}"
+    ctx.extra["check"] = linha
+    return linha
+
+
+@then(parsers.re(r'a verificação do e-mail "(?P<valor>[^"]*)" fica (?P<estado>[A-Z_]+)'))
+def _entao_verificacao_email_fica(
+    valor: str,
+    estado: str,
+    ctx: Any,
+    deps: Deps,
+    db_session: Any,
+    run: Callable[..., Any],
+) -> None:
+    _confere_verificacao(deps, db_session, run, ctx, ContactType.EMAIL, valor, estado)
+
+
+@then(parsers.re(r'a verificação do e-mail "(?P<valor>[^"]*)" continua (?P<estado>[A-Z_]+)'))
+def _entao_verificacao_email_continua(
+    valor: str,
+    estado: str,
+    ctx: Any,
+    deps: Deps,
+    db_session: Any,
+    run: Callable[..., Any],
+) -> None:
+    _confere_verificacao(deps, db_session, run, ctx, ContactType.EMAIL, valor, estado)
+
+
+@then(
+    parsers.re(
+        r'a verificação do telefone "(?P<valor>[^"]*)" fica (?P<estado>[A-Z_]+)'
+        r" com tipo (?P<tipo>[A-Z_]+)"
+    )
+)
+def _entao_verificacao_telefone_fica(
+    valor: str,
+    estado: str,
+    tipo: str,
+    ctx: Any,
+    deps: Deps,
+    db_session: Any,
+    run: Callable[..., Any],
+) -> None:
+    linha = _confere_verificacao(deps, db_session, run, ctx, ContactType.PHONE, valor, estado)
+    assert linha.line_type == PhoneLineType[tipo], (
+        f"tipo gravado: {linha.line_type}, esperado: {tipo}"
+    )
+
+
+@then(parsers.re(r'não existe verificação para o e-mail "(?P<valor>[^"]*)"'))
+def _entao_nao_existe_verificacao_email(
+    valor: str, deps: Deps, db_session: Any, run: Callable[..., Any]
+) -> None:
+    assert ler_verificacao(deps, db_session, run, ContactType.EMAIL, valor) is None
+
+
+@then(parsers.re(r'não existe verificação para o telefone "(?P<valor>[^"]*)"'))
+def _entao_nao_existe_verificacao_telefone(
+    valor: str, deps: Deps, db_session: Any, run: Callable[..., Any]
+) -> None:
+    assert ler_verificacao(deps, db_session, run, ContactType.PHONE, valor) is None
+
+
+def _conta_verificacoes(
+    deps: Deps, session: Any, run: Callable[..., Any], tipo: ContactType, valor: str
+) -> int:
+    """Quantas linhas de `contact_checks` existem para a chave `(tipo, value_hash)` do valor."""
+    run(session.flush())
+    chave = value_hash(valor, deps.settings.pepper)
+    stmt = (
+        select(func.count())
+        .select_from(ContactCheckRow)
+        .where(ContactCheckRow.type == tipo, ContactCheckRow.value_hash == chave)
+    )
+    return int(run(session.scalar(stmt)) or 0)
+
+
+@then(parsers.re(r'existe uma única verificação para o e-mail "(?P<valor>[^"]*)"'))
+def _entao_unica_verificacao_email(
+    valor: str, deps: Deps, db_session: Any, run: Callable[..., Any]
+) -> None:
+    assert _conta_verificacoes(deps, db_session, run, ContactType.EMAIL, valor) == 1
+
+
+@then(parsers.re(r'existe uma única verificação para o telefone "(?P<valor>[^"]*)"'))
+def _entao_unica_verificacao_telefone(
+    valor: str, deps: Deps, db_session: Any, run: Callable[..., Any]
+) -> None:
+    assert _conta_verificacoes(deps, db_session, run, ContactType.PHONE, valor) == 1
+
+
+@then(parsers.re(r"a verificação já nasce expirada"))
+def _entao_ja_nasce_expirada(ctx: Any, clock: FrozenClock) -> None:
+    linha = ctx.extra["check"]
+    assert linha.expires_at is not None
+    assert linha.expires_at <= clock.now()
+
+
+@then(parsers.re(r"a verificação não fica DELIVERABLE"))
+def _entao_nao_fica_deliverable(ctx: Any) -> None:
+    linha = ctx.extra.get("check")
+    assert linha is None or linha.status != EmailCheckStatus.DELIVERABLE
+
+
+# --- Então: resultado da etapa --------------------------------------------------------------------
+
+
+@then(parsers.re(r"a etapa termina como (?P<desfecho>[A-Z_]+)"))
+def _entao_etapa_termina(desfecho: str, ctx: Any) -> None:
+    assert ctx.error is None, f"a etapa falhou com o código {ctx.error.code}"
+    assert ctx.result is not None, "a etapa não devolveu resultado"
+    assert ctx.result.outcome == StepOutcome[desfecho]
+
+
+@then(parsers.re(r'a etapa pede nova tentativa com o código "(?P<codigo>[^"]*)"'))
+def _entao_pede_nova_tentativa(codigo: str, ctx: Any) -> None:
+    assert ctx.error is not None, "a etapa não falhou"
+    assert ctx.error.retryable, "o erro não pede nova tentativa"
+    assert ctx.error.code == codigo
+
+
+@then(parsers.re(r'o contador "(?P<chave>[^"]*)" do resultado vale (?P<valor>\d+)'))
+def _entao_contador_vale(chave: str, valor: str, ctx: Any) -> None:
+    assert ctx.result is not None, "a etapa não devolveu resultado"
+    assert ctx.result.counters.get(chave, 0) == int(valor)
+
+
+@then(parsers.re(r'o texto "(?P<texto>[^"]*)" não aparece no log'))
+def _entao_texto_fora_do_log(texto: str, log_lines: list[str]) -> None:
+    # a mensagem de falha não ecoa o texto: ele é dado pessoal
+    achados = [linha for linha in log_lines if texto in linha]
+    assert not achados, f"{len(achados)} linha(s) do log contêm o texto proibido"
+
+
+# --- Então: orçamento -----------------------------------------------------------------------------
+
+
+@then(parsers.re(r"nenhuma reserva de orçamento foi feita"))
+def _entao_nenhuma_reserva(fakes: Fakes) -> None:
+    assert fakes.budget.charges == []
+    assert fakes.budget.denied == []
