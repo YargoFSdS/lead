@@ -26,7 +26,11 @@ REMOVED_TAGS = frozenset(
 )
 
 # Trechos de `style` (sem espaços, em minúsculas) que tornam o elemento oculto (R26).
-HIDDEN_STYLES = ("display:none", "visibility:hidden", "font-size:0", "opacity:0")
+HIDDEN_STYLES = ("display:none", "visibility:hidden")
+
+# Propriedades que ocultam só quando o valor é zero (R26): `font-size:0.8em` é visível.
+ZERO_HIDDEN_PROPERTIES = frozenset({"font-size", "opacity"})
+ZERO_UNITS = ("rem", "px", "em", "%")
 
 # Ancestrais usados como bloco de contexto (R27).
 BLOCK_TAGS = frozenset(
@@ -72,6 +76,26 @@ def _children(node: LexborNode) -> list[LexborNode]:
     return out
 
 
+def _is_zero_value(value: str) -> bool:
+    """Verdadeiro para 0, 0px, 0em, 0rem, 0%, 0.0, 00 (sem espaços, minúsculas)."""
+    for unit in ZERO_UNITS:
+        if value.endswith(unit):
+            value = value[: -len(unit)]
+            break
+    return "0" in value and value.replace(".", "").strip("0") == ""
+
+
+def _zero_hides(style: str) -> bool:
+    """Verdadeiro se alguma declaração font-size/opacity tem valor zero (R26), em tempo linear."""
+    for declaration in style.lower().split(";"):
+        name, sep, value = declaration.partition(":")
+        if not sep or "".join(name.split()) not in ZERO_HIDDEN_PROPERTIES:
+            continue
+        if _is_zero_value("".join(value.partition("!")[0].split())):
+            return True
+    return False
+
+
 def _hidden_here(node: LexborNode) -> bool:
     """Marca só o próprio nó (sem olhar ancestrais)."""
     if node.tag == "-comment" or node.tag in REMOVED_TAGS:
@@ -88,7 +112,7 @@ def _hidden_here(node: LexborNode) -> bool:
     style = attrs.get("style")
     if style:
         normalized = "".join(style.split()).lower()
-        return any(marker in normalized for marker in HIDDEN_STYLES)
+        return any(marker in normalized for marker in HIDDEN_STYLES) or _zero_hides(style)
     return False
 
 

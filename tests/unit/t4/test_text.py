@@ -171,3 +171,49 @@ def test_block_text_ignora_descendente_oculto() -> None:
 
     assert li is not None
     assert block_text(li) == "vis fim"
+
+
+@pytest.mark.parametrize(
+    "estilo",
+    [
+        "font-size:0",
+        "font-size:0px",
+        "font-size:0em",
+        "font-size:0rem",
+        "font-size:0%",
+        "font-size:0.0",
+        "font-size:00",
+        "font-size:0;",
+        "font-size:0 !important",
+        "opacity:0",
+        "opacity:0.0",
+        "opacity:0;",
+        "opacity:0 !important",
+        "OPACITY : 0 ! important",
+    ],
+)
+def test_zero_em_font_size_e_opacity_ocultam(estilo: str) -> None:
+    html = (
+        f'<html><body><p>antes</p><div style="{estilo}">{SECRET}</div><p>depois</p></body></html>'
+    )
+
+    assert visible_text(html) == "antes depois"
+
+
+@pytest.mark.parametrize(
+    "estilo",
+    [
+        "font-size:0.8em",
+        "font-size:0.5rem",
+        "font-size:0.5",
+        "font-size:10px",
+        "opacity:0.5",
+        "opacity:0.9",
+        "opacity:0.05",
+        "opacity: 0.5 !important",
+    ],
+)
+def test_font_size_e_opacity_nao_zero_continuam_visiveis(estilo: str) -> None:
+    html = f'<html><body><p>antes</p><div style="{estilo}">visivel</div><p>depois</p></body></html>'
+
+    assert visible_text(html) == "antes visivel depois"
