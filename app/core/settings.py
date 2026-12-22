@@ -22,6 +22,7 @@ from app.core.errors import ConfigError
 
 DEV_PEPPER = "dev-only-pepper-not-for-production"
 MIN_PEPPER_BYTES = 32
+MIN_API_KEY_CHARS = 32
 _CODE_RE = re.compile(r"CONFIG_[A-Z_]+")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -106,6 +107,11 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CONFIG_WEAK_SECRET: SUPPRESSION_PEPPER precisa ter ao menos "
                     f"{MIN_PEPPER_BYTES} bytes e não pode ser o valor de desenvolvimento"
+                )
+            if len(self.api_key.get_secret_value().strip()) < MIN_API_KEY_CHARS:
+                raise ValueError(
+                    "CONFIG_WEAK_SECRET: API_KEY precisa ter ao menos "
+                    f"{MIN_API_KEY_CHARS} caracteres"
                 )
         return self
 

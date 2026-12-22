@@ -19,6 +19,8 @@ _ALLOWED_METADATA_KEYS = frozenset(
         "credits",
         "reason",
         "outcome",
+        "stage",
+        "lib",
     }
 )
 _SAFE_STR = re.compile(r"[A-Za-z0-9_.:/-]*")

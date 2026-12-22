@@ -150,6 +150,10 @@ def test_rejected_call_leaves_no_partial_effect() -> None:
         {"credits": Decimal("1.5")},
         {"model": "x" * 64},
         {"input_tokens": 10**9 - 1, "credits": -(10**9 - 1)},
+        {"stage": "free_passed", "reason": "no_mx"},
+        {"stage": "domain_cache"},
+        {"stage": "provider", "reason": "rate_limited"},
+        {"lib": "8.13.0"},
     ],
 )
 def test_metadata_accepts_allowed(good: dict[str, str | int | Decimal]) -> None:
@@ -177,6 +181,10 @@ def test_metadata_accepts_allowed(good: dict[str, str | int | Decimal]) -> None:
         {"credits": 5511987654321},  # telefone cabe em `int`; teto de 10**9 (revisão final 4, N9)
         {"http_status": -5511987654321},
         {"input_tokens": 10**9},
+        {"stage": "a@b.example"},
+        {"stage": "x" * 65},
+        {"lib": "joao silva"},
+        {"stage": 5511987654321},
     ],
 )
 def test_metadata_rejects_others(bad: dict[str, object]) -> None:

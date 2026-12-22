@@ -38,6 +38,7 @@ def _env_example() -> dict[str, str]:
 
 
 PEPPER_OK = "p" * 32
+API_KEY_OK = "a" * 32
 
 
 def _build(**campos: Any) -> Settings:
@@ -76,12 +77,12 @@ def test_llm_exige_modelo() -> None:
 
 @pytest.mark.parametrize("faltando", ["api_key", "suppression_pepper", "crawler_user_agent"])
 def test_producao_exige_segredos(faltando: str) -> None:
-    campos = {"api_key": "a", "suppression_pepper": PEPPER_OK, "crawler_user_agent": "ua"}
+    campos = {"api_key": API_KEY_OK, "suppression_pepper": PEPPER_OK, "crawler_user_agent": "ua"}
     for vazio in ("", "   "):
         campos[faltando] = vazio
         with pytest.raises(ValidationError, match="CONFIG_MISSING_SECRET"):
             _build(app_env="production", **campos)
-    campos[faltando] = PEPPER_OK if faltando == "suppression_pepper" else "x"
+    campos[faltando] = {"suppression_pepper": PEPPER_OK, "api_key": API_KEY_OK}.get(faltando, "x")
     assert _build(app_env="production", **campos).app_env == "production"
 
 
@@ -112,8 +113,23 @@ def test_orcamento_nao_negativo() -> None:
 
 
 def _prod(**extra: Any) -> Settings:
-    base = {"api_key": "a", "suppression_pepper": PEPPER_OK, "crawler_user_agent": "ua"}
+    base = {"api_key": API_KEY_OK, "suppression_pepper": PEPPER_OK, "crawler_user_agent": "ua"}
     return _build(app_env="production", **{**base, **extra})
+
+
+def test_api_key_fraca_em_producao() -> None:
+    with pytest.raises(ValidationError, match="CONFIG_WEAK_SECRET") as exc:
+        _prod(api_key="a" * 31)
+    assert "a" * 31 not in str(exc.value)
+    with pytest.raises(ValidationError, match="CONFIG_WEAK_SECRET"):
+        _prod(api_key="chave-da-api")
+    assert _prod(api_key="a" * 32).api_key.get_secret_value() == "a" * 32
+    assert _build(api_key="a").api_key.get_secret_value() == "a"
+
+
+def test_api_key_vazia_em_producao_continua_missing() -> None:
+    with pytest.raises(ValidationError, match="CONFIG_MISSING_SECRET"):
+        _prod(api_key="", suppression_pepper="curto")
 
 
 def test_pepper_fraco_em_producao() -> None:
