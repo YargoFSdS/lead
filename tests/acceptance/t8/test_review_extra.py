@@ -6,7 +6,9 @@ Sem rede; dados fictícios (domínios `.example`, CNPJs de `tests/fixtures/cnpj.
 
 from __future__ import annotations
 
+import io
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -17,18 +19,22 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import FrozenClock
 from app.core.settings import Settings
+from app.domain.deps import Deps
 from app.domain.enums import (
     ContactType,
     DomainLinkStatus,
     DomainSource,
     Eligibility,
+    ImportStatus,
     SuppressionReason,
 )
 from app.domain.models import ReviewDecisionRow
 from app.repositories import suppression as suppression_repo
-from app.repositories.models import CompanyDomainRow, CompanyRow
+from app.repositories.models import CompanyDomainRow, CompanyRow, ImportRow
+from app.services.ingestion.importer import import_review_decisions
 from app.services.review.applier import apply_decisions
 from app.services.review.columns import REVIEW_QUEUE_COLUMNS
+from app.services.review.decisions import apply_review_decisions
 from app.services.review.queue import iter_review_queue
 from tests.acceptance.t8 import factories as f
 from tests.acceptance.t8._banco import em_tx
@@ -351,3 +357,31 @@ def test_a_funcao_nao_confirma(c: Cenario) -> None:
     assert relatorio.applied == 1
     assert _le_vinculo(c, vinculo.id).status == DomainLinkStatus.REVIEW_REQUIRED
     assert _estado(c, empresa.id) == "REVIEW_REQUIRED"
+
+
+def test_importador_da_t1_com_o_aplicador_real_grava_as_duas_decisoes(
+    c: Cenario, deps: Deps
+) -> None:
+    imp = c.importacao()
+    primeira = c.empresa("Alfa", import_id=imp)
+    segunda = c.empresa("Beta", import_id=imp)
+    vinculo_a = c.vinculo_em_revisao(primeira, "alfa-revisao.example")
+    vinculo_b = c.vinculo_em_revisao(segunda, "beta-revisao.example")
+    arquivo = f"company_domain_id,decisao\n{vinculo_a.id},CONFIRMAR\n{vinculo_b.id},REJEITAR\n"
+    deps_reais = replace(deps, review_applier=apply_review_decisions)
+
+    sumario = c.run(
+        import_review_decisions(
+            deps_reais, stream=io.BytesIO(arquivo.encode("utf-8")), filename="decisoes.csv"
+        )
+    )
+
+    assert _le_vinculo(c, vinculo_a.id).status == DomainLinkStatus.CONFIRMED
+    assert _le_vinculo(c, vinculo_b.id).status == DomainLinkStatus.REJECTED
+
+    async def _status_da_importacao(s: AsyncSession) -> ImportStatus:
+        return (
+            await s.execute(select(ImportRow.status).where(ImportRow.id == sumario.import_id))
+        ).scalar_one()
+
+    assert em_tx(c.run, c.sf, _status_da_importacao) == ImportStatus.COMPLETED

@@ -10,10 +10,10 @@ from uuid import UUID
 import pytest
 
 from app.domain.enums import DecidedBy, DomainLinkKind, DomainLinkStatus, DomainSource
-from app.domain.models import ReviewDecisionRow
+from app.domain.models import ReviewDecisionReport, ReviewDecisionRow
 from app.repositories import company_domains as links_repo
 from app.repositories.types import LinkDecision
-from app.services.review import applier
+from app.services.review import applier, decisions
 from app.services.review.applier import apply_decisions
 from tests.unit.t8._dubles import NOW
 
@@ -263,3 +263,23 @@ async def test_log_sem_nota(install: Any, caplog: pytest.LogCaptureFixture) -> N
     rec = records[0]
     assert (rec.applied, rec.unchanged, rec.skipped, rec.rejected) == (1, 0, 0, 0)  # type: ignore[attr-defined]
     assert "segredo-da-nota" not in caplog.text
+
+
+async def test_apply_review_decisions_delega_a_apply_decisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinela = ReviewDecisionReport(applied=1, unchanged=0, skipped=0, rejected=0, outcomes=())
+    chamadas: list[tuple[Any, Any, Any]] = []
+
+    async def espiao(session: Any, rows: Any, *, now: Any) -> ReviewDecisionReport:
+        chamadas.append((session, rows, now))
+        return sentinela
+
+    monkeypatch.setattr(decisions, "apply_decisions", espiao)
+    sessao = SpySession()
+    linhas: tuple[ReviewDecisionRow, ...] = ()
+
+    resultado = await decisions.apply_review_decisions(sessao, linhas, now=NOW)  # type: ignore[arg-type]
+
+    assert resultado is sentinela
+    assert chamadas == [(sessao, linhas, NOW)]

@@ -9,10 +9,12 @@ from typing import Any
 import pytest
 
 from app.core.hashing import value_hash
+from app.core.settings import Settings
 from app.domain.enums import ContactType
 from app.domain.ports import SuppressionChecker
 from app.repositories import suppression as repo
 from app.services.compliance.checker import PostgresSuppressionChecker
+from app.services.compliance.suppression import build_suppression_checker
 from tests.unit.t8._dubles import FakeSessionFactory
 
 PEPPER = b"pimenta-secreta-de-teste-0123456789"
@@ -138,3 +140,19 @@ def test_satisfaz_o_protocolo(monkeypatch: pytest.MonkeyPatch) -> None:
     checker, _ = _make(monkeypatch, Spy())
     typed: SuppressionChecker = checker
     assert typed is checker
+
+
+async def test_fabrica_devolve_verificador_postgres_com_o_pepper_das_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(_env_file=None, suppression_pepper="pepper-das-settings-0123456789abcdef")
+    spy = Spy({value_hash(EMAIL, settings.pepper)})
+    monkeypatch.setattr(repo, "suppressed_hashes", spy)
+    factory = FakeSessionFactory()
+
+    checker = build_suppression_checker(settings, session_factory=factory)  # type: ignore[arg-type]
+
+    assert isinstance(checker, PostgresSuppressionChecker)
+    assert await checker.is_suppressed(ContactType.EMAIL, EMAIL) is True
+    assert spy.calls == [(ContactType.EMAIL, [value_hash(EMAIL, settings.pepper)])]
+    assert value_hash(EMAIL, PEPPER) != value_hash(EMAIL, settings.pepper)

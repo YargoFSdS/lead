@@ -1,4 +1,4 @@
-"""Supressão (stub da Fase 0; T8 substitui). Spec 00, §5.9."""
+"""Supressão: serviço de supressão (R23 a R25) e fábrica do verificador (spec 00, §5.9)."""
 
 import logging
 
@@ -9,9 +9,9 @@ from app.core.settings import Settings
 from app.domain.deps import Deps
 from app.domain.enums import ContactType, SuppressionReason
 from app.domain.ports import SuppressionChecker
-from app.providers.fakes import FakeSuppressionChecker
 from app.repositories import suppression as suppression_repo
 from app.repositories.types import SuppressionOutcome
+from app.services.compliance.checker import PostgresSuppressionChecker
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 def build_suppression_checker(
     settings: Settings, *, session_factory: async_sessionmaker[AsyncSession]
 ) -> SuppressionChecker:
-    return FakeSuppressionChecker()
+    return PostgresSuppressionChecker(session_factory, pepper=settings.pepper)
 
 
 class InvalidContactValue(ValueError):
