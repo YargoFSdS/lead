@@ -135,6 +135,11 @@ def _exporta(
     t8.responses = respostas
     t8.response = respostas[-1]
     t8.error = None
+    # os steps compartilhados do conftest leem o CSV daqui
+    t8.raw = t8.response.content
+    t8.csv_header, t8.csv_rows = None, []
+    if t8.response.status_code == 200:
+        t8.csv_header, t8.csv_rows = _http.parse_csv(t8.response)
 
 
 def _resp(t8: T8State) -> httpx.Response:

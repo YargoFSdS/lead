@@ -33,7 +33,7 @@ from app.repositories.models import (
     DomainRow,
     EvidenceRow,
 )
-from app.services.export.rows import Candidate, LinkInfo
+from app.services.export.rows import Candidate, LinkInfo, finish_page, pick_rows
 
 _MAX_PAGE_SIZE = 1000
 
@@ -211,4 +211,33 @@ def iter_contact_rows(
     *,
     page_size: int,
 ) -> AsyncIterator[tuple[str, ...]]:
-    raise NotImplementedError("T8: iter_contact_rows")
+    """Linhas do CSV de contatos, página a página (R12 a R17); `page_size` inválido falha já."""
+    if not 1 <= page_size <= _MAX_PAGE_SIZE:
+        raise ValueError("page_size fora do intervalo de 1 a 1000")
+    return _iter_rows(session_factory, checker, scorer, clock, filters, stats, page_size)
+
+
+async def _iter_rows(
+    session_factory: async_sessionmaker[AsyncSession],
+    checker: SuppressionChecker,
+    scorer: Callable[[ContactScoreInput], int],
+    clock: Clock,
+    filters: ContactExportFilters,
+    stats: ExportStats,
+    page_size: int,
+) -> AsyncIterator[tuple[str, ...]]:
+    after_cnpj: str | None = None
+    while True:
+        async with session_factory() as session, session.begin():
+            candidates, after_cnpj = await load_page(
+                session, filters, after_cnpj=after_cnpj, page_size=page_size
+            )
+        picked = pick_rows(candidates, stats)
+        pairs = sorted(
+            {(c.contact_type, c.value) for c in picked}, key=lambda p: (p[0].value, p[1])
+        )
+        suppressed = await checker.filter_suppressed(pairs) if pairs else set()
+        for row in finish_page(picked, suppressed, scorer, filters, clock.now(), stats):
+            yield row
+        if after_cnpj is None:
+            return
