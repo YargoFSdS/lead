@@ -26,12 +26,30 @@ async def cancel_job(deps: Deps, job_id: UUID) -> bool:
     return changed
 
 
-ALLOWED_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = {}  # provisório (T7)
+ALLOWED_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = {
+    JobStatus.QUEUED: frozenset({JobStatus.RUNNING, JobStatus.CANCELLED}),
+    JobStatus.RUNNING: frozenset(
+        {
+            JobStatus.PAUSED_BUDGET,
+            JobStatus.COMPLETED,
+            JobStatus.COMPLETED_WITH_ERRORS,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        }
+    ),
+    JobStatus.PAUSED_BUDGET: frozenset({JobStatus.CANCELLED, JobStatus.FAILED}),
+    JobStatus.COMPLETED: frozenset(),
+    JobStatus.COMPLETED_WITH_ERRORS: frozenset(),
+    JobStatus.FAILED: frozenset(),
+    JobStatus.CANCELLED: frozenset(),
+}
 
 
 def can_transition(current: JobStatus, to: JobStatus) -> bool:
-    raise NotImplementedError("T7: can_transition")
+    """Diz se `current -> to` está na tabela de R1 (spec 07)."""
+    return to in ALLOWED_TRANSITIONS[current]
 
 
 def allowed_sources(to: JobStatus) -> frozenset[JobStatus]:
-    raise NotImplementedError("T7: allowed_sources")
+    """Estados de origem válidos para entrar em `to`; é o `expected` de `set_job_status`."""
+    return frozenset(origem for origem, destinos in ALLOWED_TRANSITIONS.items() if to in destinos)
