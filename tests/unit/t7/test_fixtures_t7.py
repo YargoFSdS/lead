@@ -181,9 +181,7 @@ async def test_sessao_serial_solta_a_trava_quando_o_bloco_levanta() -> None:
 
 
 def test_stubs_de_producao_levantam_not_implemented() -> None:
-    import random
-
-    from app.worker import executor, runner, seeding
+    from app.worker import runner
 
     def chama(simbolo: str, fn: Any, *args: Any, **kw: Any) -> None:
         async def _roda() -> None:
@@ -193,17 +191,6 @@ def test_stubs_de_producao_levantam_not_implemented() -> None:
 
         with pytest.raises(NotImplementedError, match=f"^T7: {simbolo}$"):
             asyncio.run(_roda())
-
-    chama("seed_next_page", seeding.seed_next_page, None, None)
-    chama(
-        "run_item",
-        executor.run_item,
-        None,
-        {},
-        None,
-        rng=random.Random(0),
-        step_timeout_seconds=1.0,
-    )
 
     w = runner.Worker(None, {})  # type: ignore[arg-type]
     chama("Worker.start", w.start)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import hashlib
 import json
 import random
@@ -20,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import BudgetExceededError, ProviderTemporaryError
 from app.domain.deps import Deps
 from app.domain.enums import ImportKind, JobItemStatus, JobStatus, Step, StepOutcome
-from app.domain.models import JobOptions, StepResult
+from app.domain.models import JobOptions, StepContext, StepResult
 from app.repositories import companies as companies_repo
 from app.repositories import imports as imports_repo
 from app.repositories import job_items as items_repo
@@ -28,7 +30,7 @@ from app.repositories import jobs as jobs_repo
 from app.repositories.models import JobItemRow, JobRow
 from app.repositories.types import ClaimedItem, CompanyUpsert, JobCreate
 from app.worker import executor
-from app.worker.executor import OutcomePlan, plan_outcome, record_outcome
+from app.worker.executor import OutcomePlan, give_back, plan_outcome, record_outcome, run_item
 from tests.conftest import TEST_NOW, CnpjFactory
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -358,3 +360,228 @@ def test_executor_nao_le_job_nem_varre_itens() -> None:
     assert "get_job" not in text
     assert "cancel_open_items" not in text
     assert executor.record_outcome is record_outcome
+
+
+# ---------------------------------------------------------------- T7-22: run_item / give_back
+
+
+class _Handler:
+    """Handler falso: devolve `result`, levanta `error` ou fica preso até `release`."""
+
+    def __init__(
+        self,
+        *,
+        result: StepResult | None = None,
+        error: BaseException | None = None,
+        block: bool = False,
+    ) -> None:
+        self.result = result or StepResult(outcome=StepOutcome.DONE, next_step=None)
+        self.error = error
+        self.block = block
+        self.calls: list[StepContext] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def handle(self, ctx: StepContext) -> StepResult:
+        self.calls.append(ctx)
+        self.started.set()
+        if self.block:
+            await self.release.wait()
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def _run_item(
+    run: Any, deps: Deps, item: ClaimedItem, handler: _Handler | None, timeout: float = 5.0
+) -> None:
+    handlers: dict[Step, Any] = {} if handler is None else {item.step: handler}
+    run(
+        run_item(deps, handlers, item, rng=random.Random(1), step_timeout_seconds=timeout),
+    )
+
+
+def _with_attempt(
+    run: Any, db: AsyncSession, deps: Deps, item: ClaimedItem, attempt: int
+) -> ClaimedItem:
+    async def _go() -> None:
+        async with deps.session_factory() as s:
+            await s.execute(
+                update(JobItemRow).where(JobItemRow.id == item.id).values(attempt_count=attempt)
+            )
+            await s.commit()
+
+    run(_go())
+    return dataclasses.replace(item, attempt=attempt)
+
+
+def test_handler_recebe_o_contexto_do_item(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    options = JobOptions(search_enabled=True)
+    job_id, item = _setup(run, deps, cnpj_factory, options=options)
+    handler = _Handler()
+    _run_item(run, deps, item, handler)
+    (ctx,) = handler.calls
+    assert (ctx.job_item_id, ctx.attempt, ctx.job_id) == (item.id, item.attempt, job_id)
+    assert (ctx.company_id, ctx.step, ctx.options) == (item.company_id, item.step, options)
+
+
+def test_handler_done_conclui_o_item(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    _run_item(run, deps, item, _Handler())
+    (row,) = _rows(run, db_session, job_id)
+    assert row.status is JobItemStatus.DONE
+
+
+def test_sem_handler_falha_com_codigo_proprio(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    _run_item(run, deps, item, None)
+    (row,) = _rows(run, db_session, job_id)
+    assert (row.status, row.error_code) == (JobItemStatus.FAILED, "WORKER_HANDLER_NOT_REGISTERED")
+
+
+def test_tempo_da_etapa_agenda_retry_e_conta(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    _run_item(run, deps, item, _Handler(block=True), timeout=0.01)
+    (row,) = _rows(run, db_session, job_id)
+    assert (row.status, row.error_code) == (JobItemStatus.PENDING, "WORKER_STEP_TIMEOUT")
+    assert row.next_retry_at is not None
+    counters = _job(run, db_session, job_id).counters
+    assert counters["worker.timeouts"] == 1
+    assert counters["worker.retries"] == 1
+
+
+def test_tempo_da_etapa_na_terceira_tentativa_falha_sem_etapa_seguinte(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    item = _with_attempt(run, db_session, deps, item, 3)
+    _run_item(run, deps, item, _Handler(block=True), timeout=0.01)
+    (row,) = _rows(run, db_session, job_id)
+    assert (row.status, row.error_code) == (JobItemStatus.FAILED, "WORKER_STEP_TIMEOUT")
+
+
+def test_timeout_error_do_handler_nao_e_tempo_da_etapa(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    _run_item(run, deps, item, _Handler(error=TimeoutError("x")))
+    (row,) = _rows(run, db_session, job_id)
+    assert (row.status, row.error_code) == (JobItemStatus.FAILED, "UNEXPECTED")
+    assert "worker.timeouts" not in _job(run, db_session, job_id).counters
+
+
+def test_cancelled_error_do_handler_sem_cancelar_a_tarefa_e_unexpected(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    _run_item(run, deps, item, _Handler(error=asyncio.CancelledError()))
+    (row,) = _rows(run, db_session, job_id)
+    assert (row.status, row.error_code) == (JobItemStatus.FAILED, "UNEXPECTED")
+
+
+def test_excecao_com_dado_pessoal_nao_vai_para_o_log(
+    deps: Deps,
+    db_session: AsyncSession,
+    run: Any,
+    cnpj_factory: CnpjFactory,
+    log_lines: list[str],
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    _run_item(run, deps, item, _Handler(error=RuntimeError("contato@exemplo.example")))
+    (row,) = _rows(run, db_session, job_id)
+    assert (row.status, row.error_code) == (JobItemStatus.FAILED, "UNEXPECTED")
+    assert all("contato@exemplo.example" not in line for line in log_lines)
+    assert any(json.loads(x).get("exc_type") == "RuntimeError" for x in log_lines)
+
+
+def _cancel_in_flight(run: Any, deps: Deps, item: ClaimedItem, handler: _Handler) -> None:
+    async def _go() -> None:
+        task = asyncio.create_task(
+            run_item(
+                deps, {item.step: handler}, item, rng=random.Random(1), step_timeout_seconds=30
+            )
+        )
+        await handler.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run(_go())
+
+
+@pytest.mark.parametrize("attempt", [1, 3])
+def test_cancelamento_devolve_o_item_com_a_tentativa(
+    deps: Deps,
+    db_session: AsyncSession,
+    run: Any,
+    cnpj_factory: CnpjFactory,
+    log_lines: list[str],
+    attempt: int,
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory)
+    item = _with_attempt(run, db_session, deps, item, attempt)
+    _cancel_in_flight(run, deps, item, _Handler(block=True))
+    (row,) = _rows(run, db_session, job_id)
+    assert row.status is JobItemStatus.PENDING
+    assert row.attempt_count == attempt - 1
+    assert (row.locked_until, row.error_code) == (None, None)
+    assert "worker.item.released_on_shutdown" in _events(log_lines)
+
+
+def test_cancelamento_em_job_cancelado_cancela_o_item(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(run, deps, cnpj_factory, status=JobStatus.CANCELLED)
+    _cancel_in_flight(run, deps, item, _Handler(block=True))
+    (row,) = _rows(run, db_session, job_id)
+    assert row.status is JobItemStatus.CANCELLED
+
+
+def test_cancelamento_de_item_pago_em_job_pausado_estaciona(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    job_id, item = _setup(
+        run,
+        deps,
+        cnpj_factory,
+        step=Step.VALIDATE_PAID,
+        status=JobStatus.PAUSED_BUDGET,
+        options=JobOptions(email_verification_enabled=True),
+    )
+    _cancel_in_flight(run, deps, item, _Handler(block=True))
+    (row,) = _rows(run, db_session, job_id)
+    assert row.status is JobItemStatus.WAITING_BUDGET
+
+
+def test_job_cancelado_apos_a_reserva_ainda_chama_o_handler(
+    deps: Deps, db_session: AsyncSession, run: Any, cnpj_factory: CnpjFactory
+) -> None:
+    _, item = _setup(run, deps, cnpj_factory, status=JobStatus.CANCELLED)
+    handler = _Handler()
+    _run_item(run, deps, item, handler)
+    assert len(handler.calls) == 1
+
+
+def test_give_back_nao_levanta_quando_o_repositorio_falha(
+    deps: Deps,
+    run: Any,
+    cnpj_factory: CnpjFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    log_lines: list[str],
+) -> None:
+    _, item = _setup(run, deps, cnpj_factory)
+
+    async def _boom(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("falha")
+
+    monkeypatch.setattr(items_repo, "schedule_retry", _boom)
+    run(give_back(deps, item))
+    assert any(json.loads(x).get("exc_type") == "RuntimeError" for x in log_lines)

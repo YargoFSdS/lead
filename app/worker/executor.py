@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import (
     AppError,
     BudgetExceededError,
+    PermanentError,
     ProviderRateLimitedError,
     ProviderTimeoutError,
     RetryableError,
@@ -26,7 +28,7 @@ from app.domain.constants import (
 )
 from app.domain.deps import Deps
 from app.domain.enums import JobItemStatus, JobStatus, Step, StepOutcome
-from app.domain.models import StepResult
+from app.domain.models import StepContext, StepResult
 from app.domain.pipeline import resolve_next_step
 from app.domain.ports import StepHandler
 from app.repositories import job_items, jobs
@@ -275,6 +277,43 @@ async def _pause_for_budget(session: AsyncSession, item: ClaimedItem, now: datet
     return paused_now
 
 
+async def give_back(deps: Deps, item: ClaimedItem) -> None:
+    """Devolve o item cancelado pelo desligamento, com a tentativa reembolsada (R22, D7-1).
+
+    Nunca levanta: se falhar, a posse vence e o item volta pela expiração (R5).
+    """
+    try:
+        async with deps.session_factory() as session:
+            kept = await job_items.schedule_retry(
+                session,
+                item,
+                next_retry_at=None,
+                error_code=None,
+                now=deps.clock.now(),
+                refund_attempt=True,
+            )
+            if not kept:
+                await jobs.increment_counters(session, item.job_id, {COUNTER_LEASE_LOST: 1})
+            await session.commit()
+    except Exception as error:
+        logger.error("worker.give_back_failed", extra=_log_fields(item), exc_info=error)
+        return
+    if kept:
+        logger.info("worker.item.released_on_shutdown", extra=_log_fields(item))
+    else:
+        logger.warning("worker.item.lease_lost", extra=_log_fields(item))
+
+
+async def _give_back_shielded(deps: Deps, item: ClaimedItem) -> None:
+    """Espera a devolução terminar mesmo que o `await` seja cancelado de novo."""
+    task = asyncio.ensure_future(give_back(deps, item))
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+
+
 async def run_item(
     deps: Deps,
     handlers: Mapping[Step, StepHandler],
@@ -283,4 +322,40 @@ async def run_item(
     rng: random.Random,
     step_timeout_seconds: float,
 ) -> None:
-    raise NotImplementedError("T7: run_item")
+    """Executa o handler da etapa sob o tempo máximo e grava o desfecho (R5, R10, R22)."""
+    started = deps.clock.monotonic()
+    handler = handlers.get(item.step)
+    outcome: StepResult | BaseException
+    if handler is None:
+        outcome = PermanentError("sem handler", error_code=CODE_HANDLER_NOT_REGISTERED)
+    else:
+        ctx = StepContext(
+            job_id=item.job_id,
+            job_item_id=item.id,
+            company_id=item.company_id,
+            step=item.step,
+            options=item.options,
+            attempt=item.attempt,
+        )
+        try:
+            async with asyncio.timeout(step_timeout_seconds) as deadline:
+                outcome = await handler.handle(ctx)
+        except TimeoutError as error:
+            outcome = StepTimeoutError("tempo máximo da etapa") if deadline.expired() else error
+        except asyncio.CancelledError as cancelled:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                await _give_back_shielded(deps, item)
+                raise
+            outcome = cancelled
+        except Exception as error:
+            outcome = error
+    if isinstance(outcome, BaseException):
+        logger.warning(
+            "worker.handler_error",
+            extra=_log_fields(item, exc_type=type(outcome).__name__),
+            exc_info=outcome,
+        )
+    plan = plan_outcome(item, outcome, rng=rng)
+    duration_ms = int((deps.clock.monotonic() - started) * 1000)
+    await record_outcome(deps, item, plan, duration_ms=duration_ms)
