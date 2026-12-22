@@ -638,6 +638,50 @@ def test_limite_de_requisicoes_libera_reserva_grava_erro_e_adia(
     assert cenario.linha(EMAIL_B).status == EmailCheckStatus.NOT_CHECKED
 
 
+def test_adia_o_provedor_mesmo_se_a_gravacao_do_erro_falhar(
+    cenario: _Cenario,
+    verificador: ScriptedEmailVerifier,
+    fakes: Fakes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.fail(
+        None,
+        ProviderRateLimitedError(
+            "limite", error_code="EMAIL_VERIFIER_RATE_LIMIT", retry_after_seconds=30
+        ),
+    )
+
+    async def _falha(*_: Any, **__: Any) -> None:
+        raise RuntimeError("gravacao indisponivel")
+
+    monkeypatch.setattr(paid_module, "_grava_erro_temporario", _falha)
+
+    with pytest.raises(RuntimeError):
+        cenario.roda()
+
+    assert fakes.rate_limits.deferred == [("fake", 30)]
+
+
+def test_log_final_t6_paid_done_no_done_e_no_skipped(
+    cenario: _Cenario, verificador: ScriptedEmailVerifier, log_lines: list[str]
+) -> None:
+    cenario.pronto(EMAIL_A)
+    verificador.respond(None, EmailCheckStatus.DELIVERABLE, units=1)
+
+    resultado = cenario.roda()
+    assert resultado.outcome == StepOutcome.DONE
+    cenario.roda()  # nada elegivel: SKIPPED
+
+    finais = [r for r in (json.loads(x) for x in log_lines) if r.get("event") == "t6.paid.done"]
+    assert len(finais) == 2
+    assert finais[0]["job_id"] == str(cenario.job_id)
+    assert finais[0]["company_id"] == str(cenario.company_id)
+    assert finais[0]["counters"] == {"email.status.deliverable": 1}
+    assert finais[1]["counters"] == {}
+    assert EMAIL_A not in "\n".join(log_lines)
+
+
 def test_timeout_repropaga_a_classe_e_nao_adia_sem_retry_after(
     cenario: _Cenario, verificador: ScriptedEmailVerifier, fakes: Fakes
 ) -> None:

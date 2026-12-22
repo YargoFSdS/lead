@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -26,7 +29,11 @@ from app.domain.models import EmailVerificationResult
 _log = get_logger(__name__)
 _CHECKED_AT_PADRAO = datetime(2000, 1, 1, tzinfo=UTC)
 _FOLGA_CLIENTE_SEGUNDOS = 5.0
-_RESULT_MAX_LOG = 40
+_RESULT_LOG = re.compile(r"[a-z_]{1,32}")
+_CORPO_MAXIMO_BYTES = 64 * 1024
+_RETRY_AFTER_MAXIMO_SEGUNDOS = 3600
+_RETRY_AFTER_MAXIMO_DIGITOS = 6
+_HOSTS_DE_TESTE = ("localhost", "127.0.0.1")
 
 # result (minúsculas) -> (status, unidades cobradas, reason). Spec 06 §5.6.
 _MAPA: dict[str, tuple[EmailCheckStatus, int, str | None]] = {
@@ -40,8 +47,8 @@ _MAPA: dict[str, tuple[EmailCheckStatus, int, str | None]] = {
 _NAO_MAPEADO = (EmailCheckStatus.UNKNOWN, 1, "unmapped_result")
 
 
-def _checked_at(response: httpx.Response) -> datetime:
-    cabecalho = response.headers.get("Date")
+def _checked_at(headers: httpx.Headers) -> datetime:
+    cabecalho = headers.get("Date")
     if cabecalho is None:
         return _CHECKED_AT_PADRAO
     try:
@@ -59,7 +66,8 @@ class _FiltroSegredos(logging.Filter):
     O httpx grava em INFO `HTTP Request: GET <url completa>`, e a chave e o e-mail vão na query
     string. O logger `httpx` é global, então o filtro só atinge registros que contenham um
     segredo registrado por um adaptador (a chave ou o host dele); o resto passa intacto.
-    Independe de `configure_logging` (que está em `app/core`, congelado).
+    Independe de `configure_logging` (que está em `app/core`, congelado). Filtros de logger só
+    valem para registros emitidos nele mesmo, por isso os filhos do httpcore são listados.
     """
 
     def __init__(self) -> None:
@@ -80,9 +88,19 @@ class _FiltroSegredos(logging.Filter):
 _FILTRO = _FiltroSegredos()
 
 
+_LOGGERS_PROTEGIDOS = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+)
+
+
 def _proteger_logs(api_key: str, base_url: str) -> None:
     _FILTRO.registrar(api_key, urlsplit(base_url).hostname or "")
-    for nome in ("httpx", "httpcore"):
+    for nome in _LOGGERS_PROTEGIDOS:
         alvo = logging.getLogger(nome)
         if _FILTRO not in alvo.filters:
             alvo.addFilter(_FILTRO)
@@ -106,11 +124,34 @@ def _resposta_invalida() -> ProviderTemporaryError:
 
 def _retry_after(response: httpx.Response) -> int | None:
     valor = response.headers.get("Retry-After", "").strip()
-    return int(valor) if valor.isascii() and valor.isdecimal() else None
+    if not (valor.isascii() and valor.isdecimal()) or len(valor) > _RETRY_AFTER_MAXIMO_DIGITOS:
+        return None
+    return min(int(valor), _RETRY_AFTER_MAXIMO_SEGUNDOS)
+
+
+class _CorpoGrande(Exception):
+    """Corpo acima do teto; usada só dentro do módulo, nunca chega ao chamador."""
+
+
+def _base_url_valida(base_url: str) -> bool:
+    partes = urlsplit(base_url)
+    if partes.scheme == "https":
+        return True
+    host = partes.hostname or ""
+    return partes.scheme == "http" and (host in _HOSTS_DE_TESTE or host.endswith(".example"))
 
 
 def _erro_de_status(response: httpx.Response) -> Exception:
     """Traduz HTTP != 200 (spec 06, R18). Mensagens fixas: nunca URL, corpo nem `str(exc)`."""
+    erro = _traduz_status(response)
+    _log.warning(
+        "t6.verifier.failure",
+        extra={"error_code": getattr(erro, "code", ""), "http_status": response.status_code},
+    )
+    return erro
+
+
+def _traduz_status(response: httpx.Response) -> Exception:
     status = response.status_code
     if status == 429:
         return ProviderRateLimitedError(
@@ -146,34 +187,56 @@ class MillionVerifierEmailVerifier:
     ) -> None:
         if not _TIMEOUT_MINIMO_SEGUNDOS <= timeout_seconds <= _TIMEOUT_MAXIMO_SEGUNDOS:
             raise ValueError("timeout_seconds deve estar entre 2 e 60")
+        if not _base_url_valida(base_url):
+            raise ValueError("base_url deve usar https")
         self._api_key = api_key
         self._client = client
         self._timeout_seconds = timeout_seconds
         self._base_url = base_url
         _proteger_logs(api_key, base_url)
 
+    async def _buscar(self, email: str) -> tuple[httpx.Response, bytes]:
+        async with self._client.stream(
+            "GET",
+            f"{self._base_url}/api/v3",
+            params={"api": self._api_key, "email": email, "timeout": int(self._timeout_seconds)},
+            headers={"Accept-Encoding": "identity"},
+            timeout=self._timeout_seconds + _FOLGA_CLIENTE_SEGUNDOS,
+            follow_redirects=False,
+        ) as response:
+            if response.status_code != 200:
+                return response, b""
+            partes: list[bytes] = []
+            total = 0
+            async for pedaco in response.aiter_raw():
+                total += len(pedaco)
+                if total > _CORPO_MAXIMO_BYTES:
+                    raise _CorpoGrande
+                partes.append(pedaco)
+            return response, b"".join(partes)
+
     async def verify(self, email: str) -> EmailVerificationResult:
+        # A falha é levantada fora do `except` para que `__context__` fique limpo: a exceção
+        # original pode carregar a URL com a chave e o e-mail.
+        falha: Exception | None = None
         try:
-            response = await self._client.get(
-                f"{self._base_url}/api/v3",
-                params={
-                    "api": self._api_key,
-                    "email": email,
-                    "timeout": int(self._timeout_seconds),
-                },
-                timeout=self._timeout_seconds + _FOLGA_CLIENTE_SEGUNDOS,
-            )
-        except httpx.TimeoutException:
-            raise ProviderTimeoutError(
+            async with asyncio.timeout(self._timeout_seconds + _FOLGA_CLIENTE_SEGUNDOS):
+                response, bruto = await self._buscar(email)
+        except (httpx.TimeoutException, TimeoutError):
+            falha = ProviderTimeoutError(
                 "tempo esgotado no verificador de e-mail", error_code="EMAIL_VERIFIER_TIMEOUT"
-            ) from None
-        except httpx.TransportError:
-            raise _indisponivel() from None
+            )
+        except (_CorpoGrande, httpx.DecodingError):
+            falha = _resposta_invalida()
+        except httpx.HTTPError:
+            falha = _indisponivel()
+        if falha is not None:
+            raise falha
         if response.status_code != 200:
             raise _erro_de_status(response)
         try:
-            corpo: Any = response.json()
-        except ValueError:
+            corpo: Any = json.loads(bruto)
+        except (ValueError, RecursionError):
             raise _resposta_invalida() from None
         if not isinstance(corpo, dict):
             raise _resposta_invalida()
@@ -187,13 +250,14 @@ class MillionVerifierEmailVerifier:
         mapeado = _MAPA.get(result)
         if mapeado is None:
             mapeado = _NAO_MAPEADO
-            _log.warning("t6.verifier.unmapped_result", extra={"result": result[:_RESULT_MAX_LOG]})
+            visivel = result if _RESULT_LOG.fullmatch(result) else "nonconforming"
+            _log.warning("t6.verifier.unmapped_result", extra={"result": visivel})
         status, unidades, motivo = mapeado
         report_usage(units=unidades, metadata={"http_status": 200})
         return EmailVerificationResult(
             email=email,
             status=status,
             provider=self.name,
-            checked_at=_checked_at(response),
+            checked_at=_checked_at(response.headers),
             metadata_minimized={} if motivo is None else {"reason": motivo},
         )

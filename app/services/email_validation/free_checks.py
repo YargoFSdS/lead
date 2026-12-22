@@ -151,7 +151,7 @@ async def resolve_domain_mx(deps: Deps, ascii_domain: str, memo: dict[str, MxSta
         return MxStatus.NO_MX
 
     async with deps.rate_limits.exclusive(f"dns:{domain_id}"):
-        async with deps.session_factory() as session:
+        async with deps.session_factory() as session, session.begin():
             reread = await get_domain_by_fqdn(session, ascii_domain)
         if reread is not None and is_mx_state_usable(
             reread.mx_status, reread.checked_at, now, ttl_days

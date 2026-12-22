@@ -95,9 +95,10 @@ async def verify_value(deps: Deps, ctx: StepContext, value: ContactValue, run: P
         except AppError as e:
             # R17: a reserva já foi liberada ao sair do bloco; só erros retentáveis viram linha.
             if e.retryable and not isinstance(e, BudgetExceededError):
-                await _grava_erro_temporario(deps, ctx, value, run, e.code)
+                # O adiamento vem antes da gravação: se ela falhar, o provedor continua adiado.
                 if e.retry_after_seconds is not None:
                     deps.rate_limits.defer_provider(name, e.retry_after_seconds)
+                await _grava_erro_temporario(deps, ctx, value, run, e.code)
             raise
 
         if result.status == EmailCheckStatus.CATCH_ALL and domain is not None:

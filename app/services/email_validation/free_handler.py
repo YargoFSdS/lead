@@ -75,7 +75,7 @@ class ValidateFreeHandler:
     async def handle(self, ctx: StepContext) -> StepResult:
         deps = self._deps
         now = deps.clock.now()
-        async with deps.session_factory() as session:
+        async with deps.session_factory() as session, session.begin():
             contacts = await list_contacts_for_validation(session, ctx.company_id)
             values = collect_values(contacts, deps.settings.pepper)
             checks = await get_contact_checks(session, [(v.type, v.value_hash) for v in values])
