@@ -1,7 +1,8 @@
 """Modelos Pydantic da API (spec 08, §5.2).
 
-Nesta etapa: a base dos modelos, dinheiro (`Money`, `UsdAmount`) e os blocos de jobs
-(3 criação e estimativa, 4 progresso, 5 cancelamento).
+Nesta etapa: a base dos modelos, dinheiro (`Money`, `UsdAmount`), os blocos de jobs
+(3 criação e estimativa, 4 progresso, 5 cancelamento) e, em T8-17, saúde (1), importação (2),
+exportação (6) e supressão (7).
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -19,10 +21,21 @@ from pydantic import (
     Field,
     PlainSerializer,
     StrictBool,
+    model_validator,
 )
 from pydantic_core import PydanticCustomError
 
-from app.domain.enums import JobItemStatus, JobStatus, Step
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    Department,
+    ImportKind,
+    ImportStatus,
+    JobItemStatus,
+    JobStatus,
+    Step,
+    SuppressionReason,
+)
 
 _MONEY_TEXT = re.compile(r"[0-9]{1,7}(\.[0-9]{1,2})?")
 _CENT = Decimal("0.01")
@@ -139,3 +152,80 @@ class JobStatusResponse(ApiModel):
 class JobCancelResponse(ApiModel):
     job_id: UUID
     status: Literal[JobStatus.CANCELLED]
+
+
+# ---------- 1. health ----------
+class HealthResponse(ApiModel):
+    status: Literal["ok", "degraded"]
+    database: Literal["ok", "error"]
+
+
+# ---------- 2. imports ----------
+class RejectedRowOut(ApiModel):
+    line: int  # 0 = erro do arquivo inteiro
+    reason: str  # código fixo da T1; nunca dado da linha
+
+
+class ImportResponse(ApiModel):
+    import_id: UUID
+    kind: ImportKind
+    status: ImportStatus
+    filename: str
+    sha256: str
+    row_count: int
+    accepted_count: int
+    rejected_count: int
+    already_imported: bool
+    rejected_report: list[RejectedRowOut] = Field(max_length=1000)
+    rejected_report_truncated: bool
+    created_at: datetime
+
+
+# ---------- 6. exports ----------
+class ExportKind(StrEnum):
+    CONTACTS = "CONTACTS"
+    REVIEW_QUEUE = "REVIEW_QUEUE"
+
+
+class ExportRequest(ApiModel):
+    kind: ExportKind
+    import_id: UUID | None = None
+    types: Annotated[list[ContactType], Field(min_length=1)] | None = None
+    departments: Annotated[list[Department], Field(min_length=1)] | None = None
+    min_score: Annotated[int, Field(strict=True, ge=0, le=100)] = 0
+    include_invalid: StrictBool = False
+    origins: Annotated[list[ContactOrigin], Field(min_length=1)] | None = None
+    include_personal: StrictBool = True
+
+    @model_validator(mode="after")
+    def _filtros_so_valem_para_contatos(self) -> ExportRequest:
+        if self.kind is not ExportKind.REVIEW_QUEUE:
+            return self
+        filtros_usados = (
+            self.types is not None
+            or self.departments is not None
+            or self.min_score != 0
+            or self.include_invalid
+            or self.origins is not None
+            or self.include_personal is not True
+        )
+        if filtros_usados:
+            raise ValueError("filtros só valem para CONTACTS")
+        return self
+
+
+# ---------- 7. supressão ----------
+class SuppressionRequest(ApiModel):
+    type: ContactType
+    value: Annotated[str, Field(min_length=3, max_length=320)]
+    reason: SuppressionReason
+
+
+class SuppressionResponse(ApiModel):
+    type: ContactType
+    status: Literal["SUPPRESSED"]
+    already_suppressed: bool
+    deleted_contacts: int
+    deleted_checks: int
+    deleted_evidence: int
+    redacted_evidence: int

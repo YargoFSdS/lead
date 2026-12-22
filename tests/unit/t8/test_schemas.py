@@ -16,7 +16,15 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from app.api import schemas
-from app.domain.enums import JobItemStatus, JobStatus, Step
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    ImportKind,
+    ImportStatus,
+    JobItemStatus,
+    JobStatus,
+    Step,
+)
 
 MENSAGEM_DINHEIRO = "Valor monetário inválido"
 
@@ -309,3 +317,224 @@ def test_ids_de_resposta_sao_uuid() -> None:
 
     assert isinstance(resposta.job_id, UUID)
     assert resposta.job_id == identificador
+
+
+# ---------- HealthResponse (spec 08 §5.2 bloco 1) ----------
+
+
+def test_health_response_serializa_somente_os_dois_campos_fixos() -> None:
+    resposta = schemas.HealthResponse(status="ok", database="ok")
+
+    assert resposta.model_dump() == {"status": "ok", "database": "ok"}
+
+
+def test_health_response_degradado_com_banco_fora() -> None:
+    resposta = schemas.HealthResponse(status="degraded", database="error")
+
+    assert resposta.model_dump() == {"status": "degraded", "database": "error"}
+
+
+def test_health_response_recusa_banco_fora_do_conjunto() -> None:
+    with pytest.raises(ValidationError):
+        schemas.HealthResponse(status="ok", database="down")
+
+
+# ---------- ImportResponse e RejectedRowOut (spec 08 §5.2 bloco 2) ----------
+
+
+def _linha_importacao(**extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "import_id": uuid4(),
+        "kind": ImportKind.COMPANIES,
+        "status": ImportStatus.COMPLETED,
+        "filename": "clientes.csv",
+        "sha256": "a" * 64,
+        "row_count": 10,
+        "accepted_count": 9,
+        "rejected_count": 1,
+        "already_imported": False,
+        "rejected_report": [],
+        "rejected_report_truncated": False,
+        "created_at": datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+    }
+    base.update(extra)
+    return base
+
+
+def test_import_response_aceita_mil_itens_no_relatorio_de_rejeitados() -> None:
+    relatorio = [{"line": i, "reason": "CNPJ_FORMAT"} for i in range(1, 1001)]
+
+    resposta = schemas.ImportResponse(**_linha_importacao(rejected_report=relatorio))
+
+    assert len(resposta.rejected_report) == 1000
+
+
+def test_import_response_recusa_mais_de_mil_itens_no_relatorio_de_rejeitados() -> None:
+    relatorio = [{"line": i, "reason": "CNPJ_FORMAT"} for i in range(1, 1002)]
+
+    with pytest.raises(ValidationError):
+        schemas.ImportResponse(**_linha_importacao(rejected_report=relatorio))
+
+
+def test_rejected_row_out_recusa_campo_extra_com_conteudo_da_linha() -> None:
+    with pytest.raises(ValidationError):
+        schemas.RejectedRowOut(line=2, reason="CNPJ_FORMAT", conteudo="12345")
+
+
+# ---------- ExportRequest (spec 08 §5.2 bloco 6, ADR-0005, D5) ----------
+
+
+def _exportacao(**extra: Any) -> dict[str, Any]:
+    return {"kind": "CONTACTS", **extra}
+
+
+def test_export_contacts_padroes_sao_os_da_spec() -> None:
+    pedido = schemas.ExportRequest(kind="CONTACTS")
+
+    assert pedido.types is None
+    assert pedido.departments is None
+    assert pedido.min_score == 0
+    assert pedido.include_invalid is False
+    assert pedido.origins is None
+    assert pedido.include_personal is True
+
+
+def test_export_request_sem_kind_e_recusado() -> None:
+    with pytest.raises(ValidationError):
+        schemas.ExportRequest(**{})
+
+
+def test_export_request_kind_fora_do_enum_e_recusado() -> None:
+    with pytest.raises(ValidationError):
+        schemas.ExportRequest(kind="EVERYTHING")
+
+
+@pytest.mark.parametrize("valor", [101, -1, True], ids=repr)
+def test_export_min_score_recusa_fora_da_faixa_e_booleano(valor: object) -> None:
+    with pytest.raises(ValidationError):
+        schemas.ExportRequest(**_exportacao(min_score=valor))
+
+
+@pytest.mark.parametrize(
+    "filtro",
+    [
+        {"departments": ["MARKETING"]},
+        {"departments": []},
+        {"types": []},
+        {"origins": ["RECEITA"]},
+        {"origins": []},
+        {"include_personal": "nao"},
+        {"include_personal": 0},
+    ],
+    ids=repr,
+)
+def test_export_contacts_recusa_filtro_invalido(filtro: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        schemas.ExportRequest(**_exportacao(**filtro))
+
+
+def test_export_contacts_aceita_origens_site_e_registry() -> None:
+    pedido = schemas.ExportRequest(**_exportacao(origins=["SITE", "REGISTRY"]))
+
+    assert pedido.origins == [ContactOrigin.SITE, ContactOrigin.REGISTRY]
+
+
+@pytest.mark.parametrize(
+    "filtro",
+    [
+        {"types": ["EMAIL"]},
+        {"departments": ["FINANCE"]},
+        {"min_score": 50},
+        {"include_invalid": True},
+        {"origins": ["SITE"]},
+        {"include_personal": False},
+    ],
+    ids=repr,
+)
+def test_export_review_queue_recusa_qualquer_filtro_de_contatos(filtro: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        schemas.ExportRequest(kind="REVIEW_QUEUE", **filtro)
+
+
+def test_export_review_queue_aceita_import_id() -> None:
+    identificador = uuid4()
+
+    pedido = schemas.ExportRequest(kind="REVIEW_QUEUE", import_id=identificador)
+
+    assert pedido.import_id == identificador
+
+
+# ---------- SuppressionRequest e SuppressionResponse (spec 08 §5.2 bloco 7) ----------
+
+
+def _supressao(**extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "type": "EMAIL",
+        "value": "pessoa@empresa.example",
+        "reason": "OPPOSITION",
+    }
+    base.update(extra)
+    return base
+
+
+@pytest.mark.parametrize("tamanho", [3, 320])
+def test_supressao_aceita_valor_nos_limites_de_tamanho(tamanho: int) -> None:
+    pedido = schemas.SuppressionRequest(**_supressao(value="a" * tamanho))
+
+    assert len(pedido.value) == tamanho
+
+
+@pytest.mark.parametrize("tamanho", [2, 321])
+def test_supressao_recusa_valor_fora_dos_limites_de_tamanho(tamanho: int) -> None:
+    with pytest.raises(ValidationError):
+        schemas.SuppressionRequest(**_supressao(value="a" * tamanho))
+
+
+def test_supressao_recusa_motivo_fora_do_enum() -> None:
+    with pytest.raises(ValidationError):
+        schemas.SuppressionRequest(**_supressao(reason="MOTIVO_INEXISTENTE"))
+
+
+def test_supressao_recusa_tipo_cnpj() -> None:
+    with pytest.raises(ValidationError):
+        schemas.SuppressionRequest(**_supressao(type="CNPJ"))
+
+
+def test_supressao_recusa_campo_extra() -> None:
+    with pytest.raises(ValidationError):
+        schemas.SuppressionRequest(**_supressao(campo_inventado=1))
+
+
+def test_supressao_response_serializa_contagens_e_status_fixo() -> None:
+    resposta = schemas.SuppressionResponse(
+        type=ContactType.PHONE,
+        status="SUPPRESSED",
+        already_suppressed=False,
+        deleted_contacts=2,
+        deleted_checks=1,
+        deleted_evidence=0,
+        redacted_evidence=3,
+    )
+
+    assert json.loads(resposta.model_dump_json()) == {
+        "type": "PHONE",
+        "status": "SUPPRESSED",
+        "already_suppressed": False,
+        "deleted_contacts": 2,
+        "deleted_checks": 1,
+        "deleted_evidence": 0,
+        "redacted_evidence": 3,
+    }
+
+
+def test_supressao_response_recusa_status_diferente_de_suppressed() -> None:
+    with pytest.raises(ValidationError):
+        schemas.SuppressionResponse(
+            type=ContactType.EMAIL,
+            status="DELETED",
+            already_suppressed=False,
+            deleted_contacts=0,
+            deleted_checks=0,
+            deleted_evidence=0,
+            redacted_evidence=0,
+        )
