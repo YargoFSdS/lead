@@ -76,10 +76,11 @@ def _cria(
     corpo: dict[str, Any],
 ) -> None:
     """POST /jobs com a chave de idempotência (marcador) e acumula a resposta em `responses`."""
-    cabecalhos: dict[str, str] = {}
+    cabecalhos: dict[str, Any] = {}
     valor_chave = _http.marcador(chave)
     if valor_chave is not None:
-        cabecalhos[_CABECALHO_IDEMPOTENCIA] = valor_chave
+        # bytes UTF-8: o httpx recusa texto não ASCII em cabeçalho (cenário "chave com espaço")
+        cabecalhos[_CABECALHO_IDEMPOTENCIA] = valor_chave.encode()
     t8.names["job:chave"] = chave
     t8.names["job:corpo"] = corpo
     _envia(
