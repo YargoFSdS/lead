@@ -7,6 +7,7 @@ import asyncio
 from fastapi import APIRouter, Response
 from sqlalchemy import text
 
+from app.api.services import ApiServices
 from app.core.logging import get_logger
 from app.domain.deps import Deps
 
@@ -33,3 +34,7 @@ def build_router(deps: Deps) -> APIRouter:
         return {"status": "ok", "database": "ok"}
 
     return router
+
+
+def build_router_with(deps: Deps, services: ApiServices) -> APIRouter:
+    raise NotImplementedError("T8: build_router_with")
