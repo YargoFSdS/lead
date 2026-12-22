@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import app.services.contact_extraction.obfuscation as obf
 from app.services.contact_extraction.obfuscation import (
     ZW_CHARS,
+    MarkupHit,
+    count_unrecoverable,
     decode_cfemail,
     entity_encoded_emails,
+    find_cf_markup,
     find_obfuscated,
     strip_invisible,
 )
+from app.services.contact_extraction.text import parse
 
 VENDAS = "2056454e44415360454d50524553410e4558414d504c45"
 COMPRAS = "20434f4d5052415360454d50524553410e4558414d504c45"
@@ -191,3 +196,156 @@ def test_fixture_protecoes_tem_vetores() -> None:
     html = Path("tests/fixtures/t4/ofuscacao/protecoes.html").read_text(encoding="utf-8")
     assert VENDAS in html
     assert COMPRAS in html
+
+
+def cf(html: str) -> list[tuple[str, str | None]]:
+    return [(h.code, h.decoded) for h in find_cf_markup(parse(html))]
+
+
+def test_d5_valido() -> None:
+    assert cf(f'<span data-cfemail="{VENDAS}">[x]</span>') == [("D5", "vendas@empresa.example")]
+
+
+def test_d5_invalidos_e_nao_email() -> None:
+    html = '<a data-cfemail="zz">1</a><b data-cfemail="20">2</b><i data-cfemail="204f49">3</i>'
+    assert cf(html) == [("D5", None), ("D5", None), ("D5", "oi")]
+
+
+def test_markup_hit_guarda_o_no() -> None:
+    hit = find_cf_markup(parse(f'<p data-cfemail="{VENDAS}">x</p>'))[0]
+    assert isinstance(hit, MarkupHit)
+    assert hit.node.tag == "p"
+
+
+def test_d6_com_fragmento() -> None:
+    html = f'<a href="/cdn-cgi/l/email-protection#{COMPRAS}">c</a>'
+    assert cf(html) == [("D6", "compras@empresa.example")]
+
+
+def test_d6_fragmento_invalido() -> None:
+    assert cf('<a href="/cdn-cgi/l/email-protection#zz">c</a>') == [("D6", None)]
+
+
+@pytest.mark.parametrize("href", ["/cdn-cgi/l/email-protection", "/cdn-cgi/l/email-protection#"])
+def test_d6_sem_fragmento_sem_descendente(href: str) -> None:
+    assert cf(f'<a href="{href}">c</a>') == [("D6", None)]
+
+
+def test_d6_sem_fragmento_com_descendente_d5() -> None:
+    html = f'<a href="/cdn-cgi/l/email-protection"><span data-cfemail="{VENDAS}">x</span></a>'
+    assert cf(html) == [("D5", "vendas@empresa.example")]
+
+
+def test_d6_sem_fragmento_descendente_d5_oculto_nao_vale() -> None:
+    html = (
+        f'<a href="/cdn-cgi/l/email-protection"><span hidden data-cfemail="{VENDAS}">x</span></a>'
+    )
+    assert cf(html) == [("D6", None)]
+
+
+def test_d6_e_d5_descendente_sao_duas_ocorrencias() -> None:
+    html = (
+        f'<a href="/cdn-cgi/l/email-protection#{VENDAS}"><span data-cfemail="{VENDAS}">x</span></a>'
+    )
+    assert cf(html) == [("D6", "vendas@empresa.example"), ("D5", "vendas@empresa.example")]
+
+
+def test_link_comum_nao_e_d6() -> None:
+    assert cf('<a href="/contato#abc">c</a><a>sem href</a>') == []
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        f'<div hidden><span data-cfemail="{VENDAS}">x</span></div>',
+        f'<p style="display:none"><a href="/cdn-cgi/l/email-protection#{VENDAS}">x</a></p>',
+        f'<p aria-hidden="true"><b data-cfemail="{VENDAS}">x</b></p>',
+        f'<script><a data-cfemail="{VENDAS}"></a></script>',
+    ],
+)
+def test_cf_em_oculto_nao_conta(html: str) -> None:
+    assert cf(html) == []
+
+
+def test_n1_positivo_e_negativo() -> None:
+    n1 = '<span style="unicode-bidi:bidi-override;direction:rtl">elpmaxe.aserpme@cas</span>'
+    assert count_unrecoverable(parse(n1)) == 1
+    sem_arroba = '<span style="unicode-bidi:bidi-override;direction:rtl">texto</span>'
+    assert count_unrecoverable(parse(sem_arroba)) == 0
+    so_rtl = '<span style="direction:rtl">a@b</span>'
+    assert count_unrecoverable(parse(so_rtl)) == 0
+    sem_style = "<span>a@b.com</span>"
+    assert count_unrecoverable(parse(sem_style)) == 0
+    sem_rtl = '<span style="unicode-bidi:embed;direction:ltr">a@b</span>'
+    assert count_unrecoverable(parse(sem_rtl)) == 0
+
+
+def test_n1_aninhado_conta_uma_vez() -> None:
+    st = 'style="unicode-bidi:bidi-override;direction:rtl"'
+    assert count_unrecoverable(parse(f"<div {st}><span {st}>a@b</span></div>")) == 1
+
+
+def test_n1_texto_do_descendente_vale() -> None:
+    st = 'style="unicode-bidi:bidi-override;direction:rtl"'
+    assert count_unrecoverable(parse(f"<div {st}><b>a@b</b></div>")) == 1
+
+
+def test_n2_positivo_e_negativo() -> None:
+    js = "<a href=\"javascript:location='mai'+'lto:x'+'@'+'e.example'\">f</a>"
+    assert count_unrecoverable(parse(js)) == 1
+    assert count_unrecoverable(parse('<a href="JavaScript:void(0)">f</a>')) == 0
+    assert count_unrecoverable(parse("<a href=\"javascript:go('mailto')\">f</a>")) == 1
+    assert count_unrecoverable(parse('<a href="mailto:a@b.com">f</a>')) == 0
+    assert count_unrecoverable(parse('<a href="/x" onclick="location=\'mailto:a\'">f</a>')) == 1
+    assert count_unrecoverable(parse('<button onclick="x@y">f</button>')) == 1
+    assert count_unrecoverable(parse('<button onclick="go()">f</button>')) == 0
+    assert count_unrecoverable(parse('<div onclick="MAILTO">f</div>')) == 1
+
+
+def test_n_em_oculto_nao_conta() -> None:
+    html = (
+        '<div hidden><a href="javascript:a@b">f</a>'
+        '<span style="unicode-bidi:bidi-override;direction:rtl">a@b</span></div>'
+    )
+    assert count_unrecoverable(parse(html)) == 0
+
+
+def test_fixture_protecoes_deteccao() -> None:
+    tree = parse(Path("tests/fixtures/t4/ofuscacao/protecoes.html").read_text(encoding="utf-8"))
+    assert [(h.code, h.decoded) for h in find_cf_markup(tree)] == [
+        ("D5", "vendas@empresa.example"),
+        ("D6", "compras@empresa.example"),
+    ]
+    assert count_unrecoverable(tree) == 2
+
+
+def test_markup_em_arvore_profunda_e_linear() -> None:
+    html = (
+        "<div>" * 5000 + f'<a data-cfemail="{VENDAS}">x</a>' + 'x@y<b style="direction:rtl">' * 2000
+    )
+    t0 = time.perf_counter()
+    tree = parse(html)
+    find_cf_markup(tree)
+    count_unrecoverable(tree)
+    assert time.perf_counter() - t0 < 3.0
+
+
+def test_arvore_vazia() -> None:
+    tree = parse("")
+    assert find_cf_markup(tree) == []
+    assert count_unrecoverable(tree) == 0
+
+
+def test_padrao_sobreposto_nao_gera_segundo_candidato() -> None:
+    achados = find_obfuscated("x [at] y.com at z dot org")
+    assert [(m.code, m.candidate) for m in achados] == [("D1", "x@y.com")]
+
+
+def test_entity_candidato_rejeitado_por_normalize() -> None:
+    assert entity_encoded_emails("a&#64;b.123") == frozenset()
+
+
+def test_arvore_sem_raiz() -> None:
+    sem_raiz = SimpleNamespace(root=None)
+    assert find_cf_markup(sem_raiz) == []  # type: ignore[arg-type]
+    assert count_unrecoverable(sem_raiz) == 0  # type: ignore[arg-type]

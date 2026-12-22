@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from app.core.normalize import normalize_email
+from app.services.contact_extraction.text import _children, _hidden_here
 
 # R25: ZW = [\u200B\u200C\u200D\u2060\uFEFF\u00AD]
 ZW_CHARS: Final[str] = "\u200b\u200c\u200d\u2060\ufeff\u00ad"
@@ -33,6 +35,7 @@ class MarkupHit:
     decoded: str | None  # None = não decodificou
 
 
+_CF_LINK: Final = "/cdn-cgi/l/email-protection"
 _CF_HEX: Final = re.compile(r"[0-9A-Fa-f]{4,512}")
 
 # Blocos de R25. Sem aninhamento ambíguo: o tempo é linear no tamanho do texto.
@@ -131,9 +134,85 @@ def entity_encoded_emails(html: str) -> frozenset[str]:
     return frozenset(values)
 
 
+def _walk_visible(root: LexborNode | None) -> Iterator[LexborNode]:
+    """Percurso iterativo em ordem de documento; pula subárvores ocultas (R26)."""
+    if root is None:
+        return
+    stack = _children(root)[::-1]
+    while stack:
+        node = stack.pop()
+        if _hidden_here(node):
+            continue
+        yield node
+        stack.extend(_children(node)[::-1])
+
+
+def _has_visible_cfemail(anchor: LexborNode) -> bool:
+    return any("data-cfemail" in n.attributes for n in _walk_visible(anchor))
+
+
 def find_cf_markup(tree: LexborHTMLParser) -> list[MarkupHit]:
-    raise NotImplementedError("T4: find_cf_markup")
+    """D5 e D6 (R25), só em elemento visível, em ordem de documento. Nunca requisita o link."""
+    hits: list[MarkupHit] = []
+    for node in _walk_visible(tree.root):
+        attrs = node.attributes
+        value = attrs.get("data-cfemail")
+        if value is not None:
+            hits.append(MarkupHit(node=node, code="D5", decoded=decode_cfemail(value)))
+        href = attrs.get("href")
+        if node.tag == "a" and href is not None and _CF_LINK in href:
+            fragment = href.partition("#")[2]
+            if fragment:
+                hits.append(MarkupHit(node=node, code="D6", decoded=decode_cfemail(fragment)))
+            elif not _has_visible_cfemail(node):
+                hits.append(MarkupHit(node=node, code="D6", decoded=None))
+    return hits
+
+
+def _is_n1(node: LexborNode) -> bool:
+    style = node.attributes.get("style")
+    if not style:
+        return False
+    low = style.lower()
+    return "unicode-bidi" in low and "direction" in low and "rtl" in low
+
+
+def _mentions_address(value: str) -> bool:
+    low = value.lower()
+    return "@" in low or "mailto" in low
+
+
+def _is_n2(node: LexborNode) -> bool:
+    attrs = node.attributes
+    href = attrs.get("href")
+    if (
+        node.tag == "a"
+        and href is not None
+        and href.lstrip().lower().startswith("javascript:")
+        and _mentions_address(href)
+    ):
+        return True
+    onclick = attrs.get("onclick")
+    return onclick is not None and _mentions_address(onclick)
 
 
 def count_unrecoverable(tree: LexborHTMLParser) -> int:
-    raise NotImplementedError("T4: count_unrecoverable")
+    """N1 e N2 (R25): só detectados, 1 por ocorrência, só em elemento visível.
+
+    N1 aninhado em N1 já contado não conta de novo; assim cada texto é lido uma vez.
+    """
+    count = 0
+    stack: list[tuple[LexborNode, bool]] = []
+    if tree.root is not None:
+        stack = [(c, False) for c in _children(tree.root)[::-1]]
+    while stack:
+        node, inside_n1 = stack.pop()
+        if _hidden_here(node):
+            continue
+        if not inside_n1 and _is_n1(node) and "@" in node.text(deep=True):
+            count += 1
+            inside_n1 = True
+        if _is_n2(node):
+            count += 1
+        stack.extend((c, inside_n1) for c in _children(node)[::-1])
+    return count
