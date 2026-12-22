@@ -282,7 +282,7 @@ def _quando_roda_ao_mesmo_tempo() -> None:
 # --- Então: verificador e custo -----------------------------------------------------------------
 
 
-@then(parsers.re(r"o verificador foi chamado (?P<n>\d+) vezes?"))
+@then(parsers.re(r"o verificador foi chamado (?P<n>\d+) vez(?:es)?"))
 def _entao_verificador_chamado(n: str, fakes: Fakes) -> None:
     assert len(_verificador(fakes).calls) == int(n)
 
