@@ -183,7 +183,7 @@ async def test_sessao_serial_solta_a_trava_quando_o_bloco_levanta() -> None:
 def test_stubs_de_producao_levantam_not_implemented() -> None:
     import random
 
-    from app.worker import admission, budget, executor, runner, seeding
+    from app.worker import executor, runner, seeding
 
     def chama(simbolo: str, fn: Any, *args: Any, **kw: Any) -> None:
         async def _roda() -> None:
@@ -204,14 +204,6 @@ def test_stubs_de_producao_levantam_not_implemented() -> None:
         rng=random.Random(0),
         step_timeout_seconds=1.0,
     )
-    for nome in ("sweep", "admit_jobs", "active_jobs"):
-        chama(nome, getattr(admission, nome), None)
-    chama("finish_job", admission.finish_job, None, None, busy=False)
-    chama("fail_job", admission.fail_job, None, None, RuntimeError())
-
-    gate = budget.PostgresBudgetGate(session_factory=None, tariffs=None, clock=None)  # type: ignore[arg-type]
-    chama("PostgresBudgetGate.charge", gate.charge, job_id=None, provider="x", operation="search")
-    chama("PostgresBudgetGate.remaining", gate.remaining, uuid4())
 
     w = runner.Worker(None, {})  # type: ignore[arg-type]
     chama("Worker.start", w.start)
