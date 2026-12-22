@@ -14,15 +14,37 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.clock import FrozenClock
+from app.core.hashing import value_hash
 from app.domain.deps import Deps
-from app.domain.enums import MxStatus
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    EmailCheckStatus,
+    MxStatus,
+    PhoneCheckStatus,
+    PhoneLineType,
+    Step,
+    StepOutcome,
+    SuppressionReason,
+)
+from app.domain.ports import StepHandler
 from app.repositories.domains import (
     get_domain_by_fqdn,
     get_or_create_domain,
     set_catch_all,
     set_dns_result,
 )
+from app.repositories.models import SuppressionRow
+from app.repositories.types import ContactCheckUpsert, ContactUpsert
 from app.services.email_validation.free_checks import resolve_domain_mx
+from tests.acceptance.conftest import ScenarioState
+from tests.acceptance.t6._etapa import (
+    cadastra_empresa,
+    gravar_contato,
+    gravar_verificacao,
+    ler_verificacao,
+    roda_etapa,
+)
 from tests.conftest import Fakes
 from tests.fixtures.t6.limits import LockingRateLimits
 
@@ -215,3 +237,283 @@ def test_log_mx_lookup_uma_linha_por_consulta(
     assert len(registros) == 1
     assert registros[0]["domain"] == DOMINIO
     assert registros[0]["mx_status"] == MxStatus.HAS_MX.value
+
+
+# --- ValidateFreeHandler: listagem, frescor, supressão e telefone (T6-13) ----------------------
+
+FONE = "+5511999998888"
+EMPRESA = "Acme"
+
+
+def _empresa_com(
+    ctx: ScenarioState,
+    deps: Deps,
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    contatos: list[tuple[ContactType, str, ContactOrigin]],
+) -> None:
+    empresa = cadastra_empresa(ctx, EMPRESA, make_company, db_session, run, deps.clock.now())
+    for tipo, valor, origem in contatos:
+        gravar_contato(
+            deps,
+            db_session,
+            run,
+            ContactUpsert(type=tipo, normalized_value=valor, origin=origem, company_id=empresa),
+        )
+
+
+def _etapa(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+) -> Any:
+    roda_etapa(Step.VALIDATE_FREE, EMPRESA, ctx, deps, handlers, db_session, run)
+    assert ctx.error is None
+    return ctx.result
+
+
+def test_sem_contatos_pula_para_a_fase_paga(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(ctx, deps, db_session, run, make_company, [])
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert resultado.outcome == StepOutcome.SKIPPED
+    assert resultado.next_step == Step.VALIDATE_PAID
+    assert resultado.counters == {}
+
+
+def test_verificacao_fresca_nao_e_reprocessada(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    clock: FrozenClock,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.PHONE, FONE, ContactOrigin.IMPORT)]
+    )
+    antes = clock.now() - timedelta(days=3)
+    gravar_verificacao(
+        deps,
+        db_session,
+        run,
+        ContactCheckUpsert(
+            type=ContactType.PHONE,
+            normalized_value=FONE,
+            status=PhoneCheckStatus.FORMAT_VALID,
+            provider="local",
+            line_type=PhoneLineType.MOBILE,
+            metadata_minimized={"stage": "format", "lib": "x"},
+        ),
+        antes,
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert resultado.outcome == StepOutcome.SKIPPED
+    assert resultado.next_step == Step.VALIDATE_PAID
+    assert fakes.dns.mx_calls == []
+    linha = ler_verificacao(deps, db_session, run, ContactType.PHONE, FONE)
+    assert linha is not None
+    assert linha.checked_at == antes
+    assert fakes.suppression.calls == []
+
+
+def test_telefone_valido_grava_formato_sem_afirmar_linha_ativa(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.PHONE, FONE, ContactOrigin.IMPORT)]
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    linha = ler_verificacao(deps, db_session, run, ContactType.PHONE, FONE)
+    assert linha is not None
+    assert linha.status == PhoneCheckStatus.FORMAT_VALID
+    assert linha.line_type == PhoneLineType.MOBILE
+    assert linha.provider == "local"
+    assert linha.expires_at is None
+    assert set(linha.metadata_minimized) == {"stage", "lib"}
+    assert resultado.counters == {"phone.status.format_valid": 1}
+    assert resultado.outcome == StepOutcome.DONE
+    assert resultado.next_step == Step.VALIDATE_PAID
+
+
+def test_mesmo_telefone_de_duas_origens_vira_uma_linha(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    _empresa_com(
+        ctx,
+        deps,
+        db_session,
+        run,
+        make_company,
+        [
+            (ContactType.PHONE, FONE, ContactOrigin.IMPORT),
+            (ContactType.PHONE, FONE, ContactOrigin.REGISTRY),
+        ],
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert resultado.counters == {"phone.status.format_valid": 1}
+
+
+def test_email_suprimido_nao_grava_e_conta(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+) -> None:
+    email = "contato@exemplo.example"
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.EMAIL, email, ContactOrigin.IMPORT)]
+    )
+    fakes.suppression.suppress(ContactType.EMAIL, email)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert ler_verificacao(deps, db_session, run, ContactType.EMAIL, email) is None
+    assert resultado.counters == {"email.suppressed_skipped": 1}
+    assert resultado.outcome == StepOutcome.SKIPPED
+    assert (ContactType.EMAIL, email) in fakes.suppression.calls
+    assert value_hash(email, deps.settings.pepper) not in [v for _, v in fakes.suppression.calls]
+    assert fakes.dns.mx_calls == []
+
+
+def test_telefone_suprimido_vai_so_para_o_log(
+    ctx: ScenarioState,
+    deps: Deps,
+    fakes: Fakes,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    log_lines: list[str],
+) -> None:
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.PHONE, FONE, ContactOrigin.IMPORT)]
+    )
+    fakes.suppression.suppress(ContactType.PHONE, FONE)
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert ler_verificacao(deps, db_session, run, ContactType.PHONE, FONE) is None
+    assert resultado.counters == {}
+    registros = [json.loads(linha) for linha in log_lines]
+    finais = [r for r in registros if r["event"] == "t6.free.done"]
+    assert len(finais) == 1
+    assert finais[0]["phones_suppressed"] == 1
+
+
+def test_supressao_so_no_banco_barra_a_gravacao(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.PHONE, FONE, ContactOrigin.IMPORT)]
+    )
+    db_session.add(
+        SuppressionRow(
+            type=ContactType.PHONE,
+            value_hash=value_hash(FONE, deps.settings.pepper),
+            reason=SuppressionReason.OPPOSITION,
+            created_at=clock.now(),
+        )
+    )
+    run(db_session.flush())
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert ler_verificacao(deps, db_session, run, ContactType.PHONE, FONE) is None
+    assert not any(k.startswith("phone.status.") for k in resultado.counters)
+
+
+def test_resultado_pago_vigente_nao_e_rebaixado(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    email = "contato@exemplo.example"
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.EMAIL, email, ContactOrigin.IMPORT)]
+    )
+    gravar_verificacao(
+        deps,
+        db_session,
+        run,
+        ContactCheckUpsert(
+            type=ContactType.EMAIL,
+            normalized_value=email,
+            status=EmailCheckStatus.DELIVERABLE,
+            provider="fake",
+            expires_at=clock.now() + timedelta(days=10),
+            metadata_minimized={"stage": "provider"},
+        ),
+        clock.now(),
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    assert resultado.outcome == StepOutcome.SKIPPED
+    linha = ler_verificacao(deps, db_session, run, ContactType.EMAIL, email)
+    assert linha is not None
+    assert linha.status == EmailCheckStatus.DELIVERABLE
+    assert linha.provider == "fake"
+
+
+def test_log_nao_traz_telefone_nem_contador_t6(
+    ctx: ScenarioState,
+    deps: Deps,
+    handlers: dict[Step, StepHandler],
+    db_session: Any,
+    run: Callable[..., Any],
+    make_company: Callable[..., Any],
+    log_lines: list[str],
+) -> None:
+    _empresa_com(
+        ctx, deps, db_session, run, make_company, [(ContactType.PHONE, FONE, ContactOrigin.IMPORT)]
+    )
+
+    resultado = _etapa(ctx, deps, handlers, db_session, run)
+
+    texto = "\n".join(log_lines)
+    assert "5511999998888" not in texto
+    assert "99999-8888" not in texto
+    assert not any(k.startswith("t6.") for k in resultado.counters)
