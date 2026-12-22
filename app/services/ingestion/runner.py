@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.normalize import is_free_email_domain
 from app.domain.deps import Deps
-from app.domain.enums import ContactType, ImportKind, ImportStatus
+from app.domain.enums import ContactOrigin, ContactType, ImportKind, ImportStatus
 from app.domain.models import ImportSummary
 from app.repositories.companies import bulk_upsert_companies
 from app.repositories.company_domains import propose_link
@@ -32,8 +32,14 @@ from app.repositories.domains import get_or_create_domain
 from app.repositories.imports import create_import, finish_import, get_import, reopen_import
 from app.repositories.models import CompanyRow
 from app.repositories.types import CompanyUpsert, ContactUpsert, LinkProposal
-from app.services.ingestion.companies import BatchPlan, drop_suppressed, plan_batch
+from app.services.ingestion.companies import (
+    BatchPlan,
+    drop_suppressed,
+    plan_batch,
+    plan_radarlead_batch,
+)
 from app.services.ingestion.errors import ImportFileError
+from app.services.ingestion.radarlead import to_generic_row
 from app.services.ingestion.reader import CsvSource, iter_batches, open_companies_csv
 from app.services.ingestion.report import ImportReport, file_error
 
@@ -125,6 +131,8 @@ def _absorb(report: ImportReport, plan: BatchPlan) -> None:
         report.warn(code, n)
     report.count("import.cpf_removed", plan.cpf_removed)
     report.count("import.contacts_suppressed", plan.contacts_suppressed)
+    for state, n in plan.lead_states.items():
+        report.count(f"import.lead_state.{state}", n)
 
 
 async def _store_batch(deps: Deps, import_id: UUID, plan: BatchPlan, report: ImportReport) -> None:
@@ -179,6 +187,8 @@ async def _store_contacts(
             report.count("import.contacts_suppressed")
         else:
             report.count("import.contacts_created")
+            if contact.origin == ContactOrigin.REGISTRY:
+                report.count("import.contacts_registry")
     for link in plan.links:
         if link.from_contact is not None and (link.cnpj, *link.from_contact) in refused:
             continue
@@ -207,7 +217,14 @@ async def _process(
     try:
         while (batch := await asyncio.to_thread(next, batches, None)) is not None:
             batch_no += 1
-            plan = plan_batch(batch, seen_cnpjs=seen, is_free_domain=is_free_domain)
+            if source.fmt == "radarlead":
+                plan = plan_radarlead_batch(
+                    [to_generic_row(r) for r in batch],
+                    seen_cnpjs=seen,
+                    is_free_domain=is_free_domain,
+                )
+            else:
+                plan = plan_batch(batch, seen_cnpjs=seen, is_free_domain=is_free_domain)
             if plan.contacts:
                 suppressed = await deps.suppression.filter_suppressed(
                     [(c.type, c.value) for c in plan.contacts]

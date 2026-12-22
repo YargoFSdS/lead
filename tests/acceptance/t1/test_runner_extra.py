@@ -565,3 +565,84 @@ def test_reimportar_contato_mantem_uma_linha_e_avanca_last_seen(
     assert len(depois) == 2
     for c in depois:
         assert c.last_seen_at > antes[c.type]
+
+
+# ---------------------------------------------------------------- T1-18: lista do RadarLead
+
+LISTA_SC = Path(__file__).resolve().parents[2] / "fixtures" / "t1" / "radarlead" / "exemplo-SC.csv"
+
+
+def _toda_a_base(session: AsyncSession, run: Callable[..., Any], log_lines: list[str]) -> str:
+    from tests.acceptance.t1._banco import todo_texto
+
+    return todo_texto(session, run) + "\n" + "\n".join(log_lines)
+
+
+def test_lista_exemplo_sc_bate_com_os_numeros_da_fixture(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmpdir_vazio: Path,
+    log_lines: list[str],
+) -> None:
+    resumo = _importar_resumo(run, deps, LISTA_SC, "exemplo-SC.csv")
+    assert (resumo.accepted_count, resumo.rejected_count) == (9, 1)
+    (linha,) = _linhas(run, db_session)
+    assert linha.rejected_report == [{"line": 11, "reason": "IMPORT_CNPJ_MISSING"}]
+    started = [json.loads(x) for x in log_lines if '"import.started"' in x]
+    assert started[-1]["format"] == "radarlead"
+    done = _completed(log_lines)
+    assert done["format"] == "radarlead"
+    c = done["counters"]
+    assert c["import.lead_state.confirmed"] == 5
+    assert c["import.lead_state.hint"] == 3
+    assert c["import.lead_state.not_found"] == 1
+    assert c["import.contacts_created"] == 16
+    assert c["import.contacts_registry"] == 15
+    assert c["import.domain_links_proposed"] == 3
+    assert c["import.warnings.whatsapp_invalid"] == 1
+    assert "import.unknown_columns" not in c
+    contatos = _contatos(run, db_session)
+    assert len(contatos) == 16
+    assert sum(1 for x in contatos if x.origin == ContactOrigin.REGISTRY) == 15
+    assert sum(1 for x in contatos if x.origin == ContactOrigin.IMPORT) == 1
+    vinculos = _vinculos(run, db_session)
+    assert len(vinculos) == 3
+    assert {(v.kind, v.source, v.status) for v in vinculos} == {
+        (DomainLinkKind.WEBSITE, DomainSource.INFORMED, DomainLinkStatus.CANDIDATE)
+    }
+    assert len({v.domain_id for v in vinculos}) == 2
+    assert "NAO-LER" not in _toda_a_base(db_session, run, log_lines)
+
+
+def test_lista_telefone_ja_importado_continua_com_origem_import(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+) -> None:
+    previo = tmp_path / "previo.csv"
+    previo.write_text("cnpj;razao_social;telefone\n11222333000181;Empresa Previa;(48) 99999-0001\n")
+    _importar_resumo(run, deps, previo, "previo.csv")
+    (antes,) = _contatos(run, db_session)
+    assert antes.origin == ContactOrigin.IMPORT
+    _importar_resumo(run, deps, LISTA_SC, "exemplo-SC.csv")
+    mesmos = [c for c in _contatos(run, db_session) if c.normalized_value == antes.normalized_value]
+    assert len(mesmos) == 1
+    assert mesmos[0].origin == ContactOrigin.IMPORT
+
+
+def test_lista_com_coluna_extra_conta_unknown_columns(
+    run: Callable[..., Any],
+    deps: Deps,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    log_lines: list[str],
+) -> None:
+    linhas = LISTA_SC.read_bytes().decode("utf-8-sig").splitlines()
+    extra = "\r\n".join([linhas[0] + ",Coluna Nova", *(x + ",x" for x in linhas[1:])]) + "\r\n"
+    arq = tmp_path / "extra.csv"
+    arq.write_bytes(extra.encode("utf-8-sig"))
+    _importar_resumo(run, deps, arq, "extra.csv")
+    assert _completed(log_lines)["counters"]["import.unknown_columns"] == 1
