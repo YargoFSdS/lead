@@ -148,7 +148,12 @@ def _dado_data_captura(iso: str, extracao: ExtracaoState) -> None:
 
 
 @given(parsers.re(r"^o HTML '(?P<html>.*)'$"))
-def _dado_html(html: str, extracao: ExtracaoState) -> None:
+def _dado_html(html: str, extracao: ExtracaoState, request: pytest.FixtureRequest) -> None:
+    # O pytest-bdd não substitui "<email>" dentro de 'href="mailto:<email>"' (lê o trecho
+    # inteiro como nome de parâmetro); a troca é feita aqui com os valores do exemplo.
+    exemplo: dict[str, str] = request.getfixturevalue("_pytest_bdd_example")
+    for nome, valor in exemplo.items():
+        html = html.replace(f"<{nome}>", valor)
     extracao.html = html
 
 
