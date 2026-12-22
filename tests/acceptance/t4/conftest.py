@@ -263,7 +263,11 @@ def _serve_url(t4: T4World, url: str, reply: Reply) -> None:
 
 def _reply_de_fixture(nome: str) -> Reply:
     """200 com o arquivo bruto da fixture: bytes sem decodificar, para as maliciosas."""
-    corpo = (FIXTURES_T4 / nome).read_bytes()
+    arquivo = FIXTURES_T4 / nome
+    if not arquivo.exists():
+        # spec §9: as fixtures de site ficam em tests/fixtures/t4/sites/<site>/
+        arquivo = FIXTURES_T4 / "sites" / nome
+    corpo = arquivo.read_bytes()
     return Reply(status=200, headers={"content-type": "text/html; charset=utf-8"}, chunks=(corpo,))
 
 
