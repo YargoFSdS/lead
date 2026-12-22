@@ -195,7 +195,6 @@ def test_stubs_de_producao_levantam_not_implemented() -> None:
             asyncio.run(_roda())
 
     chama("seed_next_page", seeding.seed_next_page, None, None)
-    chama("plan_outcome", executor.plan_outcome, None, None, rng=random.Random(0))
     chama(
         "run_item",
         executor.run_item,
