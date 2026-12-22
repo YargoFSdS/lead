@@ -1,0 +1,5 @@
+User-agent: LeadIntelBot
+Disallow: /
+
+User-agent: *
+Allow: /
