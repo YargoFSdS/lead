@@ -14,7 +14,7 @@ import pytest
 
 from app.core.errors import ProviderTemporaryError, TariffNotFoundError
 from app.core.tariffs import load_tariffs
-from app.domain.enums import JobStatus, Step, StepOutcome
+from app.domain.enums import Step, StepOutcome
 from app.domain.models import JobOptions, StepContext, StepResult
 from app.domain.pipeline import DEFAULT_NEXT
 from tests.fixtures.t7.handlers import BlockingHandler, Medidor, ScriptedHandler
@@ -183,7 +183,7 @@ async def test_sessao_serial_solta_a_trava_quando_o_bloco_levanta() -> None:
 def test_stubs_de_producao_levantam_not_implemented() -> None:
     import random
 
-    from app.worker import admission, budget, executor, job_state, limits, retry, runner, seeding
+    from app.worker import admission, budget, executor, runner, seeding
 
     def chama(simbolo: str, fn: Any, *args: Any, **kw: Any) -> None:
         async def _roda() -> None:
@@ -194,16 +194,6 @@ def test_stubs_de_producao_levantam_not_implemented() -> None:
         with pytest.raises(NotImplementedError, match=f"^T7: {simbolo}$"):
             asyncio.run(_roda())
 
-    chama(
-        "compute_retry_delay",
-        retry.compute_retry_delay,
-        1,
-        base=2.0,
-        cap=300.0,
-        retry_after=None,
-        retry_after_cap=3600.0,
-        rng=random.Random(0),
-    )
     chama("seed_next_page", seeding.seed_next_page, None, None)
     chama("plan_outcome", executor.plan_outcome, None, None, rng=random.Random(0))
     chama(
@@ -219,19 +209,10 @@ def test_stubs_de_producao_levantam_not_implemented() -> None:
         chama(nome, getattr(admission, nome), None)
     chama("finish_job", admission.finish_job, None, None, busy=False)
     chama("fail_job", admission.fail_job, None, None, RuntimeError())
-    chama("can_transition", job_state.can_transition, JobStatus.QUEUED, JobStatus.RUNNING)
-    chama("allowed_sources", job_state.allowed_sources, JobStatus.RUNNING)
-    assert job_state.ALLOWED_TRANSITIONS == {}
 
     gate = budget.PostgresBudgetGate(session_factory=None, tariffs=None, clock=None)  # type: ignore[arg-type]
     chama("PostgresBudgetGate.charge", gate.charge, job_id=None, provider="x", operation="search")
     chama("PostgresBudgetGate.remaining", gate.remaining, uuid4())
-
-    lim = limits.InMemoryRateLimits(clock=None)  # type: ignore[arg-type]
-    chama("InMemoryRateLimits.host", lim.host, "h")
-    chama("InMemoryRateLimits.provider", lim.provider, "p")
-    chama("InMemoryRateLimits.exclusive", lim.exclusive, "k")
-    chama("InMemoryRateLimits.defer_provider", lim.defer_provider, "p", 1.0)
 
     w = runner.Worker(None, {})  # type: ignore[arg-type]
     chama("Worker.start", w.start)
