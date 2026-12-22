@@ -3,16 +3,19 @@
 T1-01: os steps da importação de arquivo (gerar, importar, resultado do arquivo) têm corpo completo.
 T1-02: os steps de banco (empresas, importações, contatos, vínculos de domínio) também.
 T1-03: os steps de log, privacidade, supressão, falha simulada e lotes também.
-Os demais estão declarados com o texto definitivo e `NotImplementedError("T1-NN: …")`; cada um
-é ativado na tarefa do NN (03 log/privacidade/supressão/falha/lotes, 05 linha de comando).
+T1-05: os steps de linha de comando (comando, código, saída) e o defeito de documento JSON também.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import re
+import shlex
 import tempfile
+import types
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +26,7 @@ from pytest_bdd import given, parsers, then, when
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import cli as app_cli
 from app.core.clock import FrozenClock
 from app.core.errors import AppError
 from app.domain.deps import Deps
@@ -124,7 +128,23 @@ def _defeito(defeito: str, cnpj_factory: CnpjFactory) -> bytes:
         return b"cnpj,razao_social,cnpj\n"
     if defeito == "com 2000 empresas fictícias e bytes que não são UTF-8 válido na linha 1500":
         return _arquivo_com_bytes_invalidos(2000, 1500, cnpj_factory)
+    if defeito == "com um documento JSON de leads":
+        return _DOCUMENTO_JSON.encode()
     raise NotImplementedError(f"T1-05: {defeito}")
+
+
+# Export JSON do RadarLead (nunca lido: spec 01 §2). A primeira linha é só `{`.
+_DOCUMENTO_JSON = (
+    "{\n"
+    '  "nicho": "barbearias",\n'
+    '  "uf": "SC",\n'
+    '  "gerado_em": "2026-12-21T12:00:00",\n'
+    '  "total": 1,\n'
+    '  "leads": [\n'
+    '    {"id": "11222333000181", "CNPJ": "11.222.333/0001-81", "Razão Social": "Exemplo"}\n'
+    "  ]\n"
+    "}\n"
+)
 
 
 def _arquivo_com_bytes_invalidos(n: int, linha_ruim: int, cnpj_factory: CnpjFactory) -> bytes:
@@ -540,9 +560,40 @@ def t1_importacao_interrompida(
     t1.error = None
 
 
+@contextlib.contextmanager
+def _logger_raiz_preservado() -> Iterator[None]:
+    """`configure_logging` troca os handlers do logger raiz; o cenário precisa dos seus de volta."""
+    raiz = logging.getLogger()
+    handlers = raiz.handlers[:]
+    nivel = raiz.level
+    try:
+        yield
+    finally:
+        raiz.handlers[:] = handlers
+        raiz.setLevel(nivel)
+
+
 @when(parsers.re(r'o comando "(?P<comando>[^"]*)" é executado'))
-def t1_comando_executado(comando: str) -> None:
-    raise NotImplementedError("T1-05: o comando é executado")
+def t1_comando_executado(
+    t1: T1State,
+    deps: Deps,
+    run: Callable[..., Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    comando: str,
+) -> None:
+    # O comando lê o arquivo pelo nome relativo, como no terminal do operador.
+    t1.arquivos.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(t1.arquivos)
+    monkeypatch.setattr(app_cli, "build_deps", lambda: deps)
+    # D4 (aprovada): `main` usa asyncio.run, que abriria outro laço; o `run` dos testes é o laço
+    # onde a conexão do `deps` vive. Só o nome dentro de app.cli é trocado; app/cli.py não muda.
+    monkeypatch.setattr(app_cli, "asyncio", types.SimpleNamespace(run=run))
+    monkeypatch.setattr(tempfile, "tempdir", str(t1.tempdir))
+    capsys.readouterr()
+    with _logger_raiz_preservado():
+        t1.cli_code = app_cli.main(shlex.split(comando))
+    t1.cli_out, t1.cli_err = capsys.readouterr()
 
 
 @then(parsers.re(r"existem exatamente (?P<n>\d+) empresas no banco"))
@@ -916,8 +967,8 @@ def t1_lote_maximo(t1: T1State, n: str) -> None:
 
 
 @then(parsers.re(r"o comando termina com código (?P<codigo>\d+)"))
-def t1_comando_codigo(codigo: str) -> None:
-    raise NotImplementedError("T1-05: o comando termina com código")
+def t1_comando_codigo(t1: T1State, codigo: str) -> None:
+    assert t1.cli_code == int(codigo), f"código {t1.cli_code}, não {codigo}"
 
 
 @then(
@@ -926,15 +977,28 @@ def t1_comando_codigo(codigo: str) -> None:
         r" e (?P<rejeitadas>\d+) rejeitadas"
     )
 )
-def t1_saida_contem_resumo(aceitas: str, rejeitadas: str) -> None:
-    raise NotImplementedError("T1-05: a saída contém o identificador da importação e o resumo")
+def t1_saida_contem_resumo(
+    t1: T1State, db_session: AsyncSession, run: Callable[..., Any], aceitas: str, rejeitadas: str
+) -> None:
+    # a última linha não vazia é o JSON do resumo; as linhas de log vêm antes
+    linhas = [linha for linha in t1.cli_out.splitlines() if linha.strip()]
+    assert linhas, "a saída está vazia"
+    resumo = json.loads(linhas[-1])
+    assert resumo["accepted_count"] == int(aceitas)
+    assert resumo["rejected_count"] == int(rejeitadas)
+    assert resumo["row_count"] == int(aceitas) + int(rejeitadas)
+    ids = [str(linha.id) for linha in Banco(db_session, run).importacoes()]
+    assert resumo["import_id"] in ids, "o identificador não existe em imports"
 
 
 @then(parsers.re(r"a saída não contém nenhum valor de célula do arquivo"))
-def t1_saida_sem_celulas() -> None:
-    raise NotImplementedError("T1-05: a saída não contém nenhum valor de célula do arquivo")
+def t1_saida_sem_celulas(t1: T1State) -> None:
+    for valores in t1.cells.values():
+        for valor in valores:
+            if len(valor) >= 4:
+                assert valor not in t1.cli_out, "valor de célula na saída"
 
 
 @then(parsers.re(r'a saída de erro contém "(?P<texto>[^"]*)"'))
-def t1_saida_erro_contem(texto: str) -> None:
-    raise NotImplementedError("T1-05: a saída de erro contém")
+def t1_saida_erro_contem(t1: T1State, texto: str) -> None:
+    assert texto in t1.cli_err, "texto esperado ausente da saída de erro"
