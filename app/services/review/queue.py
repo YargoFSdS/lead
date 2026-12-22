@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from app.domain.enums import DecidedBy, DomainLinkKind, DomainSource
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.domain.enums import DecidedBy, DomainLinkKind, DomainLinkStatus, DomainSource
+from app.repositories.models import (
+    CompanyDomainEvidenceRow,
+    CompanyDomainRow,
+    CompanyRow,
+    DomainRow,
+    EvidenceRow,
+)
 from app.repositories.suppression import REDACTED, REDACTED_URL
 from app.services.export.csv_safety import join_sanitized, sanitize_cell
 from app.services.export.formatting import bool_cell, iso_z, ratio_cell
@@ -79,3 +90,112 @@ def build_review_row(data: ReviewLinkData) -> tuple[str, ...]:
         "",
         "",
     )
+
+
+_MAX_PAGE_SIZE = 1000
+
+
+def iter_review_queue(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    import_id: UUID | None,
+    page_size: int,
+) -> AsyncIterator[tuple[str, ...]]:
+    """Linhas da fila de revisão, página a página (R20); `page_size` inválido falha já."""
+    if not 1 <= page_size <= _MAX_PAGE_SIZE:
+        raise ValueError("page_size fora do intervalo de 1 a 1000")
+    return _iter_review_rows(session_factory, import_id, page_size)
+
+
+async def _iter_review_rows(
+    session_factory: async_sessionmaker[AsyncSession],
+    import_id: UUID | None,
+    page_size: int,
+) -> AsyncIterator[tuple[str, ...]]:
+    after_cnpj: str | None = None
+    while True:
+        async with session_factory() as session, session.begin():
+            rows, after_cnpj = await _load_review_page(
+                session, import_id, after_cnpj=after_cnpj, page_size=page_size
+            )
+        for row in rows:
+            yield row
+        if after_cnpj is None:
+            return
+
+
+async def _load_review_page(
+    session: AsyncSession,
+    import_id: UUID | None,
+    *,
+    after_cnpj: str | None,
+    page_size: int,
+) -> tuple[list[tuple[str, ...]], str | None]:
+    """Uma página de empresas com vínculo `REVIEW_REQUIRED` (por `cnpj`) e as linhas delas."""
+    review_companies = select(CompanyDomainRow.company_id).where(
+        CompanyDomainRow.status == DomainLinkStatus.REVIEW_REQUIRED
+    )
+    company_query = (
+        select(CompanyRow)
+        .where(CompanyRow.id.in_(review_companies))
+        .order_by(CompanyRow.cnpj)
+        .limit(page_size)
+    )
+    if after_cnpj is not None:
+        company_query = company_query.where(CompanyRow.cnpj > after_cnpj)
+    if import_id is not None:
+        company_query = company_query.where(CompanyRow.import_id == import_id)
+    companies = list((await session.execute(company_query)).scalars())
+    if not companies:
+        return [], None
+    by_id = {c.id: c for c in companies}
+
+    link_query = (
+        select(CompanyDomainRow, DomainRow)
+        .join(DomainRow, DomainRow.id == CompanyDomainRow.domain_id)
+        .join(CompanyRow, CompanyRow.id == CompanyDomainRow.company_id)
+        .where(
+            CompanyDomainRow.company_id.in_(by_id),
+            CompanyDomainRow.status == DomainLinkStatus.REVIEW_REQUIRED,
+        )
+        .order_by(CompanyRow.cnpj, DomainRow.fqdn, CompanyDomainRow.id)
+    )
+    links = (await session.execute(link_query)).all()
+    link_ids = [link.id for link, _ in links]
+
+    evidence_query = (
+        select(CompanyDomainEvidenceRow.company_domain_id, EvidenceRow)
+        .join(EvidenceRow, EvidenceRow.id == CompanyDomainEvidenceRow.evidence_id)
+        .where(CompanyDomainEvidenceRow.company_domain_id.in_(link_ids))
+        .order_by(EvidenceRow.captured_at.desc(), EvidenceRow.id)
+    )
+    evidences: dict[UUID, list[tuple[str, str]]] = {}
+    for link_id, evidence in (await session.execute(evidence_query)).all():
+        evidences.setdefault(link_id, []).append((evidence.source_url, evidence.excerpt))
+
+    rows: list[tuple[str, ...]] = []
+    for link, domain in links:
+        company = by_id[link.company_id]
+        rows.append(
+            build_review_row(
+                ReviewLinkData(
+                    company_domain_id=link.id,
+                    cnpj=company.cnpj,
+                    razao_social=company.legal_name,
+                    nome_fantasia=company.trade_name,
+                    cidade=company.city,
+                    uf=company.state,
+                    dominio=domain.fqdn,
+                    tipo_vinculo=link.kind,
+                    vinculo_origem=link.source,
+                    decidido_por=link.decided_by,
+                    confianca=link.confidence,
+                    reasons=tuple(link.reasons),
+                    evidences=tuple(evidences.get(link.id, [])),
+                    dominio_compartilhado=domain.is_shared,
+                    versao_regra=link.rule_version or "",
+                    verificado_em=link.checked_at,
+                )
+            )
+        )
+    return rows, companies[-1].cnpj
