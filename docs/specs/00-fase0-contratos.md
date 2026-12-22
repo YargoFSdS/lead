@@ -1,7 +1,7 @@
 # 00 — Fase 0: contratos e esqueleto (F0)
 
 > Dono: Fase 0 (um agente, revisão humana linha a linha). Lê: README inteiro, `CLAUDE.md`, `docs/processo/02-bdd-e-tdd.md`.
-> Status: rascunho reconciliado em 2026-12-21 com a auditoria, o ADR-0003, a verificação pós-reconciliação, o ADR-0004 e o ADR-0005 (aguarda aprovação do dono; depois de aprovada vira **congelada**)
+> Status: **aprovada** pelo dono em 2026-12-21 (reconciliada com a auditoria e os ADRs 0003, 0004 e 0005). Vira congelada quando a Fase 0 for para a `main`.
 
 Esta spec é lida por dois públicos:
 
@@ -88,6 +88,15 @@ Origem: `docs/adr/0005-remocao-travas-privacidade.md` (decisão do dono; vale ac
 
 Fora do alcance deste arquivo (ficam com o orquestrador): specs 04, 05, 06, 08 e 09 e seus `.feature` (desofuscação e marcação na T4; score por origem na T5; colunas `origin`, `looks_personal` e `deobfuscated` na exportação da T8).
 
+- **2026-12-21 (rodada "ADR-0006", ajustes encontrados na execução da Fase 0):** origem `docs/adr/0006-ajustes-da-fase0-na-execucao.md` (decisão do dono). Errata E1–E4: sem `filterwarnings` do pytest-socket, `extend-exclude` com `*.md`, `.python-version`, guarda de rede complementar em `tests/conftest.py` (§3, §3.1, §4, §9.1, §11). D1–D2: `Charge.report` soma entre chamadas, recusa depois da liquidação e valida `metadata` (§5.1.8, §5.4.8, §8). D3–D4: regras de saída atômicas com `INPUT` e IPv6, redes `db_api` e `db_worker`; os segredos por serviço foram desfeitos por P1 = B (`api` e `worker` com `env_file: .env`) (§3.3, §11). D5: `CONFIG_WEAK_SECRET` (§5.1.1, §6, §8, §10, §15). D6: `normalize_fqdn` remove todos os `www.` do início (§5.1.6, §8). D7: `Dockerfile` e `.dockerignore` (§3.4). Todo trecho alterado leva a marca `(ADR-0006)`. Nenhum `.feature` foi alterado nesta rodada; os cenários sugeridos estão no ADR.
+- **2026-12-21 (ADR-0006, alinhamento à revisão do núcleo):** spec alinhada ao código corrigido (fonte da verdade: o código commitado). §11: `api` e `worker` com o `.env` inteiro, isolamento só de rede (P1 = B). §5.1.1 e §10: `CONFIG_INVALID_VALUE`, `hide_input_in_errors`, `get_settings` relança só códigos, pepper igual a `DEV_PEPPER`, `.strip()`, `allow_inf_nan=False`. §5.1.2: `FrozenClock` normaliza para UTC, `sleep` negativo levanta antes de registrar. §5.1.4: padrões extras de log, máscara na linha final, fallback `"redacted": true`, erro de formatação não sobe, nomes de campo em minúsculas. §5.1.7: tarifa zero só para `fake`, `on` datetime dá `TypeError`. §5.1.8: nomes das constantes e `MetadataValue`. §8: casos novos. Pendente: §9.1 (guarda de banco e de rede da conftest e teste de paridade de esquema), à espera do commit da guarda. Nenhum `.feature` foi alterado.
+- **2026-12-21 (rodada "ADR-0007", vínculos: concorrência e autoridade):** origem `docs/adr/0007-vinculos-concorrencia-e-autoridade.md` (decisão do dono, a partir da revisão adversarial dos repositórios). D1–D3: ordem de travas em `decide_link`, `recompute_company_domain_state` e `mark_shared`; em domínio compartilhado só `HUMAN` confirma; o LLM não cria vínculo e só decide na zona cinzenta sem `DOMAIN_SHARED` ou sobre decisão própria (§5.7). D4: `attach_evidence` confere domínio e empresa (§5.7). D5: evidência nova por sequência — colunas `company_domain_evidence.seq` e `company_domains.evidence_seq_at_decision`, `add_evidence(..., now=)` recusa `captured_at` futuro; **substitui a definição por `captured_at > checked_at` da rodada "verificação" (V12)** (§5.6, §5.7). D6: `hide_parameters=True` e recusa de `\x00` (§5.7, §10; vale sobre o texto de §5.1.9). D7: formato fechado de `reasons` (§5.6, §5.7, §10). D8: separador `\x1f` no `content_hash` (§5.6). D9: fusão de evidência na redação por supressão (§5.7). D10: `finished_at` guarda a primeira data (§5.6, §5.7). Testes `[db]` novos em §8. Cinco cenários novos em `repositorios.feature`, com o comentário `# novo 2026-12-21 ADR-0007`, aguardando aprovação. Todo trecho alterado leva a marca `(ADR-0007)`. (Os itens que esta linha deixava não alinhados, P9, foram resolvidos na rodada seguinte, abaixo.)
+- **2026-12-21 (rodada "ADR-0007", resolução de P1 a P9):** (ADR-0007) D7 reescrito por autor: `RULE` e `LLM` com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`, `HUMAN` com texto livre de até 500 caracteres sem caractere de controle, no máximo 10 itens em todos (§5.6, §5.7 passo 1, §10, §8). P6: o LLM pode rejeitar, não confirmar, vínculo seu rebaixado por `mark_shared` (§5.7 passo 4). P7: `add_evidence` recusa também `\x1f` (§5.7, §8). P8: a fusão da supressão herda o `seq` da ligação apagada com `OVERRIDING SYSTEM VALUE` (§5.6, §5.7, §8). P5: o step "foi {status} por {decided_by}" monta o estado por `propose_link` → `RULE` `REVIEW_REQUIRED` → `LLM` (§9.2). P9: §5.1.9 (`hide_parameters=True`), enunciado de R26 (§6), cópia de `repositorios.feature` com os cinco cenários novos (§7.5), notas dos sete steps locais (§7.5, §9.2), §11 e acréscimos ao README §9 (duas colunas novas) alinhados.
+
+- **2026-12-21 (rodada "revisão final 4", lote E):** `upsert_contact` com valor suprimido não escreve evidência (desfaz o "scrub" do lote C; contrato da T4: consultar a supressão antes de `add_evidence`); detecção larga de e-mail (substring, tags HTML, espaços colapsados, `=40`) e telefone mais estrito (2 separadores; sem DDD só em evidência ligada); `add_evidence` recusa `source_url` > 2048; regex sem `\s+`; cancelamento do worker no meio do handler não reembolsa a tentativa (e esgota em `FAILED`); `claim_items` falha de uma vez os itens abertos de job com `options` inválidas (+ `worker.job_errors`); `validate_metadata` com teto `10**9` para `int`. **Não aplicado:** manter o `content_hash` original e remover a fusão da redação (ADR-0007 D9) contradiz o cenário aprovado "suprimir o segundo valor funde as evidências que ficaram com o mesmo trecho"; a fusão fica e a decisão é do dono.
+- **2026-12-21 (rodada "revisão final 5", lote F):** separador de telefone aceita `" - "` e demais pontuações espaçadas (até 3 caracteres; `" -- "` continua fora); `_fail_invalid_options` reserva os itens com `FOR UPDATE SKIP LOCKED` (sem impasse entre workers); `Decimal` em `metadata` também tem o teto `abs(v) < 10**9`.
+- **2026-12-21 (rodada "revisão final da Fase 0", três rodadas do `revisor-seguranca` e uma do `revisor`; commits `f345db3`, `e786be8`, `821d416`, `75f24c1`):** a spec foi alinhada ao código corrigido (fonte da verdade: o código commitado). Nenhum `.feature` foi alterado. §5.7 `suppression.py` e `contacts.py`: trava por valor `lock_value(session, type, value_hash, *, shared=False)` (exclusiva na supressão, compartilhada nos escritores), validação de `normalized_value` em `add_suppression`, e a regra de R17 reescrita (todo trecho ou URL de evidência do escopo que contém o valor vira `[suprimido]` / `about:suprimido`, com fusão por colisão); `upsert_contact` limpa a evidência na hora e `upsert_contact_check` devolve `False` para valor suprimido. §5.1.8: `validate_metadata` pública, `str` de metadata restrita a `[A-Za-z0-9_.:/-]` e recusada se `mask_text(v) != v`, `float` recusado; `ERROR_CODE_RE` pública em `job_items`. §5.3.1 e §5.7 `jobs.py`: teto `2**31-1` por valor de contador e soma em `BigInteger`. §5.7 `job_items.py`: `_lock_job_status` com `FOR NO KEY UPDATE`, `mark_waiting_budget` lê o job (job fora de `RUNNING`/`PAUSED_BUDGET` grava `CANCELLED` sem somar contador), `claim_items` com `options` inválidas marca o item `FAILED`/`UNEXPECTED`. §5.9: worker mínimo resiliente (releitura do job após o claim, retry do desfecho, `UNEXPECTED` se não grava, `WORKER_INVALID_ERROR_CODE`, `fail_exhausted_leases` no passo 4, `CancelledError`, `run_worker` com `try/except` por ciclo) e uma exceção explícita à regra "o executor não corrige estado depois de gravar" (§5.4.10). §5.10: CLI e worker sem traceback, `LOG_LEVEL` das settings, `/health` com timeout de 2 s, Dockerfile multi-estágio. §3.4, §9.1 e §8: guarda de `TEST_DATABASE_URL`, guarda de rede ampliada, recusa de reabrir a rede, `_alembic` ancorado, `test_schema_parity` (pendência antiga da rodada ADR-0006, agora fechada). §12: **pedido de mudança aberto, ainda não decidido** (liquidação duplicada de reservas órfãs).
+
 ## 1. Objetivo
 
 Entregar o esqueleto executável do repositório, os contratos congelados (tipos, protocolos, esquema do banco, repositórios de escrita, fakes, stubs e infraestrutura de teste) para que as oito trilhas trabalhem em paralelo sem conversar, e um pipeline que percorre as seis etapas (`Step`) de ponta a ponta com stubs desde o primeiro dia, sem rede e sem custo.
@@ -96,7 +105,7 @@ Entregar o esqueleto executável do repositório, os contratos congelados (tipos
 
 **Dentro:**
 
-- Arquivos de projeto: `pyproject.toml`, `uv.lock`, `Makefile`, `Dockerfile`, `compose.yaml`, `.env.example`, `.gitignore`, `alembic.ini`, `config/tariffs.toml`.
+- Arquivos de projeto: `pyproject.toml`, `uv.lock`, `Makefile`, `Dockerfile`, `compose.yaml`, `.env.example`, `.gitignore`, `.dockerignore`, `.python-version` (ADR-0006), `alembic.ini`, `config/tariffs.toml`.
 - `app/core/`, `app/domain/`, `app/repositories/`, `migrations/`, `app/providers/fakes.py`, `app/wiring.py`, `app/cli.py`, `app/main.py`.
 - Stubs em todos os caminhos fixos das trilhas (§5.9), incluindo um worker mínimo sequencial.
 - Infraestrutura de teste: `tests/conftest.py`, `tests/acceptance/conftest.py`, `tests/fixtures/`, cenários e testes da própria Fase 0.
@@ -121,10 +130,12 @@ A Fase 0 cria a árvore abaixo. `[F0]` = arquivo final, congelado. `[stub→Tn]`
 ├── compose.yaml                      [F0]
 ├── .env.example                      [F0]
 ├── .gitignore                        [F0]
+├── .dockerignore                     [F0] (§3.4)
+├── .python-version                   [F0] (uma linha: `3.12`; sem ele o uv escolhe outra versão) (ADR-0006)
 ├── alembic.ini                       [F0]
 ├── docker/
 │   ├── postgres-test-init.sql        [F0]
-│   └── egress-rules.sh               [F0] (regras de saída do worker; o dono aplica no host)
+│   └── egress-rules.sh               [F0] (regras de saída do worker; recebe `<ponte> <resolvedor>`; o dono aplica no host)
 ├── config/
 │   ├── tariffs.toml                  [F0]
 │   └── free_email_domains.txt        [F0]
@@ -237,7 +248,7 @@ package = false
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["migrations/versions"]
+extend-exclude = ["migrations/versions", "*.md"]  # (ADR-0006) o Ruff formata blocos Python dentro de Markdown
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "ASYNC", "S", "PT", "DTZ", "T20", "RUF"]
@@ -266,7 +277,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 bdd_features_base_dir = "tests/acceptance"
-filterwarnings = ["ignore::pytest_socket.SocketBlockedWarning"]
+# (ADR-0006) sem `filterwarnings`: `pytest_socket.SocketBlockedWarning` não existe no pytest-socket 0.8.1
 markers = [
     "f0: Fase 0",
     "t1: trilha 1 (ingestão)",
@@ -299,7 +310,8 @@ Regras e justificativas:
 - `openai`: SDK oficial exigido pelo README §4 para o adaptador da T3. Está aqui porque trilha não adiciona dependência. A Fase 0 não importa esse pacote.
 - `uvicorn` e `python-multipart` não aparecem na tabela de stack do README; são exigências do FastAPI para servir a API e receber upload (`POST /imports`).
 - As marcas `R1`…`R99` (regras das specs) são registradas em `tests/conftest.py` (§9.1), não aqui.
-- `--disable-socket --allow-unix-socket` (pytest-socket ≥ 0.8) bloqueia TCP/UDP **e** resolução de nomes em todo teste. `--allow-unix-socket` é necessário para o laço de eventos do asyncio. A única exceção é o host do Postgres de teste, liberada por `tests/conftest.py` (§9.1). Nenhum teste usa `@pytest.mark.enable_socket` nem `--force-enable-socket`.
+- `--disable-socket --allow-unix-socket` (pytest-socket ≥ 0.8) bloqueia TCP/UDP **e** resolução de nomes em todo teste **sem** a marca `allow_hosts`. `--allow-unix-socket` é necessário para o laço de eventos do asyncio. A única exceção é o host do Postgres de teste, liberada por `tests/conftest.py` (§9.1). Nenhum teste usa `@pytest.mark.enable_socket` nem `--force-enable-socket`. **(ADR-0006)** No teste marcado com `allow_hosts`, o pytest-socket 0.8.1 guarda só `connect`; resolução de nomes, `connect_ex`, `sendto` e `sendmsg` são fechados pela fixture autouse `_guard_name_resolution_and_datagrams` de `tests/conftest.py` (§9.1), que deixa passar só loopback e os hosts da marca.
+- **(ADR-0006)** Não há `filterwarnings` para o pytest-socket: a classe `pytest_socket.SocketBlockedWarning` não existe na versão 0.8.1 e a linha fazia o pytest falhar ao iniciar. `extend-exclude` inclui `*.md` porque o Ruff atual formata blocos Python dentro de Markdown e reprovaria o README e as specs. A versão do Python do ambiente virtual é fixada pelo arquivo `.python-version` (`3.12`, §3).
 - `asyncio_mode = "auto"`: testes unitários `async def` rodam sem decorador. **pytest-bdd não executa steps `async def`** (chama a função do step de forma síncrona; um step `async def` devolveria uma corrotina nunca aguardada). Por isso steps e testes que usam banco são funções síncronas que usam a fixture `run` (§9.1).
 - `bdd_features_base_dir = "tests/acceptance"`: o caminho passado a `scenarios()` é relativo a essa pasta. Convenção única: `scenarios("<tn>/<assunto>.feature")` (ex.: `scenarios("f0/normalizadores.feature")`).
 - mypy: se uma biblioteca não tiver tipos, a Fase 0 adiciona `[[tool.mypy.overrides]]` com `module = "<pacote>.*"` e `ignore_missing_imports = true`, uma entrada por pacote, com comentário. Nunca `ignore_errors`.
@@ -369,6 +381,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+    networks: [db_api, db_worker, frontend]   # (ADR-0006)
 
   postgres_test:
     image: postgres:16-alpine
@@ -388,6 +401,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+    networks: [db_api, frontend]              # (ADR-0006)
 
   api:
     build:
@@ -402,7 +416,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/data
-    networks: [backend, frontend]
+    networks: [db_api, frontend]      # (ADR-0006)
     depends_on:
       postgres:
         condition: service_healthy
@@ -416,7 +430,7 @@ services:
     command: ["python", "-m", "app.worker"]
     volumes:
       - ./data:/data
-    networks: [backend, egress]
+    networks: [db_worker, egress]     # (ADR-0006)
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     stop_grace_period: 45s
@@ -425,7 +439,9 @@ services:
         condition: service_healthy
 
 networks:
-  backend:
+  db_api:                             # (ADR-0006) api + postgres
+    internal: true
+  db_worker:                          # (ADR-0006) worker + postgres; a api não está aqui
     internal: true
   frontend: {}
   egress:
@@ -437,7 +453,9 @@ volumes:
   pgdata:
 ```
 
-Os serviços `postgres` e `postgres_test` recebem `networks: [backend, frontend]` (a rede `frontend` existe só para a porta publicada em `127.0.0.1`).
+**(ADR-0006, P1 = B)** A antiga rede `backend` foi dividida em `db_api` (api + postgres) e `db_worker` (worker + postgres), ambas internas; `api` e `worker` não compartilham rede, e por isso o `worker` não alcança a API. O `postgres_test` fica em `[db_api, frontend]` porque `docker compose exec api pytest` o alcança por nome; `frontend` existe só para a porta publicada em `127.0.0.1`.
+
+**Segredos (ADR-0006, P1 = B).** `api` e `worker` recebem o `.env` inteiro (`env_file: .env`); o validador de `Settings` e `build_deps` não mudam.
 
 `docker/postgres-test-init.sql` (uma linha): `CREATE DATABASE leads_test_migrations OWNER app;`
 
@@ -448,8 +466,14 @@ Os serviços `postgres` e `postgres_test` recebem `networks: [backend, frontend]
 
 **Regra de rede do `worker` (D14, README §14 "restringir a saída de rede").** O `worker` é o único serviço que abre conexão para destinos escolhidos por dados (sites de empresas). A regra tem duas camadas:
 
-1. **No Compose (obrigatória, entregue pela Fase 0):** o `worker` não publica porta; fala com o banco só pela rede `backend` (`internal: true`, sem rota para fora); sai para a internet só pela rede `egress`, onde não há outro contêiner; roda sem capacidades (`cap_drop: ALL`) e sem ganho de privilégio. O serviço `api` **não** está na rede `egress`: o `worker` não alcança a API por ela.
-2. **No host (obrigatória antes do piloto, aplicada pelo dono):** o Compose não filtra destino. O bloqueio de redes privadas a partir da ponte `br-leads-egress` é feito na cadeia `DOCKER-USER` do host, com uma regra `DROP` por destino: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (inclui o endereço de metadados de nuvem), `100.64.0.0/10` e `127.0.0.0/8`; e liberação só de TCP 80 e 443 e de DNS (53) para o resolvedor configurado. A Fase 0 entrega `docker/egress-rules.sh` com essas regras (idempotente; recebe a interface como argumento) e não o executa.
+1. **No Compose (obrigatória, entregue pela Fase 0):** o `worker` não publica porta; fala com o banco só pela rede `db_worker` (`internal: true`, sem rota para fora), onde estão só ele e o `postgres` (ADR-0006); sai para a internet só pela rede `egress`, onde não há outro contêiner; roda sem capacidades (`cap_drop: ALL`) e sem ganho de privilégio. O serviço `api` **não** está na rede `egress` nem na `db_worker` (fala com o banco pela `db_api`): o `worker` não alcança a API por nenhuma rede (ADR-0006).
+2. **No host (obrigatória antes do piloto, aplicada pelo dono):** o Compose não filtra destino. O bloqueio de redes privadas a partir da ponte `br-leads-egress` é feito na cadeia `DOCKER-USER` do host, com uma regra `DROP` por destino: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (inclui o endereço de metadados de nuvem), `100.64.0.0/10` e `127.0.0.0/8`, mais (ADR-0006) `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4` e `168.63.129.16/32`; e liberação só de TCP 80 e 443 e de DNS (53) para o resolvedor configurado. A Fase 0 entrega `docker/egress-rules.sh` com essas regras e não o executa. **Forma do script (ADR-0006):**
+   - Uso: `docker/egress-rules.sh <ponte> <resolvedor>` (os dois obrigatórios; falta de um → mensagem de uso e saída `2`). Antes de tocar em qualquer regra, valida: `<ponte>` casa com `^[A-Za-z0-9_.-]{1,15}$` e existe (`ip link show`); `<resolvedor>` é um IPv4 com quatro octetos de 0 a 255. Falha de validação → saída `2`, nenhuma regra alterada.
+   - Todo comando usa `iptables -w 5` (e `ip6tables -w 5`): espera a trava do xtables em vez de falhar.
+   - **Montagem atômica e idempotente.** Cada cadeia própria é montada inteira com o nome `<cadeia>-NEW`; só então o salto para ela é inserido no topo da cadeia-pai (`-I <pai> 1 -i <ponte> -j <cadeia>-NEW`), os saltos antigos são removidos, a cadeia antiga é apagada e a nova é renomeada (`-E`). Se um passo falha, o salto antigo continua apontando para a cadeia antiga, completa. Rodar duas vezes deixa o mesmo estado.
+   - **`LEADS-EGRESS`, chamada de `DOCKER-USER`** (tráfego do worker para fora), nesta ordem: `RETURN` para UDP e TCP 53 com destino no resolvedor (antes dos `DROP`: o resolvedor pode ser privado); `DROP` para cada uma das doze redes acima; `RETURN` para TCP 80 e TCP 443; `DROP` para todo o resto.
+   - **`LEADS-EGRESS-IN`, chamada de `INPUT`** (tráfego do worker para o próprio host: gateway da ponte e IPs do host), filtrando `-i <ponte>`, nesta ordem: `ACCEPT` para `ESTABLISHED,RELATED` (`-m conntrack --ctstate`); `ACCEPT` para UDP e TCP 53 com destino no resolvedor **só se** o resolvedor for um IPv4 do próprio host; `DROP` para o resto.
+   - **IPv6:** tudo o que entra pela ponte é derrubado, com uma regra `-i <ponte> -j DROP` no topo de `DOCKER-USER` e outra no topo de `INPUT` do `ip6tables` (inserida só se ainda não existir). Sem `ip6tables`, ou sem a cadeia, o script avisa em `stderr` e segue.
 
 Enquanto a camada 2 não estiver aplicada, a única barreira contra destino interno é o fetcher da T4 (validação do IP resolvido e fixação do IP). Isso é **risco a aceitar pelo dono antes do piloto** (§11). A sintaxe de `networks`, `driver_opts` e `DOCKER-USER` desta seção **não foi conferida em sonda**: o agente da Fase 0 a confere na documentação oficial do Docker antes de escrever e reporta divergência.
 
@@ -458,11 +482,12 @@ Enquanto a camada 2 não estiver aplicada, a única barreira contra destino inte
 Requisitos (o agente escreve o arquivo; não há outro comportamento permitido):
 
 1. Base `python:3.12-slim`. Usuário não-root `app` (UID 1000). `WORKDIR /app`.
-2. Instala `uv` (cópia do binário da imagem oficial `ghcr.io/astral-sh/uv`), copia `pyproject.toml` e `uv.lock`, roda `uv sync --frozen --no-dev` (ou `uv sync --frozen` quando `ARG INSTALL_DEV=true`; padrão `false`).
-3. Copia `app/`, `migrations/`, `alembic.ini`, `config/` e, só com `INSTALL_DEV=true`, `tests/`.
+2. Instala `uv` (cópia do binário da imagem oficial, com a versão fixada: `COPY --from=ghcr.io/astral-sh/uv:0.11.7`, nunca `latest`) (ADR-0006), copia `pyproject.toml` e `uv.lock`, roda `uv sync --frozen --no-dev` (ou `uv sync --frozen` quando `ARG INSTALL_DEV=true`; padrão `false`).
+3. Copia `app/`, `migrations/`, `alembic.ini`, `config/`. `tests/` entra **só** com `INSTALL_DEV=true`, e não por `COPY`: por `RUN --mount=type=bind,source=tests,target=/mnt/tests` seguido de cópia condicional (`if [ "$INSTALL_DEV" = "true" ]; then cp -r /mnt/tests ./tests; fi`), para a imagem de produção não ganhar camada com os testes. Por isso a primeira linha do arquivo é `# syntax=docker/dockerfile:1` (BuildKit) (ADR-0006).
 4. `ENV PATH="/app/.venv/bin:$PATH"`, `PYTHONUNBUFFERED=1`, `PYTHONDONTWRITEBYTECODE=1`.
 5. `EXPOSE 8000`. `CMD` igual ao `command` do serviço `api`.
-6. Nenhum segredo na imagem; `.env` nunca é copiado (`.dockerignore` com `.env`, `.git`, `tests/golden`, `data`).
+6. **(revisão final)** Multi-estágio: o estágio `base` faz tudo acima; o estágio final é escolhido por `INSTALL_DEV` (`FROM final-${INSTALL_DEV}`, com `ARG INSTALL_DEV` declarado antes do primeiro `FROM`). `final-false` (produção, padrão) acrescenta `ENV APP_ENV=production`, para a imagem sem ferramentas de desenvolvimento não herdar o `APP_ENV` aberto do `Settings` (docs e OpenAPI desligados); `final-true` não muda nada.
+7. Nenhum segredo na imagem; `.env` nunca é copiado (`.dockerignore` com `.env`, `.git`, `tests/golden`, `data` e os padrões recursivos `**/.env`, `**/.env.*`, `!.env.example`, `**/__pycache__`, `**/*.pyc`, que valem em qualquer profundidade) (ADR-0006).
 
 ### 3.5 `.env.example`
 
@@ -644,7 +669,7 @@ A Fase 0 não consome contrato de trilha. Consome estas APIs de biblioteca, **co
 |---|---|---|
 | pytest-bdd ≥ 8 | `# language: pt` na primeira linha do `.feature`; palavras-chave `Funcionalidade`, `Contexto`, `Cenário`, `Esquema do Cenário`, `Exemplos`, `Dado`, `Quando`, `Então`, `E`, `Mas`; `scenarios(*feature_paths, encoding="utf-8", features_base_dir=None)`; `parsers.parse`, `parsers.re`; argumentos reservados `datatable` (lista de listas, cabeçalho incluído) e `docstring`; `target_fixture`; tags viram marcas do pytest (com `--strict-markers` precisam estar registradas); várias tabelas `Exemplos` por esquema; **steps não podem ser `async def`** | Docs + sonda (os seis `.feature` desta spec foram lidos pelo parser do pytest-bdd 9.0.1) |
 | pytest-asyncio ≥ 1.0 | `asyncio_mode = "auto"`, `asyncio_default_fixture_loop_scope`, `asyncio_default_test_loop_scope` em `[tool.pytest.ini_options]` | Docs + sonda |
-| pytest-socket ≥ 0.8 | `--disable-socket`, `--allow-unix-socket`, marca `allow_hosts([...])` (aceita nome de host, IP ou CIDR), exceções `SocketBlockedError` e `SocketConnectBlockedError` (ambas em `pytest_socket`), aviso `SocketBlockedWarning`; a marca `allow_hosts` prevalece sobre o `--disable-socket` global; resolução de nomes também é bloqueada | Docs + sonda |
+| pytest-socket ≥ 0.8 | `--disable-socket`, `--allow-unix-socket`, marca `allow_hosts([...])` (aceita nome de host, IP ou CIDR), exceções `SocketBlockedError` e `SocketConnectBlockedError` (ambas em `pytest_socket`); **não** existe `SocketBlockedWarning` na 0.8.1 (ADR-0006); a marca `allow_hosts` prevalece sobre o `--disable-socket` global; resolução de nomes é bloqueada pelo `--disable-socket`, mas com `allow_hosts` a biblioteca guarda **só** `connect` — `getaddrinfo`, `gethostbyname`, `connect_ex`, `sendto` e `sendmsg` são guardados pela fixture de §9.1 (ADR-0006) | Docs + sonda + execução da Fase 0 |
 | SQLAlchemy 2 | `create_async_engine`, `async_sessionmaker(..., expire_on_commit=False)`, `AsyncSession`; sessão presa a uma conexão já em transação com `join_transaction_mode="create_savepoint"` (receita oficial "Joining a Session into an External Transaction"); `select(...).with_for_update(skip_locked=True)`; `sqlalchemy.dialects.postgresql.insert(...).on_conflict_do_update(index_elements=..., set_=...)` e `.on_conflict_do_nothing(...)`; `Index(..., postgresql_where=...)` | Docs + sonda (fixture transacional da §9.1) |
 | Alembic | `env.py` assíncrono do cookbook oficial (`async_engine_from_config`, `connection.run_sync(do_run_migrations)`), com compartilhamento de conexão por `config.attributes["connection"]`; `command.upgrade(cfg, "head")`, `command.downgrade(cfg, "base")`; `alembic.autogenerate.compare_metadata(MigrationContext.configure(conn), metadata)` | Docs |
 | pydantic-settings | `BaseSettings`, `SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False)`, `SecretStr`, argumento `_env_file=None` no construtor para ignorar o `.env` nos testes | Docs |
@@ -682,7 +707,8 @@ DEV_PEPPER = "dev-only-pepper-not-for-production"
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False,
+        hide_input_in_errors=True,                   # (ADR-0006)
     )
 
     app_env: Literal["development", "test", "production"] = "development"
@@ -735,9 +761,16 @@ Regras (R9):
    - Para cada par (`search_provider`,`brave_api_key`), (`llm_provider`,`openai_api_key`), (`email_verifier_provider`,`millionverifier_api_key`): se o provedor ≠ `"fake"` e (`allow_paid_providers` é falso **ou** a chave é vazia) → `CONFIG_PAID_PROVIDER_NOT_ALLOWED`.
    - Se `llm_provider == "openai"` e `llm_model == ""` → `CONFIG_LLM_MODEL_REQUIRED`.
    - Se `app_env == "production"` e (`api_key` vazio **ou** `suppression_pepper` vazio **ou** `crawler_user_agent` vazio) → `CONFIG_MISSING_SECRET`.
+   - **(ADR-0006)** Se `app_env == "production"` e `suppression_pepper`, codificado em UTF-8, tem menos de 32 bytes → `CONFIG_WEAK_SECRET`. Vem **depois** da regra anterior: pepper vazio continua sendo `CONFIG_MISSING_SECRET`. A mensagem não contém o valor do pepper. Fora de produção não há tamanho mínimo.
+   - **(ADR-0006)** Em produção, `suppression_pepper` igual a `DEV_PEPPER` → `CONFIG_WEAK_SECRET` (mesma regra e mesma mensagem do pepper curto).
+   - **(ADR-0006)** As checagens de segredo em produção (`api_key`, `suppression_pepper`, `crawler_user_agent` vazios) e a de tamanho do pepper usam o valor com `.strip()`: valor só de espaços conta como vazio, e os espaços das pontas não contam para os 32 bytes.
+   - **(ADR-0006)** `crawler_user_agent` com caractere de controle (`\x00`–`\x1f` ou `\x7f`) → `CONFIG_INVALID_VALUE`, em qualquer ambiente (validador de campo, que roda antes do validador do modelo).
+   - **(ADR-0006)** `job_default_budget_usd` e `crawl_timeout_seconds` recusam `NaN` e infinito (`allow_inf_nan=False`).
+   - **(ADR-0006)** `hide_input_in_errors=True`: o `ValidationError` não carrega o valor recebido, para não vazar segredo na mensagem.
 3. `pepper`: `suppression_pepper` em UTF-8; se vazio (só possível fora de produção), `DEV_PEPPER` em UTF-8.
 4. Segredos são `SecretStr`: `repr(settings)` e `str(settings)` nunca mostram o valor. Para usar: `settings.api_key.get_secret_value()`.
-5. `get_settings()` constrói `Settings()` (lê ambiente e `.env`). Testes nunca chamam `get_settings()`; constroem `Settings(_env_file=None, ...)` (fixture `settings`, §9.1).
+5. `get_settings()` constrói `Settings()` (lê ambiente e `.env`). Testes nunca chamam `get_settings()`; constroem `Settings(_env_file=None, ...)` (fixture `settings`, §9.1). **(ADR-0006)** Em `ValidationError`, `get_settings()` relança `ConfigError` cuja mensagem tem **só os códigos** (`CONFIG_*`, sem repetição, separados por vírgula) e cujo `error_code` é o primeiro; erro sem código `CONFIG_*` na mensagem (por exemplo valor fora do tipo) conta como `CONFIG_INVALID_VALUE`. A exceção original não é encadeada (`from None`).
+6. **(ADR-0006)** Código novo `CONFIG_INVALID_VALUE`: caractere de controle em `crawler_user_agent` e erro de validação sem código próprio em `get_settings`.
 
 #### 5.1.2 `app/core/clock.py`
 
@@ -770,7 +803,7 @@ class FrozenClock:
     async def sleep(self, seconds: float) -> None: ...  # registra em slept, avança o relógio, não espera
 ```
 
-R11: todo código de produção que precisa de data, prazo, validade (TTL), intervalo ou espera recebe um `Clock` (via `Deps.clock`). `time.sleep`, `asyncio.sleep`, `datetime.now`, `time.time` e `time.monotonic` são proibidos fora de `SystemClock`. `monotonic()` (B12) existe para o balde de fichas do `RateLimits` (T7) e para os prazos do fetcher (T4); `FrozenClock.monotonic()` avança junto com `advance` e `sleep`, o que torna esses dois testáveis sem espera real. O nome do relógio de teste é `FrozenClock` (não existe `FakeClock`).
+R11: todo código de produção que precisa de data, prazo, validade (TTL), intervalo ou espera recebe um `Clock` (via `Deps.clock`). `time.sleep`, `asyncio.sleep`, `datetime.now`, `time.time` e `time.monotonic` são proibidos fora de `SystemClock`. `monotonic()` (B12) existe para o balde de fichas do `RateLimits` (T7) e para os prazos do fetcher (T4); `FrozenClock.monotonic()` avança junto com `advance` e `sleep`, o que torna esses dois testáveis sem espera real. O nome do relógio de teste é `FrozenClock` (não existe `FakeClock`). **(ADR-0006)** `FrozenClock(start)` e `set(moment)` normalizam o instante para UTC (`astimezone(UTC)`), então `now()` sempre tem `tzinfo=UTC`, qualquer que seja o fuso recebido. `sleep(seconds)` com `seconds < 0` levanta `ValueError` **antes** de registrar em `slept` e de avançar o relógio.
 
 #### 5.1.3 `app/core/errors.py`
 
@@ -911,6 +944,32 @@ Comportamento (R8):
      \+\d{10,15}(?![0-9A-Za-z])
      ```
 
+- **(ADR-0006) Padrões extras, só para log.** Depois dos quatro grupos normativos acima, `mask_text` aplica, nesta ordem, mais quatro substituições (módulo `re`; `_SEP` = `[\s./\u2013-]`). Existem para pegar o que o log real traz e o normativo deixa passar; não valem como contrato de `normalize_*` nem de `strip_cpf`:
+
+  1. **E-mail com `@` codificado** (`%40`, sem diferenciar maiúsculas) → regra 2 de `mask`, depois de trocar `%40` por `@`:
+
+     ```text
+     [A-Za-z0-9._%+\-]+%40[A-Za-z0-9.\-]+\.[A-Za-z]{2,}
+     ```
+
+  2. **CPF com separadores variados** (ponto, barra, travessão `–`, hífen ou espaço opcionais entre os blocos) → `***.***.***-**`:
+
+     ```text
+     (?<![0-9A-Za-z./\u2013-])\d{3}_SEP?\d{3}_SEP?\d{3}_SEP?\d{2}(?![0-9A-Za-z./\u2013-])
+     ```
+
+  3. **Telefone sem DDD, com hífen** (`98765-4321`, `3456-7890`) → regra 4 de `mask`:
+
+     ```text
+     (?<![0-9A-Za-z./\u2013-])9?\d{4}[-\u2013]\d{4}(?![0-9A-Za-z./\u2013-])
+     ```
+
+  4. **Telefone com variações** (`55` opcional, `0` ou `0xx` antes do DDD, o `9` separado, até dois separadores `_SEP` entre os grupos) → regra 4 de `mask`; a expressão está em `app/core/logging.py` (`_PHONE_EXTRA`) e os casos em `test_logging.py`.
+
+  `_SEP` entra nas expressões por substituição de texto (`_SEP` vale `[\s./\u2013-]`); o código é a fonte da forma exata. CNPJ, UUID, data ISO e decimal continuam intactos (§8).
+- **(ADR-0006) `JsonFormatter` mascara a linha final.** Depois de montar o JSON, `format` aplica `mask_text` à **linha inteira**, não só aos campos de texto (pega valor que entrou por `default=str` ou por tipo não textual). Se a máscara quebrar o JSON (por exemplo, atingir um número solto), `format` valida com `json.loads` e, falhando, devolve um JSON só com os campos fixos presentes (`ts`, `level`, `logger`, `event`, `exc_type`, `error_code`) e `"redacted": true`, também mascarado. A saída é sempre JSON válido de uma linha.
+- **(ADR-0006) Erro de formatação não sobe a quem loga.** `record.getMessage()` com formato inválido (`logger.info("%d", "x")`, argumentos a mais ou a menos) não levanta no `RedactingFilter` nem no `JsonFormatter`: usa-se `str(record.msg)` sem aplicar os argumentos, mascarado por `mask_text`.
+- **(ADR-0006) Nome de campo em minúsculas.** A comparação do nome do campo extra com a lista de campos de contato (`email`, `e_mail`, `telefone`, `phone`, `cpf`, `value`, `normalized_value`, `contact`) é feita com `key.lower()`: `Email`, `CPF` e `Phone` também passam por `mask`. Só `str` e `int` seguem por `mask`; outros tipos passam por `mask_text` recursivo.
 - **CNPJ nunca é mascarado** (14 caracteres; é chave de negócio e precisa aparecer no log). UUID, data ISO e valores decimais também não devem ser alterados pelos padrões acima. Mascarar de mais é aceitável; mascarar de menos é defeito.
 - Proibido em qualquer trilha: `print` fora de `app/cli.py`, `logging.basicConfig`, logar HTML, corpo de resposta de provedor, linha de CSV ou objeto de modelo inteiro. Logue IDs e contadores.
 
@@ -965,7 +1024,8 @@ Este é o **único** validador e normalizador do projeto (B10). Nenhuma trilha t
 
 **Domínio (R3).** Um único extrator em nível de módulo: `tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, extra_suffixes=("example",))`. Nunca chame `tldextract.extract` (a função global pode buscar a lista na rede).
 
-- `normalize_fqdn(raw)` devolve o **FQDN canônico** ou `None`. Passos: (1) tira espaços das pontas; vazio → `None`; (2) se contém `://`, o esquema (antes de `://`, sem diferenciar maiúsculas) DEVE ser `http` ou `https`, senão `None`; se não contém, prefixe `//`; (3) `urllib.parse.urlsplit(...).hostname` (descarta credenciais, porta, caminho); `ValueError` ou vazio → `None`; (4) minúsculas e sem ponto final; (5) se `ipaddress.ip_address(host)` aceitar → `None`; (6) `idna.encode(host, uts46=True).decode("ascii")`; `idna.IDNAError` → `None`; (7) remove **um** prefixo `www.`; (8) cada rótulo DEVE casar com `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` e o total ter até 253 caracteres, senão `None`; (9) se o domínio registrável (abaixo) for vazio → `None` (cobre `localhost`, `empresa`, `com.br`).
+- `normalize_fqdn(raw)` devolve o **FQDN canônico** ou `None`. Passos: (1) tira espaços das pontas; vazio → `None`; (2) se contém `://`, o esquema (antes de `://`, sem diferenciar maiúsculas) DEVE ser `http` ou `https`, senão `None`; se não contém, prefixe `//`; (3) `urllib.parse.urlsplit(...).hostname` (descarta credenciais, porta, caminho); `ValueError` ou vazio → `None`; (4) minúsculas e sem ponto final; (5) se `ipaddress.ip_address(host)` aceitar → `None`; (6) `idna.encode(host, uts46=True).decode("ascii")`; `idna.IDNAError` → `None`; (7) remove **todos** os prefixos `www.` repetidos do início, até não sobrar nenhum (`www.www.empresa.example` → `empresa.example`) (ADR-0006); (8) cada rótulo DEVE casar com `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` e o total ter até 253 caracteres, senão `None`; (9) se o domínio registrável (abaixo) for vazio → `None` (cobre `localhost`, `empresa`, `com.br`).
+- **(ADR-0006)** `normalize_fqdn` é **idempotente**: se `normalize_fqdn(x)` devolve `y` não nulo, então `normalize_fqdn(y) == y`. É o passo (7) que garante isso: removendo um prefixo só, `www.www.empresa.example` viraria `www.empresa.example` e uma segunda passada mudaria o resultado.
 - `registrable_domain(raw)`: `normalize_fqdn(raw)`; se `None` → `None`; senão `extrator(fqdn).top_domain_under_public_suffix`.
 - Consequências que as trilhas DEVEM conhecer: `www.empresa.example` e `empresa.example` são o **mesmo** domínio (`fqdn = "empresa.example"`); `loja.empresa.example` é outro `fqdn` com o mesmo `registrable_domain`; sufixos privados da PSL não contam (`a.blogspot.com` → registrável `blogspot.com`); quem busca a página (T4) tenta `https://<fqdn>/` e trata o `www.` por redirecionamento ou segunda tentativa, conforme a spec 04. O prefixo `www.` existe **só** na URL buscada ou no nome consultado no DNS (a spec 03 testa `www.<fqdn>` como tentativa de host); nunca em `domains.fqdn`, em `registry_records.email_domain` nem em `CandidateDossier.fqdn` (D10, N12).
 - O pacote `idna` é dependência direta declarada no `pyproject.toml` (§3.1); não use o codec `"idna"` da biblioteca padrão (é IDNA 2003).
@@ -1022,7 +1082,7 @@ class Tariffs:
 def load_tariffs(path: Path = DEFAULT_TARIFFS_PATH) -> Tariffs: ...
 ```
 
-R10: `load_tariffs` lê com `tomllib`, valida o formato da §3.6 e levanta `ConfigError("…", error_code="CONFIG_TARIFFS_INVALID")` em qualquer violação. `unit_cost` devolve o `usd_per_unit` da entrada de `(provider, operation)` cuja vigência contém `on`; sem entrada → `TariffNotFoundError`. `cost` = `unit_cost * units`, arredondado para 6 casas com `ROUND_HALF_UP` (`Decimal.quantize(Decimal("0.000001"))`); `units < 0` → `ValueError`.
+R10: `load_tariffs` lê com `tomllib`, valida o formato da §3.6 e levanta `ConfigError("…", error_code="CONFIG_TARIFFS_INVALID")` em qualquer violação. `unit_cost` devolve o `usd_per_unit` da entrada de `(provider, operation)` cuja vigência contém `on`; sem entrada → `TariffNotFoundError`. `cost` = `unit_cost * units`, arredondado para 6 casas com `ROUND_HALF_UP` (`Decimal.quantize(Decimal("0.000001"))`); `units < 0` → `ValueError`. **(ADR-0006)** Entrada de `provider` diferente de `"fake"` com `usd_per_unit` igual a zero → `CONFIG_TARIFFS_INVALID` (tarifa zero só vale para `fake`; evita provedor pago que nunca consome orçamento). `unit_cost` e `cost` com `on` do tipo `datetime` (que é subclasse de `date`) → `TypeError`: a vigência é por dia, e comparar `datetime` com `date` daria resultado enganoso. Zero negativo (`-0`) é normalizado para `Decimal(0)`.
 
 #### 5.1.8 `app/core/usage.py`
 
@@ -1033,6 +1093,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+type MetadataValue = str | int | Decimal
+
 
 @dataclass
 class Charge:
@@ -1040,18 +1102,19 @@ class Charge:
     operation: str
     units: int                                   # unidades reservadas
     estimated_cost_usd: Decimal
-    actual_units: int | None = None
-    actual_cost_usd: Decimal | None = None
-    metadata: dict[str, str | int | float | bool] = field(default_factory=dict)
+    actual_units: int | None = None              # soma das unidades informadas por report (ADR-0006)
+    actual_cost_usd: Decimal | None = None       # soma dos custos informados por report (ADR-0006)
+    metadata: dict[str, MetadataValue] = field(default_factory=dict)   # (ADR-0006) MetadataValue = str | int | Decimal
     reported: bool = False
+    settled: bool = False                        # (ADR-0006) o BudgetGate marca True ao liquidar ou liberar o bloco
 
     def report(
         self,
         *,
         units: int | None = None,
         actual_cost_usd: Decimal | None = None,
-        metadata: dict[str, str | int | float | bool] | None = None,
-    ) -> None: ...                               # preenche os campos e marca reported=True
+        metadata: dict[str, MetadataValue] | None = None,
+    ) -> None: ...                               # valida, SOMA, mescla e marca reported=True (ADR-0006)
 
 
 current_charge: ContextVar[Charge | None]        # default None
@@ -1061,11 +1124,23 @@ def report_usage(
     *,
     units: int | None = None,
     actual_cost_usd: Decimal | None = None,
-    metadata: dict[str, str | int | float | bool] | None = None,
+    metadata: dict[str, MetadataValue] | None = None,
 ) -> None: ...                                   # chama current_charge.get().report(...); sem cobrança ativa, não faz nada
 ```
 
-`metadata` é **minimizado**: só chaves técnicas (`model`, `prompt_version`, `input_tokens`, `output_tokens`, `http_status`, `credits`). Nunca consulta de busca, e-mail, texto de página nem resposta do modelo. O uso completo está em `BudgetGate` (§5.4.8).
+**Contrato de `Charge.report` (ADR-0006).** O adaptador chama `report_usage` **uma vez por requisição HTTP efetivamente enviada** dentro do mesmo bloco de cobrança (§5.4.3); um bloco pode, portanto, receber várias chamadas. Nesta ordem:
+
+1. Se `settled` é verdadeiro (o bloco já foi liquidado ou liberado) → `RuntimeError`. A mensagem é fixa: não contém unidades, custo, chave nem valor de `metadata`.
+2. Validação, antes de alterar qualquer campo (chamada recusada não deixa efeito parcial): `units < 0` → `ValueError`; `actual_cost_usd` negativo ou não finito (`NaN`, `Infinity`; `Decimal.is_finite()` falso) → `ValueError`; `metadata` fora da regra abaixo → `ValueError`.
+3. **Soma.** `units` informado: `actual_units = (actual_units or 0) + units`. `actual_cost_usd` informado: `self.actual_cost_usd = (self.actual_cost_usd or Decimal(0)) + actual_cost_usd`. Argumento `None` não altera o campo (se nenhuma chamada informar unidades, `actual_units` continua `None` e vale o reservado, §5.4.8 item 2).
+4. **Mescla.** `metadata` informado é mesclado ao que já existe (`dict.update`: a chave repetida fica com o valor mais recente).
+5. Marca `reported = True`.
+
+Exemplo: duas requisições no mesmo bloco, `report(units=0, metadata={"http_status": 503})` e depois `report(units=1, metadata={"http_status": 200})` → `actual_units == 1`, `metadata == {"http_status": 200}`.
+
+`metadata` é **minimizado** e **fechado (ADR-0006)**: só as chaves técnicas `model`, `prompt_version`, `input_tokens`, `output_tokens`, `http_status`, `credits`, `reason` e `outcome`. Cada valor é `str` de até 64 caracteres, `int` ou `Decimal` finito. Chave fora da lista ou valor fora disso (outro tipo, `str` com mais de 64 caracteres, `Decimal` não finito) → `ValueError`, cuja mensagem pode citar o nome da chave e **nunca** o valor. Nunca consulta de busca, e-mail, texto de página nem resposta do modelo. O uso completo está em `BudgetGate` (§5.4.8). **(ADR-0006)** No código, a lista de chaves é a constante `_ALLOWED_METADATA_KEYS`, o limite é `_MAX_METADATA_STR = 64` e o tipo de valor é o alias `MetadataValue = str | int | Decimal` (`type MetadataValue`), usado em `Charge.metadata`, `report` e `report_usage`. `bool` é recusado como valor (`ValueError`, ADR-0006 P3), embora seja subclasse de `int`; `float` também é recusado (revisão final). Chave fora da lista: a mensagem é fixa e não cita a chave. `Charge.settled` é do `BudgetGate`; o adaptador nunca o altera.
+
+**(revisão final) `validate_metadata` e valores `str`.** A regra de `metadata` é a função pública `validate_metadata(metadata: dict[str, MetadataValue]) -> None` (antes só `_validate_metadata`, privada; o nome privado continua existindo), usada por `Charge.report`, por `provider_usage.settle_usage` e por `contacts.upsert_contact_check`, para que nenhum caminho grave `metadata` sem a mesma regra. Além dos limites acima, todo valor `str` deve casar `[A-Za-z0-9_.:/-]*` (sem espaço, `@`, `%`, `+` nem acento) **e** `mask_text(valor) == valor` (a redação de log não pode alterá-lo: nada que pareça telefone, CPF ou e-mail). Violação → `ValueError("valor de metadata inválido: <chave>")`, sem o valor. O tipo real de valor é `MetadataValue = str | int | Decimal`; `bool` e `float` são recusados. Onde a spec escrevia `str | int | float | bool` para `metadata_minimized` (`ContactCheckUpsert`, `settle_usage`), vale `MetadataValue`; o tipo `MetaValue` de `app/domain/models.py` (modelos de valor) não muda. **Divergência de anotação:** em `app/repositories/types.py` e na assinatura de `settle_usage` o código mantém a anotação larga `str | int | float | bool` e chama `validate_metadata` em tempo de execução (com `cast` / `type: ignore`); o comportamento é o descrito aqui, a anotação larga é uma pendência registrada (sem efeito de comportamento). (Revisão final 4, N9) `int` com `abs(v) < 10**9` (um telefone ou CPF cabe num `int`; `{"credits": 5511987654321}` → `ValueError`).
 
 #### 5.1.9 `app/core/db.py`
 
@@ -1076,7 +1151,7 @@ def create_engine(database_url: str) -> AsyncEngine: ...
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]: ...
 ```
 
-`create_engine` = `create_async_engine(database_url, pool_pre_ping=True)`. `create_session_factory` = `async_sessionmaker(engine, expire_on_commit=False)`. Padrão único de transação em todo o projeto (transações curtas, README §11):
+`create_engine` = `create_async_engine(database_url, pool_pre_ping=True, hide_parameters=True)`. (ADR-0007, D6) `hide_parameters=True` tira os parâmetros do comando da mensagem das exceções do SQLAlchemy e do log dele: o trecho de página, a URL e o valor normalizado não vazam por esse caminho. Não cobre o texto que o próprio banco devolve; por isso as validações de `add_evidence` e `decide_link` acontecem antes de qualquer SQL (§5.7). `create_session_factory` = `async_sessionmaker(engine, expire_on_commit=False)`. Padrão único de transação em todo o projeto (transações curtas, README §11):
 
 ```python
 async with deps.session_factory() as session, session.begin():
@@ -1232,6 +1307,7 @@ Notas sobre as constantes acrescentadas em 2026-12-21:
 ```python
 from collections.abc import Mapping
 
+COUNTER_MAX_VALUE = 2**31 - 1         # (revisão final) teto de cada valor
 COUNTER_KEY_PATTERN = r"^[a-z0-9_]+(\.[a-z0-9_]+)+$"
 COUNTER_KEYS: frozenset[str]          # todas as chaves da tabela de §10, já expandidas pelos enums
 
@@ -1239,7 +1315,7 @@ def is_counter_key(key: str) -> bool: ...                       # key in COUNTER
 def validate_counters(counters: Mapping[str, int]) -> None: ... # ValueError na primeira violação
 ```
 
-`COUNTER_KEYS` é montado no próprio módulo a partir da tabela de §10: as chaves literais mais as famílias expandidas (`domain.confirmed.<DomainSource em minúsculas>`, `contacts.department.<Department em minúsculas>`, `email.status.<EmailCheckStatus em minúsculas>`, `phone.status.<PhoneCheckStatus em minúsculas>`). `validate_counters` levanta `ValueError("unknown counter key: <chave>")` para chave fora do catálogo e `ValueError("invalid counter value: <chave>")` para valor que não seja `int` (o tipo exato; `bool` é recusado) ou seja negativo. Quem valida: `StepResult` (na construção, §5.4.1) e `repositories.jobs.increment_counters` (§5.7). Assim uma chave errada falha no teste de unidade da própria trilha, em vez de virar uma métrica que lê zero em silêncio (B14, R28). Chave nova é pedido à Fase 0 (§12).
+`COUNTER_KEYS` é montado no próprio módulo a partir da tabela de §10: as chaves literais mais as famílias expandidas (`domain.confirmed.<DomainSource em minúsculas>`, `contacts.department.<Department em minúsculas>`, `email.status.<EmailCheckStatus em minúsculas>`, `phone.status.<PhoneCheckStatus em minúsculas>`). `validate_counters` levanta `ValueError("unknown counter key: <chave>")` para chave fora do catálogo e `ValueError("invalid counter value: <chave>")` para valor que não seja `int` (o tipo exato; `bool` é recusado), seja negativo ou passe de `COUNTER_MAX_VALUE = 2**31 - 1` (revisão final: o teto vale por valor somado, para caber no parâmetro inteiro do banco). Quem valida: `StepResult` (na construção, §5.4.1) e `repositories.jobs.increment_counters` (§5.7). Assim uma chave errada falha no teste de unidade da própria trilha, em vez de virar uma métrica que lê zero em silêncio (B14, R28). Chave nova é pedido à Fase 0 (§12).
 
 ### 5.4 `app/domain/models.py` e `app/domain/ports.py`
 
@@ -1657,6 +1733,7 @@ Contrato de `charge`:
 7. Tarifa inexistente → `TariffNotFoundError` (antes de chamar o provedor).
 8. **"Cobrado ou não" (regra `billable` da spec 06).** Quando o provedor respondeu mas não cobra aquele resultado, o adaptador chama `report_usage(units=0)` dentro do bloco: a reserva é liquidada com custo real `0`. Quando cobra, `report_usage(units=1)` (ou nada: o padrão é o reservado).
 9. **Reserva órfã (A14).** Se o processo morre entre a entrada e a saída, fica uma linha de `provider_usage` com `actual_cost_usd` nulo e o valor preso em `reserved_usd`. Na partida do worker (processo único), `repositories.jobs.settle_orphan_reservations` liquida cada uma **pelo estimado** (a chamada pode ter sido cobrada; contar como gasto é a escolha conservadora) e marca `metadata_minimized["outcome"] = "orphan"`. Nenhuma linha nova é criada e `operation` continua sendo uma das três de §3.6.
+10. **Várias chamadas de `report` e bloco encerrado (ADR-0006).** `report_usage` pode ser chamado mais de uma vez no mesmo bloco (uma por requisição HTTP enviada): as unidades e o custo real **somam** e `metadata` é mesclada (§5.1.8); os itens 2 e 3 liquidam pelo total. Na saída do bloco, por qualquer caminho (itens 2 e 3, inclusive cancelamento), o `BudgetGate` marca `charge.settled = True` **antes** de calcular a liquidação; `report` chamado depois disso levanta `RuntimeError` (§5.1.8) e não altera o que foi liquidado. Vale para o `BudgetGate` real (T7) e para o `FakeBudgetGate` (§5.8).
 
 Como as specs 03 e 06 escrevem "reserva → chamada → reconciliação": é exatamente um bloco `async with deps.budget.charge(...)`; a reserva é a entrada, a reconciliação é a saída, a liberação é a saída com exceção sem `report`. Não há objeto de reserva para guardar nem rede de segurança para chamar.
 
@@ -1703,7 +1780,7 @@ Regras do worker que valem para todas as linhas (T7 implementa; os repositórios
 - **Posse.** Toda gravação de desfecho leva o `ClaimedItem` reservado; se a posse foi perdida (o item foi reservado de novo por expiração), a função devolve `False`, o worker soma `worker.lease_lost` e descarta o resultado, sem etapa seguinte nem contadores.
 - **Job cancelado.** A etapa em execução termina e grava o desfecho, mas `complete_item` não cria etapa seguinte quando o job não está `RUNNING` nem `PAUSED_BUDGET`, e `schedule_retry` grava `CANCELLED` em vez de `PENDING` (V07). Item que ficou `RUNNING` com a posse vencida é cancelado pela varredura `cancel_open_items` (V06, §5.7).
 - **Job pausado.** Etapa seguinte paga nasce `WAITING_BUDGET`; etapa seguinte gratuita nasce `PENDING`. Item pago devolvido por `schedule_retry` termina `WAITING_BUDGET`. Item em `WAITING_BUDGET` **não gera etapa posterior**: a empresa cujo `DOMAIN_PAID` foi estacionado não recebe `CONTACTS` nem `VALIDATE_FREE` naquele job, e os contatos importados dela não são validados nele (ADR-0004, 07 Q8; §5.2).
-- **O executor não corrige estado depois de gravar.** Depois de `complete_item`, `schedule_retry`, `fail_item` ou `mark_waiting_budget`, o worker não lê o job para "consertar" o item: os desvios acima são dos repositórios, que leem o job com trava (§5.7).
+- **O executor não corrige estado depois de gravar.** Depois de `complete_item`, `schedule_retry`, `fail_item` ou `mark_waiting_budget`, o worker não lê o job para "consertar" o item: os desvios acima são dos repositórios, que leem o job com trava (§5.7). **Exceção explícita (revisão final), uma só:** no desfecho `BudgetExceededError`, depois de `mark_waiting_budget` e de `set_job_status(PAUSED_BUDGET, expected={RUNNING})`, o worker lê o job (`get_job`) **só para decidir o estacionamento**: chama `park_paid_items(job)` apenas se o job ficou `PAUSED_BUDGET` (um job cancelado entre a negação e a gravação não estaciona nada). Isso não conserta o item, que já está gravado; é a mesma decisão que `set_job_status` já tomou, lida de volta. Nenhuma outra leitura do job depois de gravar é permitida.
 - **Etapa sem handler registrado** → `FAILED` com `WORKER_HANDLER_NOT_REGISTERED`.
 
 Obrigações do handler (R21):
@@ -1968,8 +2045,9 @@ Restrições: `UNIQUE (fqdn)`; `CHECK fqdn_lower` (`fqdn = lower(fqdn)`); `CHECK
 | `inherited` | `BOOLEAN` | não | `false` | herança por raiz de CNPJ |
 | `rule_version` | `TEXT` | sim | | versão da regra ou do prompt que decidiu |
 | `confidence` | `NUMERIC(4,3)` | sim | | |
-| `reasons` | `JSONB` | não | `'[]'` | lista de códigos curtos; sem dado pessoal |
+| `reasons` | `JSONB` | não | `'[]'` | lista de códigos curtos; sem dado pessoal. (ADR-0007) Máximo de 10 itens por decisão. Autor `RULE` ou `LLM`: cada item casa com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`. Autor `HUMAN`: cada item de 1 a 500 caracteres, sem caractere de controle (nota da revisão manual, spec 08). Validação em `decide_link` (§5.7); texto livre só vem de `HUMAN` |
 | `checked_at` | `TIMESTAMPTZ` | sim | | data da última decisão |
+| `evidence_seq_at_decision` | `BIGINT` | sim | | (ADR-0007) maior `company_domain_evidence.seq` ligado ao vínculo no momento da última decisão; `0` se não havia nenhum; nulo enquanto `CANDIDATE`. Gravado só por `decide_link` |
 | `created_at` | `TIMESTAMPTZ` | não | | |
 | `updated_at` | `TIMESTAMPTZ` | não | | |
 
@@ -1989,7 +2067,7 @@ Restrições: `UNIQUE (company_id, domain_id, kind)`; `CHECK confidence` (`confi
 | `excerpt` | `TEXT` | não | | trecho mínimo; o HTML nunca é guardado |
 | `content_hash` | `CHAR(64)` | não | | SHA-256 do conteúdo (fórmula abaixo) |
 
-`content_hash = sha256_hex(f"{kind}|{source_url}|{excerpt}")` (o valor do enum, a URL e o trecho, separados por `|`).
+(ADR-0007) `content_hash = sha256_hex(f"{kind}\x1f{source_url}\x1f{excerpt}")`: o valor do enum, a URL e o trecho, separados pelo caractere de controle `\x1f` (separador de unidade, U+001F). O separador anterior, `|`, pode aparecer na URL e no trecho e deixava dois conteúdos diferentes com o mesmo hash. A mesma fórmula vale no recálculo feito pela supressão (§5.7).
 
 Restrições: `CHECK excerpt_len` (`char_length(excerpt) <= 300`); `CHECK content_hash` (`content_hash ~ '^[0-9a-f]{64}$'`). Índices: `(domain_id)`; `(company_id)`; únicos parciais `uq_evidence_domain_hash (domain_id, content_hash) WHERE company_id IS NULL` e `uq_evidence_company_hash (domain_id, company_id, content_hash) WHERE company_id IS NOT NULL`.
 
@@ -1999,8 +2077,11 @@ Restrições: `CHECK excerpt_len` (`char_length(excerpt) <= 300`); `CHECK conten
 |---|---|---|---|
 | `company_domain_id` | `UUID` | não | FK `company_domains.id` `ON DELETE CASCADE` |
 | `evidence_id` | `UUID` | não | FK `evidence.id` `ON DELETE CASCADE` |
+| `seq` | `BIGINT` | não | (ADR-0007) `GENERATED ALWAYS AS IDENTITY`; ordem em que a ligação foi criada. O banco gera; só a fusão de evidências da supressão o informa (`OVERRIDING SYSTEM VALUE`, §5.7 `suppression.py`, P8) |
 
 PK composta `(company_domain_id, evidence_id)`. Índice: `(evidence_id)`.
+
+(ADR-0007) `seq` é o que define "evidência nova" em `decide_link` (§5.7): uma ligação é nova para um vínculo quando `seq > company_domains.evidence_seq_at_decision`. Não depende de relógio. Religar a mesma evidência ao mesmo vínculo não cria linha (`ON CONFLICT DO NOTHING`) e, portanto, não gera `seq` novo. No ORM a coluna é declarada com `sqlalchemy.Identity(always=True)`. As duas colunas desta rodada (`seq` e `company_domains.evidence_seq_at_decision`) entram na migração `0001_initial.py`, como as do ADR-0005: não há migração `0002`.
 
 #### `contacts`
 
@@ -2057,7 +2138,7 @@ Restrições: `CHECK status_by_type` (`(type = 'EMAIL' AND status IN ('NOT_CHECK
 | `seeded_at` | `TIMESTAMPTZ` | sim | | preenchido quando a semeadura terminou (idem) |
 | `created_at` | `TIMESTAMPTZ` | não | | |
 | `started_at` | `TIMESTAMPTZ` | sim | | |
-| `finished_at` | `TIMESTAMPTZ` | sim | | preenchido ao entrar em estado terminal **ou**, em job `PAUSED_BUDGET`, quando o trabalho gratuito acabou (§5.2) |
+| `finished_at` | `TIMESTAMPTZ` | sim | | preenchido ao entrar em estado terminal **ou**, em job `PAUSED_BUDGET`, quando o trabalho gratuito acabou (§5.2). (ADR-0007) Uma vez preenchido não muda: vale a primeira data de término |
 
 Restrições: `UNIQUE (idempotency_key)`; `CHECK money` (`budget_usd >= 0 AND reserved_usd >= 0 AND spent_usd >= 0`); `CHECK max_companies` (`max_companies IS NULL OR max_companies > 0`). Índices: `(status)`; `(import_id)`.
 
@@ -2121,6 +2202,8 @@ Regras comuns (valem para todas as funções abaixo):
 - Toda escrita em tabela compartilhada passa por aqui. Se a trilha precisa de uma escrita que não existe, pede (§12); não escreve SQL de `INSERT`/`UPDATE`/`DELETE` no próprio pacote.
 - Leituras: as poucas listadas aqui são as usadas por mais de uma trilha. Leituras específicas ficam no pacote da trilha, com `select()` sobre `app.repositories.models`.
 - Entradas compostas são `@dataclass(frozen=True, slots=True, kw_only=True)` em `app/repositories/types.py`.
+- (ADR-0007) **Erro sem dado.** Os `ValueError` criados ou alterados pelo ADR-0007 (`decide_link`, `attach_evidence`, `add_evidence`) têm mensagem fixa, em inglês, sem o valor recusado (nem trecho, URL, e-mail, telefone, `id` ou item de lista). Essas validações de entrada rodam **antes** de qualquer comando SQL, para que valor inválido não chegue ao banco e volte na mensagem de erro dele. Como segunda barreira, o engine é criado com `hide_parameters=True`: `create_async_engine(database_url, pool_pre_ping=True, hide_parameters=True)`. Isto vale sobre o texto de §5.1.9, que ainda mostra a chamada sem o argumento. Com ele, o SQLAlchemy não escreve os parâmetros do comando no log nem na mensagem das exceções que levanta.
+- (ADR-0007) **Ordem de travas nos vínculos.** Quem trava mais de uma destas linhas na mesma transação trava nesta ordem: `companies`, depois `domains`, depois `company_domains`. Os detalhes estão em `decide_link`, `recompute_company_domain_state` e `mark_shared`.
 
 ```python
 # app/repositories/types.py  (todas: @dataclass(frozen=True, slots=True, kw_only=True))
@@ -2195,7 +2278,7 @@ class ContactCheckUpsert:
     provider: str
     line_type: PhoneLineType | None = None
     expires_at: datetime | None = None
-    metadata_minimized: dict[str, str | int | float | bool] = field(default_factory=dict)
+    metadata_minimized: dict[str, MetadataValue] = field(default_factory=dict)   # (revisão final) §5.1.8; a anotação do código ainda é a larga
 
 class SuppressionOutcome:
     created: bool                            # False se o hash já estava na lista
@@ -2302,7 +2385,14 @@ async def count_linked_roots(session, domain_id: UUID) -> int: ...
 - `set_dns_result`: grava só os argumentos não nulos e `checked_at = now`.
 - Estado de e-mail do domínio (A12): não há tipo `DomainMailState`. A T6 lê `mx_status`, `catch_all` e `checked_at` da `DomainRow` (`get_domain_by_fqdn`) e grava com `set_dns_result` e `set_catch_all`.
 - `mark_shared` é também o "rebaixamento em massa dos vínculos de um domínio" que a spec 03 procura (R27 dela).
-- `mark_shared`: se já é compartilhado, não faz nada e devolve `[]`. Senão: `is_shared = true`, `shared_reason = reason`; todo vínculo `CONFIRMED` desse domínio com `decided_by` diferente de `HUMAN` vira `REVIEW_REQUIRED` (`reasons` ganha `"DOMAIN_SHARED"`); para cada empresa afetada chama `recompute_company_domain_state(..., force=True)`; devolve os `company_id` afetados. Nunca desfaz o compartilhamento.
+- `mark_shared`: se já é compartilhado, não faz nada e devolve `[]`. Senão: `is_shared = true`, `shared_reason = reason`; todo vínculo `CONFIRMED` desse domínio com `decided_by` diferente de `HUMAN` vira `REVIEW_REQUIRED`; para cada empresa afetada chama `recompute_company_domain_state(..., force=True)`; devolve os `company_id` afetados. Nunca desfaz o compartilhamento.
+- `mark_shared`, motivo (ADR-0007): `"DOMAIN_SHARED"` é **acrescentado** ao fim das `reasons` que o vínculo já tinha (não as substitui; se já está na lista, não repete). `decided_by`, `checked_at`, `confidence`, `rule_version` e `evidence_seq_at_decision` do vínculo não mudam; `updated_at = now`. É esse motivo que tira o vínculo da zona cinzenta do LLM (`decide_link`, passo 4) e que `decide_link` não apaga (passo 7).
+- `mark_shared`, travas (ADR-0007), nesta ordem, para respeitar a ordem de `decide_link` (empresa antes do domínio):
+  1. lê, sem trava, os `company_id` com vínculo a esse domínio (qualquer status) e trava essas empresas em ordem crescente de `id`: `SELECT id FROM companies WHERE id = ANY(:ids) ORDER BY id FOR UPDATE`;
+  2. grava `is_shared` e `shared_reason` (`UPDATE domains … WHERE id = :domain_id AND is_shared = false`). Esse comando espera toda `decide_link` em andamento sobre o domínio (que o tem em `FOR SHARE`). Se nenhuma linha foi alterada (outra transação marcou antes), devolve `[]`;
+  3. **relê** os vínculos `CONFIRMED` não humanos do domínio com `FOR UPDATE`, em ordem de `(company_id, id)`: a releitura enxerga o que as decisões esperadas no passo 2 confirmaram;
+  4. empresa que aparece no passo 3 e não foi travada no passo 1 é travada agora, em ordem de `id`. É o único ponto fora da ordem empresa → domínio; se coincidir com uma `decide_link` dessa empresa, o Postgres detecta o deadlock e aborta uma das duas transações, sem gravar estado inconsistente;
+  5. rebaixa os vínculos do passo 3 e recalcula cada empresa afetada, em ordem de `id`, com `recompute_company_domain_state(..., force=True)`.
 - `count_linked_roots`: número de `cnpj_root` distintos entre as empresas com vínculo (qualquer status diferente de `REJECTED`) ao domínio. Usado para `SHARED_DOMAIN_ROOT_THRESHOLD`.
 
 #### `app/repositories/company_domains.py`
@@ -2318,37 +2408,65 @@ async def recompute_company_domain_state(session, company_id: UUID, *, now: date
 ```
 
 - `propose_link` (R16): insere com `status = CANDIDATE`, `decided_by = NULL`. Se o vínculo `(company_id, domain_id, kind)` já existe: **não** muda `status`, `decided_by` nem nada da decisão; troca `source` só se a nova for mais forte (`DOMAIN_SOURCE_STRENGTH`). Devolve o `id`.
-- `decide_link` (R26): grava a decisão se o vínculo não existe, ou se `DECIDED_BY_AUTHORITY[data.decided_by] >= DECIDED_BY_AUTHORITY[atual.decided_by]`, ou na **exceção da zona cinzenta**: `data.decided_by == LLM`, `atual.decided_by == RULE` e `atual.status == REVIEW_REQUIRED` (o matcher só atua aí, README §7; o portão determinístico da T3 já rodou antes da gravação). Caso contrário não altera nada e devolve `False`. Ao gravar: `status`, `decided_by`, `inherited`, `rule_version`, `confidence`, `reasons`, `checked_at = now`, `updated_at = now`; `source` segue a regra de `propose_link`. `data.status == CANDIDATE` → `ValueError`. Quem decide chama `recompute_company_domain_state` na mesma transação; `decide_link` só o chama sozinho no caso do item 3 abaixo.
+- `decide_link` (R26; passos reescritos pelo ADR-0007): devolve `True` se gravou a decisão e `False` se não alterou nada. `data.status == CANDIDATE` → `ValueError`. Quem decide chama `recompute_company_domain_state` na mesma transação; `decide_link` só o chama sozinho no passo 8. Os passos rodam nesta ordem, e o primeiro que devolve encerra a função:
 
-  Ordem de avaliação de `decide_link` quando o vínculo existe (a primeira linha que casa decide; `atual` é a linha lida com `SELECT … FOR UPDATE`):
+  1. **Validação das `reasons` (ADR-0007), antes de qualquer SQL.** O formato depende do autor, porque `HUMAN` grava, pela revisão manual da spec 08, uma nota livre que o código curto não comporta. Qualquer violação → `ValueError("invalid reasons")`, mensagem fixa: não contém o item recusado, o tamanho nem a posição. Lista vazia é aceita. Em todos os autores, no máximo 10 itens e todos `str`.
+     - `data.decided_by` em `RULE` ou `LLM`: cada item casa **por inteiro** (`re.fullmatch`) com `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$` (código em maiúsculas, com sufixo opcional em minúsculas depois de `:`, como `BLOCKLISTED:news`). Isto exclui texto livre, espaço, e-mail e `manual_review` em minúsculas.
+     - `data.decided_by == HUMAN`: cada item tem de 1 a 500 caracteres e nenhum caractere de controle (categoria Unicode `Cc`: `\x00`–`\x1f` e `\x7f`–`\x9f`, inclusive quebra de linha e tabulação). É o único lugar em que texto livre entra em `reasons`; por isso a exportação da revisão (spec 08) trata o campo como entrada não confiável (fórmula de planilha, §5.7 da spec 08).
+  2. **Travas (ADR-0007), sempre nesta ordem, exista ou não o vínculo:**
+     1. a empresa: `SELECT id FROM companies WHERE id = :company_id FOR UPDATE`;
+     2. o domínio, lendo `is_shared`: `SELECT is_shared FROM domains WHERE id = :domain_id FOR SHARE`;
+     3. o vínculo: `SELECT … FROM company_domains WHERE company_id = … AND domain_id = … AND kind = … FOR UPDATE`. A linha lida é `atual` (pode não existir).
 
-  1. **Guarda do confirmado por IA (V12).** `atual.status == CONFIRMED`, `atual.decided_by == LLM`, `data.decided_by == RULE` e `data.status != CONFIRMED`: grava **só se existe evidência nova**; sem ela não altera nada e devolve `False`. `RULE` confirmando (`data.status == CONFIRMED`) não cai nesta linha e é gravada pela regra de autoridade.
-  2. Regra de autoridade e exceção da zona cinzenta, como acima.
+     A trava da empresa serializa todas as decisões e recálculos da mesma empresa (é o que sustenta R34 sob concorrência). A trava do domínio impede que `mark_shared` grave `is_shared` no meio de uma decisão: `mark_shared` espera a decisão terminar e a enxerga ao reler. Nenhuma função deste pacote trava nessas tabelas em outra ordem (`mark_shared`: ver `domains.py`). Empresa ou domínio inexistente: nada muda em relação a antes (a inserção falha pela FK). As travas pressupõem o isolamento padrão do Postgres (`READ COMMITTED`).
+  3. **Guarda do domínio compartilhado (ADR-0007).** `is_shared` verdadeiro, `data.status == CONFIRMED` e `data.decided_by != HUMAN` → `False`. Em domínio compartilhado só `HUMAN` grava `CONFIRMED`; `RULE` e `LLM` continuam podendo gravar `REVIEW_REQUIRED` e `REJECTED`, sujeitos aos passos seguintes.
+  4. **Restrição do LLM (ADR-0007).** Vale quando `data.decided_by == LLM` e substitui, para esse autor, a regra de autoridade do passo 6. O LLM **nunca cria vínculo**: `atual` inexistente → `False`. Com `atual` existente, segue para a gravação (passo 7) só se uma destas condições vale; senão → `False`:
+     - (a) **zona cinzenta de verdade:** `atual.status == REVIEW_REQUIRED`, `atual.decided_by == RULE` e `"DOMAIN_SHARED"` não está em `atual.reasons` (o matcher só atua aí, README §7; o portão determinístico da T3 já rodou antes da gravação);
+     - (b) `atual.decided_by == LLM` (o LLM regrava decisão própria, com qualquer status).
 
-  **Evidência nova** (definição verificável, uma consulta): existe linha em `company_domain_evidence` ligada a este vínculo cuja evidência tem `captured_at > atual.checked_at`:
+     (ADR-0007, P6) A condição (b) vale **mesmo** que as `reasons` tenham `DOMAIN_SHARED`: o vínculo confirmado por `LLM` e rebaixado por `mark_shared` (`REVIEW_REQUIRED`, `decided_by = LLM`, com `DOMAIN_SHARED`) aceita nova decisão do `LLM`, mas nunca `CONFIRMED` (passo 3). Resta ao LLM `REJECTED` ou `REVIEW_REQUIRED`, o lado seguro; aceito pelo dono.
+
+     Portanto o LLM recebe `False` sobre vínculo `CANDIDATE` (nenhuma regra avaliou), sobre vínculo decidido por `HUMAN`, sobre vínculo `CONFIRMED` ou `REJECTED` por `RULE` e sobre vínculo em revisão por domínio compartilhado.
+  5. **Guarda do confirmado por IA (V12; definição de evidência nova trocada pelo ADR-0007).** `atual.status == CONFIRMED`, `atual.decided_by == LLM`, `data.decided_by == RULE` e `data.status != CONFIRMED`: grava **só se existe evidência nova**; sem ela → `False`. `RULE` confirmando (`data.status == CONFIRMED`) não cai neste passo e segue para o passo 6.
+  6. **Autoridade** (`data.decided_by` igual a `RULE` ou `HUMAN`): grava se `atual` não existe (cria o vínculo), se `atual.decided_by` é nulo (`CANDIDATE`) ou se `DECIDED_BY_AUTHORITY[data.decided_by] >= DECIDED_BY_AUTHORITY[atual.decided_by]`; senão → `False`.
+  7. **Gravação.** `status`, `decided_by`, `inherited`, `rule_version`, `confidence`, `reasons`, `checked_at = now`, `updated_at = now`; `source` segue a regra de `propose_link`. (ADR-0007) Mais duas regras:
+     - `evidence_seq_at_decision = (SELECT COALESCE(MAX(seq), 0) FROM company_domain_evidence WHERE company_domain_id = :atual_id)`, em **toda** decisão gravada, de qualquer autor; `0` quando o vínculo é criado agora ou não tem evidência ligada.
+     - **`DOMAIN_SHARED` não é apagado:** se `is_shared` é verdadeiro, `"DOMAIN_SHARED"` está em `atual.reasons` e não está em `data.reasons`, as `reasons` gravadas são `data.reasons` seguidas de `"DOMAIN_SHARED"`. Vale para qualquer autor, inclusive `HUMAN`. O limite de 10 itens do passo 1 é da entrada; este acréscimo não é recusado.
+  8. **Invariante R34 (V12): empresa com `domain_state = CONFIRMED` tem pelo menos um vínculo `CONFIRMED`.** Quando a decisão gravada tira o vínculo de `CONFIRMED` (`atual.status == CONFIRMED` e `data.status != CONFIRMED`), `decide_link` chama, na mesma transação, `recompute_company_domain_state(session, data.company_id, now=now, force=True)`. Só `decide_link` e `mark_shared` tiram vínculo de `CONFIRMED`, e os dois recalculam com `force=True` com a empresa travada; por isso o invariante vale ao fim de toda transação, também quando duas rodam ao mesmo tempo (ADR-0007). Quem chama pode chamar `recompute_company_domain_state` de novo (T8 chama): é idempotente.
+
+  **Evidência nova (ADR-0007; substitui a definição por `captured_at > atual.checked_at` do ADR-0004, V12).** Existe ligação deste vínculo criada depois da última decisão, medida pela sequência e não pelo relógio:
 
   ```sql
   SELECT EXISTS (
     SELECT 1 FROM company_domain_evidence cde
-    JOIN evidence e ON e.id = cde.evidence_id
-    WHERE cde.company_domain_id = :atual_id AND e.captured_at > :atual_checked_at
+    WHERE cde.company_domain_id = :atual_id
+      AND cde.seq > COALESCE(:atual_evidence_seq_at_decision, 0)
   )
   ```
 
-  Ou seja: quem reavalia por regra grava a evidência com `add_evidence` (`captured_at = now` da leitura), liga ao vínculo com `attach_evidence` e **só então** chama `decide_link`, tudo na mesma transação. Não conta: evidência não ligada ao vínculo; evidência com `captured_at <= atual.checked_at` (a que já sustentava a decisão); evidência repetida (`add_evidence` devolve o `id` existente sem mudar `captured_at`). `decide_link` não olha o `kind` da evidência: avaliar se ela justifica o rebaixamento é de quem decide (T3). `mark_shared` não passa por `decide_link` e continua rebaixando vínculo `CONFIRMED` não humano (o compartilhamento é o fato novo).
+  Ou seja: quem reavalia por regra grava a evidência com `add_evidence`, liga ao vínculo com `attach_evidence` e **só então** chama `decide_link`, tudo na mesma transação. `captured_at` e `checked_at` não entram na conta. Não conta: evidência não ligada a **este** vínculo; ligação que já existia quando a decisão atual foi gravada; evidência repetida (`add_evidence` devolve o `id` existente e `attach_evidence` não cria ligação nova, logo não há `seq` novo). `decide_link` não olha o `kind` da evidência: avaliar se ela justifica o rebaixamento é de quem decide (T3). `mark_shared` não passa por `decide_link` e continua rebaixando vínculo `CONFIRMED` não humano (o compartilhamento é o fato novo).
 
-  3. **Invariante R34 (V12): empresa com `domain_state = CONFIRMED` tem pelo menos um vínculo `CONFIRMED`.** Quando `decide_link` grava uma decisão que tira o vínculo de `CONFIRMED` (`atual.status == CONFIRMED` e `data.status != CONFIRMED`), ele chama, na mesma transação, `recompute_company_domain_state(session, data.company_id, now=now, force=True)`. Só `decide_link` e `mark_shared` tiram vínculo de `CONFIRMED`, e os dois recalculam com `force=True`; por isso o invariante vale ao fim de toda transação. Quem chama pode chamar `recompute_company_domain_state` de novo (T8 chama): é idempotente.
-- `attach_evidence`: `INSERT … ON CONFLICT DO NOTHING` em `company_domain_evidence`.
+  **Limitação aceita (ADR-0007).** A evidência ligada ao vínculo **antes** de uma decisão lenta do LLM não conta como nova, mesmo que o modelo não a tenha visto: o `seq` dela é menor ou igual ao `evidence_seq_at_decision` gravado quando o LLM decide. A regra não rebaixa esse vínculo; ele fica para a revisão humana (`HUMAN` não passa pela guarda).
+- `attach_evidence` (ADR-0007): antes de inserir, lê o vínculo e todas as evidências pedidas e confere **cada uma**: `evidence.domain_id == vínculo.domain_id`, e `evidence.company_id` nulo **ou** igual a `vínculo.company_id`. Qualquer diferença, vínculo inexistente ou evidência inexistente → `ValueError("evidence does not belong to link")`, mensagem fixa, sem `id`, URL nem trecho; nesse caso nenhuma ligação é inserida (valida tudo antes de gravar). Depois: `INSERT … ON CONFLICT DO NOTHING` em `company_domain_evidence`, na ordem de `evidence_ids`; o banco gera `seq`. Lista vazia não toca no banco.
 - `get_link_by_id`: usado pela T8 ao aplicar decisões de revisão (o CSV traz `company_domain_id`); `for_update=True` trava a linha. A decisão humana é gravada com `decide_link(decided_by=HUMAN)` seguido de `recompute_company_domain_state(force=True)`; não existe `set_manual_decision`.
-- `recompute_company_domain_state`: olha os vínculos da empresa (qualquer `kind`): algum `CONFIRMED` → `CONFIRMED`; senão algum `REVIEW_REQUIRED` → `REVIEW_REQUIRED`; senão, **sem** `force`, mantém o estado atual, e **com** `force=True` grava `FREE_EXHAUSTED` se `companies.last_search_at` é nulo, senão `NOT_FOUND` (é a tabela da spec 08 R21; sem essa linha uma empresa `CONFIRMED` que perde o único vínculo confirmado ficaria `CONFIRMED`, contra R34). Grava com `set_domain_state(..., force=force)` e devolve o estado resultante. Sem `force`, a empresa `CONFIRMED` não sai de `CONFIRMED` por esta função (guarda de `set_domain_state`); isso não fere R34 porque toda escrita que tira vínculo de `CONFIRMED` recalcula com `force=True`. Os estados `FREE_EXHAUSTED` e `NOT_FOUND` são gravados pela T3 com `set_domain_state`.
+- `recompute_company_domain_state`: (ADR-0007) primeiro trava a empresa (`SELECT id FROM companies WHERE id = :company_id FOR UPDATE`; se quem chamou já a travou na mesma transação, como `decide_link` e `mark_shared`, a trava é a mesma e não há espera), e só depois lê os vínculos: assim duas transações que mexem em vínculos diferentes da mesma empresa não calculam o estado uma sem ver a outra. Em seguida olha os vínculos da empresa (qualquer `kind`): algum `CONFIRMED` → `CONFIRMED`; senão algum `REVIEW_REQUIRED` → `REVIEW_REQUIRED`; senão, **sem** `force`, mantém o estado atual, e **com** `force=True` grava `FREE_EXHAUSTED` se `companies.last_search_at` é nulo, senão `NOT_FOUND` (é a tabela da spec 08 R21; sem essa linha uma empresa `CONFIRMED` que perde o único vínculo confirmado ficaria `CONFIRMED`, contra R34). Grava com `set_domain_state(..., force=force)` e devolve o estado resultante. Sem `force`, a empresa `CONFIRMED` não sai de `CONFIRMED` por esta função (guarda de `set_domain_state`); isso não fere R34 porque toda escrita que tira vínculo de `CONFIRMED` recalcula com `force=True`. Os estados `FREE_EXHAUSTED` e `NOT_FOUND` são gravados pela T3 com `set_domain_state`.
 
 #### `app/repositories/evidence.py`
 
 ```python
-async def add_evidence(session, data: EvidenceCreate) -> UUID: ...
+async def add_evidence(session, data: EvidenceCreate, *, now: datetime) -> UUID: ...   # (ADR-0007) ganhou `now`
 ```
 
-Calcula `content_hash`; `len(excerpt) > EVIDENCE_EXCERPT_MAX_CHARS` → `ValueError`; se já existe evidência com o mesmo `(domain_id, company_id, content_hash)`, devolve o `id` existente sem inserir.
+Calcula `content_hash` (fórmula de §5.6, separador `\x1f`); `len(excerpt) > EVIDENCE_EXCERPT_MAX_CHARS` → `ValueError`; (revisão final 4, N4) `len(source_url) > 2048` → `ValueError("source_url acima de 2048 caracteres")` (limita o custo da busca do valor na URL; nenhum `.feature` nem spec de trilha usa URL maior); se já existe evidência com o mesmo `(domain_id, company_id, content_hash)`, devolve o `id` existente sem inserir (e sem mudar `captured_at`).
+
+(ADR-0007) Recusas novas, todas **antes de qualquer SQL** e com `ValueError` de mensagem fixa, que não contém o trecho, a URL nem a data:
+
+| Condição | Mensagem |
+|---|---|
+| `"\x00"` ou `"\x1f"` em `data.excerpt` ou em `data.source_url` (ADR-0007, P7: `\x1f` é o separador de `content_hash`, §5.6; sem a recusa, dois conteúdos diferentes poderiam ter o mesmo hash) | `"invalid evidence text"` |
+| `data.captured_at > now` (data de captura no futuro) | `"captured_at in the future"` |
+
+`now` é o relógio de quem chama (`deps.clock.now()`), como nas demais funções deste pacote; `captured_at == now` é aceito. `captured_at` continua sendo só registro (exportação, auditoria): não decide mais o que é evidência nova (`decide_link`). A mudança de assinatura alcança quem chama `add_evidence`: specs 03 e 04 (ADR-0007, P3).
 
 #### `app/repositories/contacts.py`
 
@@ -2361,7 +2479,7 @@ async def get_contact_checks(session, keys: Sequence[tuple[ContactType, str]]
 async def list_contacts_for_validation(session, company_id: UUID) -> list[ContactRow]: ...
 ```
 
-- `upsert_contact` é a única escrita de contato: não existem `upsert_site_contact`, `SiteEvidenceDraft` nem `UpsertOutcome` (A10). Contato de site: primeiro `add_evidence`, depois `upsert_contact(evidence_id=...)`. Contato do cadastro da Receita (ADR-0005): `upsert_contact` com `origin=REGISTRY` e `company_id`, sem `evidence_id` (não há página). Retorno `None` significa **suprimido** (nada foi gravado), para qualquer origem.
+- `upsert_contact` é a única escrita de contato: não existem `upsert_site_contact`, `SiteEvidenceDraft` nem `UpsertOutcome` (A10). Contato de site: primeiro `add_evidence`, depois `upsert_contact(evidence_id=...)`. Contato do cadastro da Receita (ADR-0005): `upsert_contact` com `origin=REGISTRY` e `company_id`, sem `evidence_id` (não há página). Retorno `None` significa **suprimido** (nada foi gravado no contato), para qualquer origem; `upsert_contact` de valor suprimido **não escreve nada**, nem na evidência (revisão final 4; abaixo).
 - `get_contact_checks`: leitura em lote por `(type, value_hash)`; chave sem linha fica fora do dicionário.
 - `list_contacts_for_validation` (A12): os contatos da empresa (`company_id`) mais os de todo domínio com vínculo `CONFIRMED` a ela, sem repetição de linha, ordenados por `(type, normalized_value)`. É a definição de "contatos de uma empresa" do README §9.
 
@@ -2369,6 +2487,7 @@ async def list_contacts_for_validation(session, company_id: UUID) -> list[Contac
 - Consequência para `IMPORT` × `REGISTRY` (os dois têm a empresa como dono e disputam o mesmo índice `uq_contacts_company_value`): o mesmo valor para a mesma empresa é **uma** linha, e a origem é a de quem gravou primeiro (na ordem normal de operação, `IMPORT`, porque a carga da Receita roda depois da importação). O mesmo valor publicado no site é outra linha (dono = domínio, origem `SITE`); na exportação a spec 08 emite esse valor uma vez só, pela linha `SITE`.
 - A exclusão por supressão não é função deste módulo: é feita por inteiro em `suppression.add_suppression` (abaixo).
 - `upsert_contact_check` (R16): chave `(type, value_hash)`. Grava e devolve `True`, exceto quando existe linha **não expirada** (`expires_at` nulo ou `> now`) com `provider != "local"` e o novo `provider == "local"`: resultado pago não é rebaixado por validação local; devolve `False`. `status` incompatível com `type`, ou `line_type` em e-mail → `ValueError`. `checked_at = now`.
+- **(revisão final) Valor suprimido e trava por valor.** `upsert_contact` e `upsert_contact_check` tomam, antes de ler `suppression_list`, a trava **compartilhada** `lock_value(session, type, value_hash, shared=True)` (`pg_advisory_xact_lock_shared(hashtextextended('<type>:<hash>', 0))`); `add_suppression` toma a **exclusiva** da mesma chave. Assim as gravações não se bloqueiam entre si (nenhum impasse por ordem de valores) e a supressão espera todas elas, sem janela entre "li que não estava suprimido" e "gravei". `upsert_contact` com valor suprimido devolve `None` e **não grava nada**, nem toca a evidência (revisão final 4: o "scrub" que a revisão final 1 pôs aqui foi desfeito; ele causava FK quebrada para o contato seguinte da mesma página, impasse com a supressão de outro valor e redação de evidência de outro domínio). **Contrato da T4 (aviso):** a reentrada de valor suprimido em evidência é barrada **antes**, pela T4: consulta a supressão (`SuppressionChecker`) sobre cada valor encontrado e **não** chama `add_evidence` com trecho nem URL que contenham valor suprimido. A rede de segurança é a próxima `add_suppression` do mesmo valor, que redige a evidência do escopo. `upsert_contact_check` com valor suprimido não grava e devolve `False` (o mesmo `False` de "não rebaixa resultado pago"). `upsert_contact_check` valida `metadata_minimized` com `validate_metadata` (§5.1.8) antes de gravar e converte `Decimal` em `str` no JSONB.
 
 #### `app/repositories/suppression.py`
 
@@ -2378,14 +2497,28 @@ async def add_suppression(session, *, contact_type: ContactType, normalized_valu
 async def suppressed_hashes(session, contact_type: ContactType, hashes: Sequence[str]) -> set[str]: ...
 ```
 
-`add_suppression` (R17) recebe o valor **normalizado**, calcula o hash e faz tudo na transação de quem chamou:
+`add_suppression` (R17) recebe o valor **normalizado**, calcula o hash e faz tudo na transação de quem chamou. (Revisão final) **Passo 0:** `_validate_value` recusa com `ValueError("valor de supressão inválido")` (mensagem fixa, sem o valor) o que não é a forma normalizada: e-mail com `normalize_email(v) != v`; telefone com `normalize_phone_br(v) != v` ou com menos de 10 dígitos. A mesma validação vale para `value_patterns` e `redact_excerpt`. **Passo 0b:** toma a trava exclusiva `lock_value(session, type, value_hash)` (§5.7 `contacts.py`).
 
 1. Insere `(type, value_hash, reason, created_at)` com `ON CONFLICT DO NOTHING` (`created` diz se inseriu; `reason` e `created_at` originais são mantidos).
 2. Apaga todo contato com aquele `(type, value_hash)`, de empresa ou de domínio, guardando os `evidence_id`.
 3. Apaga a linha de `contact_checks` com aquele `(type, value_hash)`.
-4. Para cada evidência guardada: se nenhuma linha de `contacts` nem de `company_domain_evidence` ainda a referencia, apaga a evidência; senão, troca no `excerpt` toda ocorrência do valor por `[suprimido]` (e-mail: sem diferenciar maiúsculas; telefone: qualquer trecho cujos dígitos, comparados só como dígitos, formem o número nacional ou o E.164) e recalcula `content_hash`.
+4. Para cada evidência guardada: se nenhuma linha de `contacts` nem de `company_domain_evidence` ainda a referencia, apaga a evidência; senão, **substitui o trecho inteiro** por `[suprimido]` (revisão final: não mais só a ocorrência do valor) e recalcula `content_hash`. Ver "Escopo da redação" abaixo.
+5. (ADR-0007) **Colisão na redação** (mantida: o `.feature` aprovado "suprimir o segundo valor funde as evidências que ficaram com o mesmo trecho" a exige; o pedido de mantê-la só com o `content_hash` original contradiz esse cenário e ficou pendente de decisão do dono). Antes de gravar o trecho redigido do passo 4, procura outra evidência com o mesmo `domain_id`, o mesmo `company_id` (nulo dos dois lados conta como igual) e o `content_hash` recalculado. Se existe (dois trechos que só diferiam pelo valor suprimido), a redigida **não** é regravada, porque violaria o índice único; em vez disso:
+   1. as ligações dela em `company_domain_evidence` passam para a evidência existente, **herdando o `seq` da ligação apagada** (ADR-0007, P8): `INSERT INTO company_domain_evidence (company_domain_id, evidence_id, seq) OVERRIDING SYSTEM VALUE SELECT company_domain_id, :existente, seq FROM company_domain_evidence WHERE evidence_id = :redigida ON CONFLICT DO NOTHING`. A fusão não conta como evidência nova para a guarda de `decide_link` (o `seq` herdado é o mesmo de antes); `OVERRIDING SYSTEM VALUE` é necessário porque a coluna é `GENERATED ALWAYS`, e esta é a única escrita do projeto que informa `seq` (exceção a §5.6). Se o vínculo já tinha ligação com a evidência existente, `ON CONFLICT DO NOTHING` mantém a dela;
+   2. os contatos que apontavam para ela passam a apontar para a existente (`UPDATE contacts SET evidence_id = :existente WHERE evidence_id = :redigida`);
+   3. a redigida é apagada (o `ON DELETE CASCADE` remove as ligações antigas).
 
-Os passos 2 a 4 rodam **sempre**, mesmo quando o hash já estava na lista (limpa o que tiver reaparecido). Vínculos, domínios e empresas não são alterados. O valor em claro não é gravado nem logado. Com isto a T8 não precisa de `delete_by_value_hash`, `reference_count`, `redact_excerpt` nem de apagar verificação: chama `add_suppression` e devolve o `SuppressionOutcome`. `suppressed_hashes` é a leitura usada pelo `SuppressionChecker` real.
+   Essa evidência conta em `SuppressionOutcome.evidence_deleted`, não em `evidence_redacted`. Sem colisão, o passo 4 vale como está.
+
+Os passos 2 a 5 rodam **sempre**, mesmo quando o hash já estava na lista (limpa o que tiver reaparecido).
+
+**Escopo da redação (revisão final, R17; ADR-0007 D9).** Além das evidências ligadas aos contatos apagados, o passo 4 examina **toda evidência no escopo**: as ligadas aos contatos apagados, as da mesma empresa (`company_id` dos contatos apagados) e as do mesmo domínio (`domain_id` dos contatos apagados, ou o domínio das evidências ligadas). As candidatas são lidas com `SELECT … ORDER BY id FOR NO KEY UPDATE` (a ordem por `id` evita perda de atualização e impasse entre supressões concorrentes; `NO KEY UPDATE` não conflita com o `KEY SHARE` que a FK de um contato novo toma). Para cada candidata:
+
+1. `_hit(padrões, texto)` diz se o valor aparece em `excerpt` ou em `source_url` (revisão final 4, **detecção larga**: o trecho inteiro é trocado, então errar para mais é aceitável). Busca nos padrões do valor sobre quatro formas do texto: o literal, o literal sem tags HTML (`<[^>]{0,200}>`) e com todo espaço colapsado em um, o **dobrado** por `_fold` e o dobrado sem tags. `_fold`: até 16 rodadas de NFKC, `html.unescape`, `%xx`, remoção de caracteres `Cf`, de controle (`Cc` não espaço), seletores de variação e preenchimentos invisíveis (U+3164, U+2800 etc.), dígitos de qualquer escrita em ASCII, `。` em `.`, colapso de espaços, `at`/`arroba` e `dot`/`ponto` por extenso (`\s{1,3}`, nunca `\s+`). **E-mail:** o valor como **substring**, sem fronteira de palavra (sem lookbehind nem lookahead), com `\s?` ao redor de `@` e de cada `.`, e `=40` como `@`; por isso `ana@x.com` também casa em `mariana@x.com` e em `ana@x.com.br`, e o trecho com esses outros endereços é trocado (decisão: errar para mais; o teste B2 documenta). **Telefone:** dígitos com no máximo **2** separadores de `[\s().\-/_‐-―−]` entre dois dígitos, com borda de dígito e prefixos opcionais `+55`/`0`/operadora; o padrão **sem DDD** (só o número local) vale **apenas** para evidência ligada ao contato apagado (`force`, já falha fechada) e não varre evidência não ligada (datas, preços, ISBN e pedidos ficam intactos). **Falha fechada:** se o fold não estabiliza nas 16 rodadas, conta como achado.
+2. Se o valor aparece no trecho ou na URL, ou a evidência está ligada a um contato apagado (`force`, falha fechada: o trecho muda mesmo sem achar o valor): `excerpt = '[suprimido]'` (o trecho **inteiro**, nunca parcial nem decodificado) e, se a **URL** contém o valor, `source_url = 'about:suprimido'`; `content_hash` recalculado; se colide com outra evidência do mesmo `domain_id` e `company_id` (passo 5), funde nela e conta em `evidence_deleted`. (Revisão final 4: o recálculo e a fusão **ficam**, pelo cenário aprovado acima; a regra mais simples pedida, hash original sem fusão, aguarda decisão do dono.) Evidência já redigida e sem mudança de URL → nada (idempotente).
+3. Evidência ligada ao contato apagado e sem nenhuma referência restante: apagada (passo 4).
+
+**Limites declarados.** Evidência de **outro domínio** sem contato nem ligação no escopo não é varrida (a supressão não percorre a tabela inteira). Formas exóticas do valor (texto invertido, `\u0040` literal escrito como texto) só são cobertas pela falha fechada da evidência **ligada**: numa evidência apenas do mesmo domínio ou empresa não são detectadas. Vínculos, domínios e empresas não são alterados. O valor em claro não é gravado nem logado. Com isto a T8 não precisa de `delete_by_value_hash`, `reference_count`, `redact_excerpt` nem de apagar verificação: chama `add_suppression` e devolve o `SuppressionOutcome`. `suppressed_hashes` é a leitura usada pelo `SuppressionChecker` real.
 
 #### `app/repositories/jobs.py`
 
@@ -2406,12 +2539,13 @@ async def settle_orphan_reservations(session, *, now: datetime) -> list[tuple[UU
 
 - `create_job` (R20): com `idempotency_key` já existente, **não** cria e devolve `(id_existente, False)`; senão insere `QUEUED` e devolve `(id, True)`. Implementação: `INSERT … ON CONFLICT (idempotency_key) DO NOTHING RETURNING id` seguido de `SELECT` se nada voltou. Não existe `create_queued` nem `DuplicateIdempotencyKey`: a T8 detecta "mesma chave, corpo diferente" (HTTP 409) lendo o job devolvido (`get_job`) quando `criado` é falso e comparando `import_id`, `options`, `budget_usd` e `max_companies` com o pedido.
 - `list_jobs_by_status`: ordenado por `(created_at, id)`. É a leitura da admissão e do rodízio entre jobs (T7).
-- `set_job_status`: comparar-e-trocar (`UPDATE … WHERE status = ANY(:expected)`). Com `expected`, só altera se o status atual está em `expected`; devolve se alterou; de duas transições concorrentes, uma vence. Preenche `started_at` na primeira ida a `RUNNING` e `finished_at` ao entrar em status de `TERMINAL_JOB_STATUSES`. Não existe `transition`: é esta função.
+- `set_job_status`: comparar-e-trocar (`UPDATE … WHERE status = ANY(:expected)`). Com `expected`, só altera se o status atual está em `expected`; devolve se alterou; de duas transições concorrentes, uma vence. Preenche `started_at` na primeira ida a `RUNNING` e `finished_at` ao entrar em status de `TERMINAL_JOB_STATUSES`. (ADR-0007) A gravação é `finished_at = COALESCE(finished_at, :now)`: se o job já tinha data de término (job `PAUSED_BUDGET` que recebeu `finished_at` por `mark_job_finished` e depois foi cancelado), **vale a primeira** e a transição não a altera. Não existe `transition`: é esta função.
 - `mark_job_finished` (D04): `UPDATE jobs SET finished_at = :now WHERE id = :id AND status = 'PAUSED_BUDGET' AND finished_at IS NULL`; devolve se alterou. O status **não** muda.
-- `increment_counters`: valida com `validate_counters` (§5.3.1; `ValueError` para chave fora do catálogo ou valor negativo) e faz soma atômica por chave no JSONB (uma única instrução `UPDATE`; nunca ler-modificar-gravar no Python). Mapa vazio não toca no banco.
+- `increment_counters`: valida com `validate_counters` (§5.3.1; `ValueError` para chave fora do catálogo, valor negativo ou acima de `COUNTER_MAX_VALUE = 2**31 - 1`) e faz soma atômica por chave no JSONB (uma única instrução `UPDATE`; nunca ler-modificar-gravar no Python). (Revisão final) A soma é feita com `cast` para `BigInteger`: o valor guardado pode passar de `2**31 - 1` ao longo do job sem estourar o inteiro de 32 bits. Mapa vazio não toca no banco.
 - `reserve_budget` (R18): **uma única instrução** `UPDATE jobs SET reserved_usd = reserved_usd + :amount WHERE id = :id AND status = 'RUNNING' AND spent_usd + reserved_usd + :amount <= budget_usd RETURNING id`. Devolve `True` se uma linha voltou. A condição `status = 'RUNNING'` recusa reserva em job na fila, pausado, cancelado ou terminado. `amount < 0` → `ValueError`. `amount == 0` devolve `True` sem tocar no banco (custo zero nunca é recusado, §5.4.8 item 5). Não existe `try_reserve`.
 - `settle_budget`: `reserved_usd = GREATEST(reserved_usd - :reserved, 0)`, `spent_usd = spent_usd + :actual`, numa instrução, sem condição de status (a liquidação vale mesmo em job cancelado). `release_budget` = `settle_budget(reserved=amount, actual=0)`.
 - `settle_orphan_reservations` (A14; só na partida do worker, processo único): para cada linha de `provider_usage` com `job_id` não nulo e `actual_cost_usd` nulo: `actual_cost_usd = estimated_cost_usd`, `metadata_minimized` ganha `"outcome": "orphan"`, e o job tem `reserved_usd` reduzido e `spent_usd` aumentado nesse valor. Devolve `(job_id, total liquidado)` por job afetado. Linhas com `job_id` nulo (linha de comando) não são tocadas. Não cria linha de uso.
+  **Pedido de mudança aberto, não decidido (ver "Pedidos abertos", §12).** A liquidação de órfãs pode contar a mesma reserva duas vezes: `settle_usage` não confere `actual_cost_usd IS NULL`, de modo que uma chamada que termina depois de a órfã já ter sido liquidada soma `spent_usd` de novo, e `settle_orphan_reservations` não tem prazo mínimo de idade para considerar uma linha órfã.
 
 #### `app/repositories/job_items.py`
 
@@ -2449,11 +2583,12 @@ O SQL da fila mora aqui (D05); a T7 não escreve `INSERT`/`UPDATE` em `job_items
   - `job_id` informado: só itens daquele job (é o que permite o rodízio entre jobs da T7); `job_id=None`: itens de qualquer job. Nos dois casos o job precisa estar `RUNNING` ou `PAUSED_BUDGET`.
   - Itens de etapas em `PAID_STEPS` só são entregues se `allow_paid` é verdadeiro **e** o job está `RUNNING`. Job `PAUSED_BUDGET` nunca entrega etapa paga, qualquer que seja `allow_paid`.
 
+  (Revisão final) Item de job cuja coluna `options` não valida como `JobOptions` é marcado `FAILED` com `error_code = "UNEXPECTED"` (a spec não define outro código), `locked_until = NULL`, e **não** é devolvido; o job é logado (`job_items.options_invalid`, só o `job_id`). (Revisão final 4, N8) Ao achar um job assim, `claim_items` falha **de uma vez todos os itens abertos dele** (`PENDING`, `RUNNING` com posse vencida e os que acabou de reservar; uma instrução `UPDATE` por job) e soma `worker.job_errors` (+1 por job); 1.500 itens ruins à frente não custam 1.500 voltas. Se a página inteira era assim, `claim_items` lê a seguinte, para a fila não parecer vazia; um job com `options` ruins não trava os outros. `fail_exhausted_leases` omite do retorno os itens desse tipo.
   Atualiza os selecionados: `status = RUNNING`, `locked_until = now + lease_seconds`, `attempt_count = attempt_count + 1`, `updated_at = now`. Devolve `ClaimedItem` com as `options` do job e o `locked_until` gravado. **Quem chama confirma a transação imediatamente** depois do `claim_items`, antes de executar qualquer handler.
 - **Token de posse (R29).** `extend_lease`, `complete_item`, `fail_item`, `schedule_retry` e `mark_waiting_budget` recebem o `ClaimedItem` e gravam com `WHERE id = :id AND status = 'RUNNING' AND locked_until = :item.locked_until`. Zero linhas = posse perdida: devolvem `False` (ou `None`) **sem nenhum outro efeito** (nem contador, nem etapa seguinte). `extend_lease` devolve um `ClaimedItem` novo, com o `locked_until` renovado, que passa a ser o token.
-- **Leitura do job com trava (V07).** `complete_item` e `schedule_retry` decidem pelo status do job. Antes de gravar o item, os dois leem o job com `SELECT status FROM jobs WHERE id = :job_id FOR SHARE`, na transação de quem chamou. A trava compartilhada fica até o fim da transação e conflita com o `UPDATE` de `set_job_status`: um cancelamento ou uma pausa concorrente espera a função terminar, ou a função espera e já lê o status novo. Não existe a janela "li `RUNNING`, o job foi cancelado, gravei `PENDING`". Ordem fixa das travas nestas duas funções: **primeiro o job, depois o item**. Duas chamadas concorrentes não se bloqueiam entre si (`FOR SHARE` é compartilhada).
+- **Leitura do job com trava (V07; revisão final).** `complete_item`, `schedule_retry` e `mark_waiting_budget` decidem pelo status do job. Antes de gravar o item, os três leem o job com `SELECT status FROM jobs WHERE id = :job_id FOR NO KEY UPDATE` (`_lock_job_status`), na transação de quem chamou. A trava fica até o fim da transação e conflita com o `UPDATE` de `set_job_status`: um cancelamento ou uma pausa concorrente espera a função terminar, ou a função espera e já lê o status novo. Não existe a janela "li `RUNNING`, o job foi cancelado, gravei `PENDING`". Ordem fixa das travas nestas funções: **primeiro o job, depois o item**. **Não pode ser `FOR SHARE`** (era, até a revisão final): com a trava compartilhada, duas transações do mesmo job que depois somam contadores (`UPDATE jobs`) entravam em impasse (cada uma esperava a outra soltar a compartilhada). `FOR NO KEY UPDATE` serializa as gravações de desfecho do mesmo job (curtas) e não conflita com o `KEY SHARE` das FKs de `job_items`.
 - `complete_item` (R29; `status` ∈ {`DONE`, `SKIPPED`}, outro → `ValueError`) faz, **na transação de quem chamou e só se o item foi atualizado**: (0) lê o job com `FOR SHARE` (acima); (1) item → `status`, `locked_until = NULL`, `error_code = NULL`; (2) `increment_counters(job_id, counters)`, se houver; (3) se `next_step` não é nulo e o job está `RUNNING` ou `PAUSED_BUDGET`: insere o item `(job_id, company_id, next_step)` com `ON CONFLICT DO NOTHING`, `priority = STEP_PRIORITY[next_step]` e `status = WAITING_BUDGET` quando `next_step` está em `PAID_STEPS` e o job está `PAUSED_BUDGET`, senão `PENDING`. `next_step` chega **já resolvido** por `resolve_next_step`. Job em outro status (cancelado, terminado): nenhuma etapa seguinte.
-- `fail_item`: item → `FAILED` com `error_code`; soma `counters`. `error_code` fora do padrão de §5.1.3 → `ValueError`.
+- `fail_item`: item → `FAILED` com `error_code`; soma `counters`. `error_code` fora do padrão de §5.1.3 → `ValueError`. (Revisão final) O padrão é a constante pública `job_items.ERROR_CODE_RE = ^[A-Z][A-Z0-9_]{0,63}$` (era `_ERROR_CODE_RE`), que o worker usa para decidir `WORKER_INVALID_ERROR_CODE` (§5.9).
 - `schedule_retry` (R33, V07): lê o job com `FOR SHARE` (acima) e grava o item, com o token de posse, no status da **primeira** linha que casa:
 
   | Status do job lido | Etapa do item | Item vai a | `next_retry_at` |
@@ -2463,7 +2598,7 @@ O SQL da fila mora aqui (D05); a T7 não escreve `INSERT`/`UPDATE` em `job_items
   | `RUNNING`, ou `PAUSED_BUDGET` com etapa gratuita | — | `PENDING` | o recebido |
 
   Nas três linhas: `error_code` = o recebido, `locked_until = NULL`; com `refund_attempt=True`, `attempt_count = attempt_count - 1` (devolução da tentativa quando o item é solto pelo desligamento do worker, não por falha); soma `counters`; devolve `True`. Posse perdida → `False`, sem efeito, como nas demais. Nenhuma linha cria etapa seguinte. Esta é a "regra pós-retry" que a spec 07 fazia no executor (R12c, R15): ela mora **aqui**, e o executor não chama `get_job`, `park_paid_items` nem `cancel_open_items` depois de `schedule_retry`.
-- `mark_waiting_budget`: item → `WAITING_BUDGET`, `locked_until = NULL`, `error_code = "BUDGET_EXCEEDED"`; soma `counters`. A tentativa não é devolvida (o item é terminal).
+- `mark_waiting_budget`: lê o job com `_lock_job_status` (primeiro o job, depois o item). Job em {`RUNNING`, `PAUSED_BUDGET`}: item → `WAITING_BUDGET`, `locked_until = NULL`, `error_code = "BUDGET_EXCEEDED"`; soma `counters`. A tentativa não é devolvida (o item é terminal). **(revisão final)** Job em qualquer outro status (cancelado no meio da etapa): item → `CANCELLED` (`error_code` e `locked_until` nulos) e `counters` **não** é somado: a negação não aconteceu num job vivo, e o worker não soma `worker.budget_denied` (§5.9).
 - `fail_exhausted_leases`: itens `RUNNING` com `locked_until < now` e `attempt_count >= max_attempts`, de qualquer job → `FAILED` com `error_code`, `locked_until = NULL`. Devolve os itens afetados (com `locked_until` anterior), para o worker logar. Evita que um item que derruba o worker fique em laço.
 - **Item aberto** (V06), para as duas funções abaixo: item `PENDING` (com qualquer `next_retry_at`), **ou** item `RUNNING` com `locked_until < now` (posse vencida: o worker que o reservou morreu). Item `RUNNING` com `locked_until >= now` **não** é aberto: o dono ainda tem o token e grava o desfecho sozinho (`complete_item`, `fail_item`, ou `schedule_retry`, que já desvia para `CANCELLED`/`WAITING_BUDGET`).
 - `park_paid_items` (R33): itens abertos de etapas em `PAID_STEPS` → `WAITING_BUDGET`, `locked_until = NULL`, `next_retry_at = NULL`, `updated_at = now`; `error_code` e `attempt_count` não mudam. Não soma contador nem cria etapa. Com `job_id` informado: os itens daquele job, sem conferir o status dele (quem chama é a pausa, na mesma transação do `set_job_status`). Com `job_id=None` (**varredura**): os itens de todo job `PAUSED_BUDGET`, numa instrução `UPDATE … FROM jobs`. Devolve quantos itens mudou. Idempotente.
@@ -2476,10 +2611,10 @@ O SQL da fila mora aqui (D05); a T7 não escreve `INSERT`/`UPDATE` em `job_items
 ```python
 async def record_usage(session, data: ProviderUsageCreate, *, now: datetime) -> UUID: ...
 async def settle_usage(session, usage_id: UUID, *, units: int, actual_cost_usd: Decimal,
-                       metadata_minimized: Mapping[str, str | int | float | bool]) -> None: ...
+                       metadata_minimized: Mapping[str, MetadataValue]) -> None: ...   # MetadataValue: §5.1.8
 ```
 
-`record_usage` grava a linha com `actual_cost_usd` nulo e levanta `ValueError` se `data.operation` não está em `OPERATIONS` (§5.3). `settle_usage` completa `units`, `actual_cost_usd` e `metadata_minimized` da linha. Uma linha com custo real nulo é uma chamada em curso ou uma reserva órfã (§5.4.8, item 9).
+`record_usage` grava a linha com `actual_cost_usd` nulo e levanta `ValueError` se `data.operation` não está em `OPERATIONS` (§5.3). `settle_usage` completa `units`, `actual_cost_usd` e `metadata_minimized` da linha; (revisão final) valida `metadata_minimized` com `validate_metadata` (§5.1.8, `ValueError`): `float` e `bool` são recusados, e `str` só com os caracteres e a redação de log aceitos. Uma linha com custo real nulo é uma chamada em curso ou uma reserva órfã (§5.4.8, item 9).
 
 ### 5.8 `app/providers/fakes.py`
 
@@ -2648,7 +2783,7 @@ Dois tipos de stub:
 | T6 | `app/services/phone_validation/validator.py` | `def validate_phone(raw: str) -> PhoneValidationResult` | N |
 | T7 | `app/worker/runner.py` | `async def run_until_idle(deps: Deps, handlers: Mapping[Step, StepHandler], *, max_items: int \| None = None) -> int` | P: worker mínimo (abaixo) |
 | T7 | `app/worker/runner.py` | `async def run_worker(deps: Deps, handlers: Mapping[Step, StepHandler], *, stop: asyncio.Event \| None = None) -> None` | P: laço `run_until_idle` + `deps.clock.sleep(1.0)` até `stop` |
-| T7 | `app/worker/__main__.py` | `python -m app.worker`: `configure_logging`, `build_deps()`, `build_handlers(deps)`, `asyncio.run(run_worker(...))`; encerra em `SIGTERM`/`SIGINT` | P |
+| T7 | `app/worker/__main__.py` | `python -m app.worker`: `configure_logging(<LOG_LEVEL das settings, INFO se inválido>)`, `build_deps()`, `build_handlers(deps)`, `asyncio.run(run_worker(...))`; encerra em `SIGTERM`/`SIGINT`. (Revisão final) `main() -> int`: `0` na parada normal; `AppError` → só o `code` em `stderr` e `1`; outra exceção → `worker.crashed` (só o tipo), `UNEXPECTED` em `stderr` e `1`; `if __name__ == "__main__": raise SystemExit(main())` | P |
 | T7 | `app/worker/budget.py` | `def build_budget_gate(settings: Settings, *, session_factory: async_sessionmaker[AsyncSession], tariffs: Tariffs, clock: Clock) -> BudgetGate` | P: devolve `FakeBudgetGate(tariffs, clock, limit_usd=Decimal("0"))` (recusa toda cobrança com custo) |
 | T7 | `app/worker/limits.py` | `def build_rate_limits(settings: Settings, *, clock: Clock) -> RateLimits` | P: devolve `FakeRateLimits()` |
 | T7 | `app/worker/estimate.py` | `async def estimate_job(deps: Deps, *, import_id: UUID, max_companies: int \| None, options: JobOptions) -> JobEstimate` | N |
@@ -2701,20 +2836,25 @@ Cada stub é literalmente `def build_handler(deps: Deps) -> StepHandler: return 
 1. Para cada job `QUEUED` (`list_jobs_by_status`): `set_job_status(RUNNING, expected={QUEUED})`. Depois, para cada job `RUNNING` **ou `PAUSED_BUDGET`** com `seeded_at` nulo (R32; inclui os recém-admitidos): lê as empresas com `list_companies_for_seeding(job.import_id, after_cnpj=<cursor>, limit=SEED_PAGE_SIZE)`, limitadas a `max_companies`; `enqueue_items(..., FIRST_STEP)` e `set_seed_progress(cursor=<último cnpj>, done=False)` a cada página; `set_seed_progress(done=True)` no fim. Uma transação por página.
 2. Laço: numa transação, `claim_items(limit=1)` (sem `job_id`); confirma. Sem item → vai ao passo 4.
 3. Chama `handlers[item.step].handle(StepContext(...))` e, numa transação nova:
+   - (revisão final) **Antes de chamar o handler**, o worker relê o job (`get_job`, transação própria) depois do commit do claim: job fora de {`RUNNING`, `PAUSED_BUDGET`}, ou item de etapa paga com o job `PAUSED_BUDGET`, é **devolvido sem chamar o handler** por `schedule_retry(next_retry_at=None, error_code=None, refund_attempt=True)` (cai nas três saídas de §5.7: `CANCELLED`, `WAITING_BUDGET` ou `PENDING`) e não conta em `max_items` nem no retorno; segue ao próximo item.
    - retorno normal → `complete_item(item, status=DONE|SKIPPED, next_step=resolve_next_step(result.next_step, item.options), counters=result.counters)`;
-   - `BudgetExceededError` → `mark_waiting_budget(item)`, `set_job_status(PAUSED_BUDGET, expected={RUNNING})`, `park_paid_items(job)`;
-   - outro `AppError` (inclusive retentável) → `fail_item(item, error_code=e.code)`;
-   - outra exceção → `fail_item(item, error_code="UNEXPECTED")`.
+   - `BudgetExceededError` → `mark_waiting_budget(item, counters={"worker.budget_denied": 1})` (job cancelado: item `CANCELLED` e nenhum contador, §5.7), `set_job_status(PAUSED_BUDGET, expected={RUNNING})` e, **só se o job ficou `PAUSED_BUDGET`** (exceção explícita de §5.4.10), `park_paid_items(job)`;
+   - outro `AppError` (inclusive retentável) → `fail_item(item, error_code=e.code)`; se `e.code` não casa `ERROR_CODE_RE` (`^[A-Z][A-Z0-9_]{0,63}$`), grava `WORKER_INVALID_ERROR_CODE` (§5.1.3, item 5);
+   - outra exceção → `fail_item(item, error_code="UNEXPECTED")`;
+   - `asyncio.CancelledError` levantado **pelo handler** (e não pelo cancelamento do worker): tratado como defeito do handler, `UNEXPECTED`. Cancelamento **do próprio worker** (`task.cancelling() > 0`): o `CancelledError` é re-levantado depois de devolver o item **sem reembolso** (revisão final 4, N7: o handler já começou, a tentativa conta) por `schedule_retry(refund_attempt=False, next_retry_at=None, error_code=None)`; se `item.attempt >= JOB_ITEM_MAX_ATTEMPTS`, o item termina `FAILED` com `WORKER_MAX_ATTEMPTS_EXCEEDED` (um item que sempre é cancelado não volta para sempre). O reembolso continua só para o item devolvido **antes** de o handler começar (job mudou depois do claim);
+   - **gravação do desfecho (revisão final):** a transação de desfecho (`_write_outcome`) é repetida **até 3 vezes** quando falha com SQLSTATE `40P01` (impasse) ou `40001` (serialização), logando `worker.record_retry`; qualquer outra falha, ou a terceira, desfaz a transação e grava `fail_item(item, error_code="UNEXPECTED")` numa transação nova (logando `worker.record_failed`), para o item não ficar `RUNNING` e ser executado de novo (efeito duplicado de provedor pago).
    Volta ao passo 2 (respeitando `max_items`).
-4. Numa transação: `park_paid_items(None)` e `cancel_open_items(None)` (varreduras de V06, §5.7). Depois aplica a condição de fim única (§5.2, citada aqui sem mudança):
+4. Numa transação: `park_paid_items(None)`, `cancel_open_items(None)` (varreduras de V06, §5.7) e, **nesta ordem, depois delas**, `fail_exhausted_leases(now)` (revisão final; item `RUNNING` com posse vencida e tentativas esgotadas → `FAILED` `WORKER_MAX_ATTEMPTS_EXCEEDED`, para um item que derruba o worker não ficar em laço). Depois aplica a condição de fim única (§5.2, citada aqui sem mudança):
 
    > Um job terminou o trabalho quando `seeded_at` está preenchido e nenhum item dele está `PENDING` nem `RUNNING`; nesse instante o job `RUNNING` vai a `COMPLETED` (ou a `COMPLETED_WITH_ERRORS`, se tem item `FAILED`) e o job `PAUSED_BUDGET` recebe `finished_at` sem mudar de status.
 
    Em funções: para cada job `RUNNING` ou `PAUSED_BUDGET` com `seeded_at` preenchido, `count_items_by_status(job)`; sem `PENDING` nem `RUNNING` → job `RUNNING`: `set_job_status(COMPLETED_WITH_ERRORS se há FAILED, senão COMPLETED, expected={RUNNING})`; job `PAUSED_BUDGET` com `finished_at` nulo: `mark_job_finished`. Item `PENDING` com `next_retry_at` no futuro ou item `RUNNING` dentro do prazo de posse (de outro worker) segura o fim: `run_until_idle` devolve e o job fica como está.
 
+**Resiliência do laço (revisão final).** `_seed_job` lê o job com `FOR UPDATE` (duas semeaduras do mesmo job se serializam e a segunda relê o cursor) e soma `worker.companies_seeded` pelo número de itens **realmente criados** por `enqueue_items`, não pelo tamanho da página. `run_worker` envolve cada ciclo de `run_until_idle` em `try/except Exception`: o erro é logado (`worker.cycle_error`, só o tipo) e o laço dorme e tenta de novo; `CancelledError` não é capturado.
+
 O worker mínimo **não** faz retry, concorrência, rodízio entre jobs, limite de `MAX_CONCURRENT_JOBS`, tempo máximo de etapa, recuperação de reserva órfã, desligamento gracioso nem renovação de posse: tudo isso é T7.
 
-**`GET /api/v1/health` stub:** sem autenticação; executa `SELECT 1`; `200 {"status": "ok", "database": "ok"}` ou `503 {"status": "degraded", "database": "error"}`.
+**`GET /api/v1/health` stub:** sem autenticação; executa `SELECT 1` com **timeout de 2 s** (`HEALTH_TIMEOUT_SECONDS = 2.0`, `asyncio.wait_for`; revisão final); `200 {"status": "ok", "database": "ok"}` ou `503 {"status": "degraded", "database": "error"}` em qualquer exceção, inclusive o timeout. A falha é logada como `health.db_error` (`WARNING`, só o tipo da exceção).
 
 ### 5.10 `app/wiring.py`, `app/main.py` e `app/cli.py`
 
@@ -2782,7 +2922,7 @@ Não há outros comandos nem outras opções (A06, A20): `registry load` exige `
 def main(argv: Sequence[str] | None = None) -> int: ...
 ```
 
-Códigos de saída: `0` sucesso; `2` erro de uso (padrão do `argparse`) ou arquivo/diretório inexistente; `1` `AppError` (imprime em `stderr` só `error_code`) ou `NotImplementedError` (imprime `not implemented: <mensagem>`). `main` chama `configure_logging`, `build_deps()` e `asyncio.run(...)`; `if __name__ == "__main__": raise SystemExit(main())`. A saída em `stdout` é uma linha de JSON (`model_dump_json()`); nunca dados de empresa ou contato.
+Códigos de saída: `0` sucesso; `2` erro de uso (padrão do `argparse`) ou arquivo/diretório inexistente; `1` `AppError` (imprime em `stderr` só `error_code`), `NotImplementedError` (imprime `not implemented: <mensagem>`) ou **qualquer outra exceção** (revisão final: imprime só `UNEXPECTED` em `stderr`, sem traceback, e loga `cli.unexpected_error` só com o tipo, porque o traceback poderia carregar dado pessoal). O nível de log vem de `get_settings().log_level` (`LOG_LEVEL`); se a configuração é inválida, usa `INFO` e o erro de configuração aparece depois, com o código certo. `main` chama `configure_logging`, `build_deps()` e `asyncio.run(...)`; `if __name__ == "__main__": raise SystemExit(main())`. A saída em `stdout` é uma linha de JSON (`model_dump_json()`); nunca dados de empresa ou contato.
 
 ## 6. Regras de negócio
 
@@ -2798,7 +2938,7 @@ Cada regra é verificável e citada por cenário (§7) ou teste unitário (§8).
 | R6 | CPF (formatado, mascarado ou 11 dígitos soltos), com o rótulo `CPF` que o precede, é removido de texto | §5.1.6 |
 | R7 | `value_hash` = HMAC-SHA256 do valor normalizado com o pepper; determinístico; depende do pepper | §5.1.5 |
 | R8 | Nenhum e-mail, telefone ou CPF aparece em log: o filtro mascara mensagem e campos extras; CNPJ não é mascarado; saída é JSON de uma linha | §5.1.4 |
-| R9 | Configuração: provedor real exige chave e `ALLOW_PAID_PROVIDERS=true`; produção exige `API_KEY`, `SUPPRESSION_PEPPER` e `CRAWLER_USER_AGENT`; segredos não aparecem em `repr` | §5.1.1 |
+| R9 | Configuração: provedor real exige chave e `ALLOW_PAID_PROVIDERS=true`; produção exige `API_KEY`, `SUPPRESSION_PEPPER` (com 32 bytes ou mais, ADR-0006) e `CRAWLER_USER_AGENT`; segredos não aparecem em `repr` | §5.1.1 |
 | R10 | Custo vem só de `config/tariffs.toml`, pela vigência; sem tarifa não há cobrança (`TARIFF_NOT_FOUND`) | §3.6, §5.1.7 |
 | R11 | Tempo e espera só por `Clock`; `FrozenClock.sleep` não espera | §5.1.2 |
 | R12 | Erros têm `error_code` e `retryable`; mensagens sem dado pessoal; o worker decide só por `BudgetExceededError` e `retryable` | §5.1.3 |
@@ -2815,7 +2955,7 @@ Cada regra é verificável e citada por cenário (§7) ou teste unitário (§8).
 | R23 | Com os stubs da Fase 0, o pipeline roda de ponta a ponta: passada gratuita com 3 etapas por empresa, passada paga com 6, sem chamada paga | §5.9 |
 | R24 | Fakes registram chamadas e, sem configuração, não fabricam fatos | §5.8 |
 | R25 | Nenhum teste alcança a rede nem resolve nomes; a única exceção é o host do Postgres de teste | §3.1, §9.1 |
-| R26 | Decisão de vínculo só é sobrescrita por autoridade igual ou maior (`LLM` < `RULE` < `HUMAN`), com duas ressalvas: (a) **exceção da zona cinzenta**: `LLM` pode decidir sobre vínculo `REVIEW_REQUIRED` decidido por `RULE`; (b) **guarda do confirmado por IA**: `RULE` só tira de `CONFIRMED` um vínculo confirmado por `LLM` se há evidência nova ligada ao vínculo (`captured_at` posterior à decisão) | §5.7 |
+| R26 | Decisão de vínculo só é sobrescrita por autoridade igual ou maior (`LLM` < `RULE` < `HUMAN`), com três ressalvas: (a) **exceção da zona cinzenta**: `LLM` pode decidir sobre vínculo `REVIEW_REQUIRED` decidido por `RULE` sem `DOMAIN_SHARED` (ADR-0007), ou sobre decisão própria; (b) **guarda do confirmado por IA**: `RULE` só tira de `CONFIRMED` um vínculo confirmado por `LLM` se há evidência nova ligada ao vínculo (ADR-0007: ligação com `seq` maior que `company_domains.evidence_seq_at_decision`, medida pela sequência e não pelo relógio); (c) (ADR-0007) em domínio compartilhado só `HUMAN` confirma, e o LLM nunca cria vínculo | §5.7 |
 | R27 | `build_deps` compõe por `Settings`: sem chaves, tudo fake; `build_handlers` mapeia cada `Step` ao handler do caminho fixo | §5.10 |
 | R28 | Contadores do job formam um catálogo fechado: chave fora dele é recusada em `StepResult` e em `increment_counters` | §5.3.1, §10 |
 | R29 | O desfecho de um item só é gravado por quem ainda tem a posse (token); concluir, somar contadores e criar a etapa seguinte é uma transação; em job pausado a etapa paga seguinte nasce `WAITING_BUDGET`; em job cancelado não nasce | §5.7 |
@@ -3430,6 +3570,50 @@ Funcionalidade: Escritas compartilhadas dos repositórios
     E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REJECTED
     E o estado de domínio da empresa "Exemplo Ltda" é FREE_EXHAUSTED
 
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Esquema do Cenário: em domínio compartilhado só a decisão humana confirma o vínculo
+    Dado o vínculo da empresa "Exemplo Ltda" com "empresa.example" foi REVIEW_REQUIRED por RULE
+    E o domínio "empresa.example" é compartilhado
+    Quando uma decisão CONFIRMED por <autor> é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão <resultado>
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica <status>
+
+    Exemplos:
+      | autor | resultado      | status          |
+      | RULE  | não é aplicada | REVIEW_REQUIRED |
+      | LLM   | não é aplicada | REVIEW_REQUIRED |
+      | HUMAN | é aplicada     | CONFIRMED       |
+
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Cenário: IA não decide sobre vínculo rebaixado por domínio compartilhado
+    Dado o domínio "empresa.example" confirmado para a empresa "Exemplo Ltda"
+    E o domínio "empresa.example" é compartilhado
+    Quando uma decisão REJECTED por LLM é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão não é aplicada
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REVIEW_REQUIRED
+    E os motivos do vínculo da empresa "Exemplo Ltda" com "empresa.example" incluem "DOMAIN_SHARED"
+
+  # novo 2026-12-21 ADR-0007
+  @R26
+  Cenário: evidência de outro domínio não é aceita no vínculo
+    Dado o candidato "empresa.example" de origem SEARCH para a empresa "Exemplo Ltda"
+    E o domínio "alheio.example" cadastrado
+    Quando uma evidência do domínio "alheio.example" é anexada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a anexação é recusada
+    E o número de evidências ligadas ao vínculo da empresa "Exemplo Ltda" com "empresa.example" é 0
+
+  # novo 2026-12-21 ADR-0007
+  @R26 @R34
+  Cenário: evidência anexada depois da decisão da IA conta como nova mesmo sem o relógio avançar
+    Dado o vínculo da empresa "Exemplo Ltda" com "empresa.example" foi CONFIRMED por LLM
+    E a evidência CNPJ_OTHER_ROOT foi anexada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Quando uma decisão REVIEW_REQUIRED por RULE é gravada para o vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Então a decisão é aplicada
+    E o vínculo da empresa "Exemplo Ltda" com "empresa.example" fica REVIEW_REQUIRED
+    E o estado de domínio da empresa "Exemplo Ltda" é REVIEW_REQUIRED
+
   @R16
   Cenário: resultado pago de verificação não é rebaixado por resultado local dentro da validade
     Dado a verificação DELIVERABLE do provedor "fake" para o e-mail "contato@empresa.example" válida por 90 dias
@@ -3450,6 +3634,18 @@ Funcionalidade: Escritas compartilhadas dos repositórios
     Então a empresa "Exemplo Ltda" tem 0 contatos
     E a lista de supressão tem 1 registro
     E nenhuma coluna da lista de supressão contém "contato@empresa.example"
+
+  # novo 2026-12-21 ADR-0007
+  @R17 @privacidade
+  Cenário: suprimir o segundo valor funde as evidências que ficaram com o mesmo trecho
+    Dado o domínio "empresa.example" confirmado para a empresa "Exemplo Ltda"
+    E a evidência de trecho "Fale com vendas@empresa.example" do contato "vendas@empresa.example" está ligada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    E a evidência de trecho "Fale com compras@empresa.example" do contato "compras@empresa.example" está ligada ao vínculo da empresa "Exemplo Ltda" com "empresa.example"
+    Quando o valor "vendas@empresa.example" é suprimido por OPPOSITION
+    E o valor "compras@empresa.example" é suprimido por OPPOSITION
+    Então o número de evidências do domínio "empresa.example" é 1
+    E o número de evidências ligadas ao vínculo da empresa "Exemplo Ltda" com "empresa.example" é 1
+    E nenhuma evidência do domínio "empresa.example" contém "compras@empresa.example"
 
   # novo 2026-12-21 ADR-0005
   @R16
@@ -3738,14 +3934,27 @@ Notas dos cenários da rodada "verificação" (`# novo 2026-12-21`). Steps novos
 
 | Texto do step | Efeito |
 |---|---|
-| Dado `a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence(EvidenceCreate(domain_id=…, company_id=…, source_type=PAGE_TEXT, kind=EvidenceKind[kind], source_url=f"https://{fqdn}/", excerpt="trecho de teste", captured_at=clock.now()))` + `attach_evidence(<id do vínculo WEBSITE>, [id])` |
+| Dado `a evidência {kind} foi anexada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence(EvidenceCreate(domain_id=…, company_id=…, source_type=PAGE_TEXT, kind=EvidenceKind[kind], source_url=f"https://{fqdn}/", excerpt="trecho de teste", captured_at=clock.now()), now=clock.now())` (ADR-0007: `now` obrigatório) + `attach_evidence(<id do vínculo WEBSITE>, [id])` |
 | Quando `o item reservado é devolvido à fila com o erro "{codigo}"` | `schedule_retry(<ClaimedItem guardado>, next_retry_at=clock.now() + 60 s, error_code=codigo, now=clock.now())`; guarda o retorno |
 | Então `a devolução é aceita` | o retorno foi `True` |
 | Quando `os itens pagos do job são estacionados` | `park_paid_items(session, ctx.job_id, now=clock.now())` |
 | Quando `os itens abertos do job são cancelados` | `cancel_open_items(session, ctx.job_id, now=clock.now())` |
 | Quando `a varredura de itens presos roda` | `park_paid_items(session, None, now=clock.now())` e `cancel_open_items(session, None, now=clock.now())` |
 
-- V12: "foi CONFIRMED por LLM" grava `checked_at = clock.now()`; por isso o cenário "evidência anterior" anexa a evidência **antes** da decisão, no mesmo instante do relógio congelado (`captured_at == checked_at`, que não é "posterior"), e os cenários de evidência nova avançam o relógio antes de anexar. O step "uma decisão … é gravada" chama só `decide_link`; o estado da empresa conferido em seguida é o que o próprio `decide_link` recalculou (R34). `FREE_EXHAUSTED` no último cenário vem de `last_search_at` nulo.
+- V12 (ADR-0007: a guarda é por `seq`, não por relógio): "foi CONFIRMED por LLM" grava `checked_at = clock.now()` e `evidence_seq_at_decision` = maior `seq` ligado até então; por isso o cenário "evidência anterior" anexa a evidência **antes** da decisão (a ligação tem `seq` menor ou igual e não conta), e nos cenários de evidência nova a ligação é criada **depois** da decisão (`seq` maior). O avanço do relógio (`passam 60 segundos`) deixou de ser requisito, e o último cenário de ADR-0007 o omite de propósito. O step "uma decisão … é gravada" chama só `decide_link`; o estado da empresa conferido em seguida é o que o próprio `decide_link` recalculou (R34). `FREE_EXHAUSTED` no último cenário vem de `last_search_at` nulo.
+- (ADR-0007) Sete steps novos dos cinco cenários marcados `# novo 2026-12-21 ADR-0007`, todos locais em `tests/acceptance/f0/test_repositorios.py` (não entram em §9.2: só `f0` os usa):
+
+| Texto do step | Efeito |
+|---|---|
+| Então `os motivos do vínculo da empresa "{nome}" com "{fqdn}" incluem "{motivo}"` | `motivo in get_link(...).reasons` |
+| Quando `uma evidência do domínio "{outro}" é anexada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence` no domínio `outro` (`company_id` nulo, `now=clock.now()`) + `attach_evidence(<vínculo WEBSITE>, [id])`; guarda em `ctx.extra["attach_refused"]` se houve `ValueError` |
+| Então `a anexação é recusada` | `ctx.extra["attach_refused"] is True` |
+| Então `o número de evidências ligadas ao vínculo da empresa "{nome}" com "{fqdn}" é {n:d}` | `COUNT(*)` em `company_domain_evidence` do vínculo |
+| Dado `a evidência de trecho "{trecho}" do contato "{valor}" está ligada ao vínculo da empresa "{nome}" com "{fqdn}"` | `add_evidence` com `company_id` nulo, `source_url = https://{fqdn}/contato`, `excerpt = trecho`, mesmo `kind` nas duas chamadas, `now=clock.now()`; `upsert_contact` de origem `SITE` com essa evidência; `attach_evidence` ao vínculo |
+| Então `o número de evidências do domínio "{fqdn}" é {n:d}` | `COUNT(*)` em `evidence` do domínio |
+| Então `nenhuma evidência do domínio "{fqdn}" contém "{valor}"` | nenhum `excerpt` do domínio contém o valor |
+
+- (ADR-0007, P5) O step compartilhado `o vínculo da empresa … foi {status} por {decided_by}` (§9.2) monta o estado pelo caminho que `decide_link` permite, sem mudar nenhum `.feature`; ver §9.2.
 - V07: o esquema "item devolvido à fila segue o estado do job" cobre a decisão de `schedule_retry` com o job já no estado final. A corrida com o cancelamento concorrente (a trava `FOR SHARE`) não cabe em cenário; é o teste `[db]` de §8.
 - V06: os esquemas de 299/301 segundos fixam o limite `locked_until < now`. O step compartilhado "foi reservado com posse de {n:d} segundos" está em §9.2.
 
@@ -3865,7 +4074,8 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 **`test_normalize_domain.py`** (R3)
 - Tabela dos cenários mais: `EMPRESA.COM.BR` → `empresa.com.br`; `empresa.com.br/contato` (sem esquema) → `empresa.com.br`; `a_b.example` → `None`; rótulo com 64 caracteres → `None`; `www.com.br` → `None`; `a.blogspot.com` → registrável `blogspot.com`; `HTTPS://Empresa.Example` → `empresa.example`.
 - O extrator do módulo foi criado com `suffix_list_urls=()` e `cache_dir=None` (o teste roda com socket bloqueado; qualquer tentativa de rede falharia).
-- Propriedade: `normalize_fqdn(normalize_fqdn(x)) == normalize_fqdn(x)` para toda saída não nula.
+- (ADR-0006) `www.www.empresa.example` → `empresa.example`; `WWW.www.www.Empresa.Example` → `empresa.example`; `www.www.com.br` → `None`.
+- Propriedade (ADR-0006): `normalize_fqdn` é idempotente — para toda entrada `x` cuja saída `y = normalize_fqdn(x)` não é nula, `normalize_fqdn(y) == y`. O gerador DEVE incluir entradas com zero, um e vários prefixos `www.` no início.
 
 **`test_normalize_contact.py`** (R4, R5, R6)
 - `normalize_email`: tabela dos cenários; `" Contato@Empresa.Example "` (espaços) → normalizado; `a+tag@empresa.example` mantém `+tag`; `contato [arroba] empresa.example` → `None`.
@@ -3883,12 +4093,13 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 - `JsonFormatter`: saída é JSON de uma linha com `ts`, `level`, `logger`, `event`; campo extra aparece; com `exc_info` de `ValueError("contato@empresa.example")` a saída tem `exc_type="ValueError"` e **não** contém o e-mail; com `AppError` tem `error_code`.
 - `RedactingFilter`: campo extra `email="contato@empresa.example"` sai mascarado por `mask`; dicionário aninhado é mascarado; `logger.info("x %s", "contato@empresa.example")` (argumento posicional) sai mascarado.
 - `configure_logging` chamado duas vezes deixa um único handler.
+- (ADR-0006) `mask_text` mascara os padrões extras: e-mail com `%40`, CPF `123 456 789 09` e `123.456.789/09`, telefone `98765-4321`, `(21) 9 8765 4321` e `021 21 2222 3333`; não altera CNPJ, UUID, data ISO nem decimal. A linha final do `JsonFormatter` não contém e-mail nem telefone mesmo vindos de um objeto formatado por `default=str`; quando a máscara quebraria o JSON, a saída é JSON válido com `"redacted": true` e só os campos fixos. `logger.info("%d", "x")` e `logger.info("a %s", 1, 2)` não levantam em `RedactingFilter` nem em `JsonFormatter`. Campo extra `Email="contato@empresa.example"` e `CPF="12345678909"` (nomes com maiúsculas) saem mascarados por `mask`.
 
-**`test_settings.py`** (R9): valores padrão iguais aos do `.env.example`; cada violação do validador com o código certo; `llm_provider="openai"` sem `llm_model` → `CONFIG_LLM_MODEL_REQUIRED`; `pepper` devolve `DEV_PEPPER` fora de produção com pepper vazio; `repr` não mostra segredo; `max_company_concurrency=0` → erro de validação; o teste lê `.env.example` e confere que **toda** variável do arquivo é um campo de `Settings` e vice-versa.
+**`test_settings.py`** (R9): valores padrão iguais aos do `.env.example`; cada violação do validador com o código certo; `llm_provider="openai"` sem `llm_model` → `CONFIG_LLM_MODEL_REQUIRED`; `pepper` devolve `DEV_PEPPER` fora de produção com pepper vazio; (ADR-0006) em `production`, com `api_key` e `crawler_user_agent` preenchidos: pepper de 31 bytes → `CONFIG_WEAK_SECRET`, de 32 bytes → aceito, de 16 caracteres `"ç"` (32 bytes em UTF-8) → aceito, vazio → `CONFIG_MISSING_SECRET` (não `CONFIG_WEAK_SECRET`), e o valor do pepper não aparece em `str(erro)`; em `development`, pepper de 5 bytes → aceito; (ADR-0006) em `production`, pepper igual a `DEV_PEPPER` → `CONFIG_WEAK_SECRET`; `api_key`/pepper só de espaços → `CONFIG_MISSING_SECRET`; `crawler_user_agent` com `\n` ou `\x00` → `CONFIG_INVALID_VALUE`; `job_default_budget_usd="NaN"` e `crawl_timeout_seconds=inf` → erro de validação; `str` do `ValidationError` não contém o valor recebido (`hide_input_in_errors`); `get_settings()` com ambiente inválido levanta `ConfigError` cuja mensagem tem só códigos `CONFIG_*` (sem o valor do segredo), e erro sem código vira `CONFIG_INVALID_VALUE`; `repr` não mostra segredo; `max_company_concurrency=0` → erro de validação; o teste lê `.env.example` e confere que **toda** variável do arquivo é um campo de `Settings` e vice-versa.
 
-**`test_tariffs.py`** (R10): vigência inclusiva nas duas pontas; antes da primeira vigência → `TariffNotFoundError`; `cost` arredonda em 6 casas; `units` negativo → `ValueError`; `usd_per_unit` numérico (não string), `version = 2`, vigências sobrepostas, `valid_to < valid_from`, `operation` desconhecida → `CONFIG_TARIFFS_INVALID`; `config/tariffs.toml` do repositório carrega e tem tarifa para `fake` nas três operações.
+**`test_tariffs.py`** (R10): vigência inclusiva nas duas pontas; antes da primeira vigência → `TariffNotFoundError`; `cost` arredonda em 6 casas; `units` negativo → `ValueError`; `usd_per_unit` numérico (não string), `version = 2`, vigências sobrepostas, `valid_to < valid_from`, `operation` desconhecida → `CONFIG_TARIFFS_INVALID`; (ADR-0006) provedor diferente de `fake` com `usd_per_unit = "0"` → `CONFIG_TARIFFS_INVALID`, e `fake` com zero é aceito; `unit_cost`/`cost` com `on=datetime(...)` → `TypeError`; `config/tariffs.toml` do repositório carrega e tem tarifa para `fake` nas três operações.
 
-**`test_clock.py`** (R11): `SystemClock.now()` tem `tzinfo=UTC`; `FrozenClock` sem fuso → `ValueError`; `advance(60)` e `advance(timedelta(minutes=1))` equivalem; `advance` negativo → `ValueError`; `await sleep(5)` avança 5 s, registra em `slept` e volta imediatamente; `FrozenClock.monotonic()` começa em `0.0`, soma `advance` e `sleep`, e **não** muda com `set`; `SystemClock.monotonic()` não decresce entre duas chamadas.
+**`test_clock.py`** (R11): `SystemClock.now()` tem `tzinfo=UTC`; `FrozenClock` sem fuso → `ValueError`; `advance(60)` e `advance(timedelta(minutes=1))` equivalem; `advance` negativo → `ValueError`; `await sleep(5)` avança 5 s, registra em `slept` e volta imediatamente; `FrozenClock.monotonic()` começa em `0.0`, soma `advance` e `sleep`, e **não** muda com `set`; `SystemClock.monotonic()` não decresce entre duas chamadas; (ADR-0006) `FrozenClock` com início em fuso `-03:00` devolve `now()` com `tzinfo=UTC` no mesmo instante, e `set` também normaliza; `await sleep(-1)` → `ValueError` e `slept` continua vazio.
 
 **`test_counters.py`** (R28): toda chave de `COUNTER_KEYS` casa com `COUNTER_KEY_PATTERN`; as famílias estão expandidas (`domain.confirmed.search`, `contacts.department.unknown`, `email.status.catch_all`, `phone.status.format_valid` existem); `validate_counters` aceita mapa vazio e chaves do catálogo; recusa chave fora do catálogo (`registry_active`, `t6.email.DELIVERABLE`, `items.REGISTRY.DONE`, e as duas retiradas pelo ADR-0005: `contacts.personal_discarded`, `contacts.obfuscated_skipped`); aceita `contacts.personal`, `contacts.deobfuscated`, `registry.contacts_email` e `registry.contacts_phone`; recusa valor negativo e valor `True`; `StepResult(counters={"x.y": 1})` levanta `ValidationError`.
 
@@ -3902,7 +4113,7 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 
 **`test_pipeline.py`** (R22): tabela completa `resolve_next_step` (7 valores de `proposed` × 8 combinações de opções) e `step_allowed`; `DEFAULT_NEXT` cobre todos os `Step`.
 
-**`test_usage.py`**: `report_usage` sem cobrança ativa não levanta; com `current_charge` definido, preenche e marca `reported`; duas tarefas asyncio concorrentes não enxergam a cobrança uma da outra.
+**`test_usage.py`**: `report_usage` sem cobrança ativa não levanta; com `current_charge` definido, preenche e marca `reported`; duas tarefas asyncio concorrentes não enxergam a cobrança uma da outra. **(ADR-0006)** `report(units=0)` e depois `report(units=1)` → `actual_units == 1`; `report(units=2)` duas vezes → `4`; `report(actual_cost_usd=Decimal("0.001"))` duas vezes → `Decimal("0.002")`; `report(metadata={"http_status": 503})` e depois `report(metadata={"http_status": 200, "model": "m"})` → `{"http_status": 200, "model": "m"}`; `report()` sem argumentos só marca `reported` (`actual_units` continua `None`); `units=-1`, `actual_cost_usd` igual a `Decimal("-0.01")`, `Decimal("NaN")` e `Decimal("Infinity")` → `ValueError`, e o `Charge` fica como estava; `metadata={"query": "x"}` (chave desconhecida), `{"reason": "a" * 65}`, `{"credits": 1.5}` (float), `{"credits": Decimal("NaN")}` → `ValueError`, e `"a" * 65` não aparece em `str(erro)`; `{"reason": "a" * 64}` e `{"credits": Decimal("1.5")}` são aceitos; com `settled = True`, `report(units=1)` → `RuntimeError`, `actual_units` não muda e `str(erro)` não contém dígito.
 
 **`test_fakes.py`** (R24): para cada fake, o comportamento sem configuração e com configuração da tabela de §5.8; registro de chamadas em ordem; `fail_next` levanta uma vez só; `reset` limpa. `FakeBudgetGate`: saída normal liquida; exceção sem `report` libera; exceção com `report` liquida; `limit_usd` recusa com `BudgetExceededError` **antes** de o corpo rodar; custo zero nunca é recusado; `report_usage` dentro do bloco chega ao `Charge`; `report_usage(units=0)` liquida com custo real `0` (não com o estimado). `FakeDnsResolver.add_host_sequence`: respostas na ordem e repetição da última. `FakeRateLimits`: `max_concurrent` registra 2 quando dois blocos da mesma chave ficam abertos juntos; `defer_provider` aparece em `deferred`. `FakeReviewApplier`: padrão `skipped`; `set_outcome("rejected")` sem `reason` → `ValueError`; totais do relatório batem. `FakePageFetcher.add_html(needs_js=True)` devolve `needs_js=True`. Conformidade de tipo: ao fim de `app/providers/fakes.py`, um bloco `if TYPE_CHECKING:` atribui uma instância de cada fake a uma variável anotada com o protocolo (`_search: SearchProvider = FakeSearchProvider()` etc.), para o `mypy` acusar qualquer divergência de assinatura.
 
@@ -3914,7 +4125,23 @@ Arquivos em `tests/unit/f0/`: não tocam banco e passam sem Docker. Os dois arqu
 
 **`tests/acceptance/f0/test_repositories_extra.py`** `[db]` (R16 a R20, R26; complementa os cenários): `bulk_upsert_companies` com 1.001 linhas → `ValueError`; `set_domain_state` não sai de `CONFIRMED` sem `force`; `mark_shared` rebaixa vínculo `CONFIRMED` por `RULE`, preserva o de `HUMAN` e devolve as empresas; `add_evidence` deduplica; `upsert_contact` com dono inconsistente → `ValueError`; classificação melhor substitui `UNKNOWN`, pior não substitui; `upsert_contact_check` expirado é sobrescrito por `local`; `increment_counters` soma em chave nova e existente; `set_job_status` com `expected` errado devolve `False`; `complete_item` em item não `RUNNING` devolve `False`; `claim_items` ordena por prioridade (item `VALIDATE_FREE` antes de `REGISTRY`) e ignora job `QUEUED`/`CANCELLED`; `park_paid_items` só toca etapas pagas; `registry` com snapshot mais antigo não sobrescreve. Acrescentados em 2026-12-21 (R17, R18, R19, R29, R31): `claim_items(job_id=…)` só entrega itens daquele job; `claim_items(allow_paid=False)` não entrega etapa paga de job `RUNNING`; itens de mesma prioridade saem na ordem de `enqueue_items` (`seq`); `schedule_retry(refund_attempt=True)` devolve a tentativa; `extend_lease` devolve token novo e o antigo deixa de valer; `mark_waiting_budget` grava `BUDGET_EXCEEDED`; `mark_job_finished` só age em `PAUSED_BUDGET` e uma vez; `list_companies_for_seeding` devolve a matriz antes das filiais e continua do cursor sem repetir nem pular; `increment_counters` com chave fora do catálogo → `ValueError`; `record_usage` com `operation="verify_email"` → `ValueError`; `reopen_import` zera contagens e relatório; `finish_import` aceita `line = 0` e recusa chave extra; `add_suppression` apaga a evidência que só aquele contato usava e **redige** (`[suprimido]`) a que ainda é usada por outro contato ou por um vínculo, para e-mail e para telefone escrito com máscara; `list_contacts_for_validation` traz os da empresa e os de domínio `CONFIRMED`, e não os de domínio `CANDIDATE`; `cancel_job` em job `RUNNING` cancela os itens `PENDING` e devolve `True`. Acrescentados na rodada "verificação" (R26, R30, R32, R33, R34): `cancel_job` em job já `CANCELLED` devolve `False` e não muda nada; `park_paid_items(job_id)` não toca etapa gratuita `RUNNING` com posse vencida nem item `DONE`/`FAILED`, zera `next_retry_at` e preserva `error_code` e `attempt_count`; `park_paid_items(None)` não toca itens de job `RUNNING` nem `CANCELLED`; `cancel_open_items(None)` não toca itens de job `RUNNING` nem `PAUSED_BUDGET`; as duas são idempotentes (segunda chamada devolve 0); `schedule_retry(refund_attempt=True)` devolve a tentativa também quando o item termina `CANCELLED` ou `WAITING_BUDGET`, e soma `counters` nas três saídas; `schedule_retry` com posse perdida devolve `False` em job cancelado; **corrida de V07** (com `committed_session_factory`): a transação A faz `set_job_status(CANCELLED)` e não confirma; a transação B chama `schedule_retry` e fica bloqueada (`asyncio.wait_for(..., 0.5)` estoura); A confirma; B termina com `True` e o item fica `CANCELLED` (nunca `PENDING`); o mesmo com `complete_item` propondo etapa seguinte: nenhum item novo nasce; `decide_link` com evidência anexada a **outro** vínculo da mesma empresa não conta como nova; `decide_link` por `HUMAN` rebaixa vínculo `CONFIRMED` por `LLM` sem evidência (a guarda é só para `RULE`) e a empresa sai de `CONFIRMED`; empresa com dois vínculos `CONFIRMED` que perde um continua `CONFIRMED`; `recompute_company_domain_state(force=True)` sem vínculo confirmado nem em revisão grava `FREE_EXHAUSTED` com `last_search_at` nulo e `NOT_FOUND` com ele preenchido, e sem `force` mantém o estado; `run_until_idle` com job `RUNNING` cujo único item aberto é `PENDING` com `next_retry_at` no futuro não conclui o job. Acrescentados na rodada "ADR-0005" (R16, R17): `upsert_contact` com `origin=REGISTRY` e `domain_id` (sem `company_id`) → `ValueError`; com `origin=REGISTRY` e `company_id` grava `looks_personal = false`, `deobfuscated = false`, `department = UNKNOWN` e `evidence_id` nulo; `add_suppression` apaga contato de origem `REGISTRY` como os demais; `list_contacts_for_validation` traz o contato `REGISTRY` da empresa; contato `SITE` gravado com `looks_personal=True` mantém a marcação depois de regravado com `False`.
 
-**`tests/acceptance/f0/test_health.py`** `[db]`: `create_app(deps)` com `httpx.ASGITransport`: `GET /api/v1/health` → 200; `/docs` existe em `development` e devolve 404 em `production`.
+**(ADR-0007) Acrescentados ao mesmo arquivo, `test_repositories_extra.py` `[db]`** (R17, R26, R34). São as sondas da revisão adversarial com a asserção invertida; os de corrida usam `committed_session_factory`, como a corrida de V07. Ajuste nos casos anteriores: toda chamada a `add_evidence` passa `now=`, e todo caso que precisava de vínculo decidido por `LLM` o monta pelo caminho permitido (`propose_link`, `decide_link` `REVIEW_REQUIRED` por `RULE`, depois `decide_link` por `LLM`).
+
+- **D1, domínio compartilhado.** Vínculo `REVIEW_REQUIRED` por `RULE` em domínio marcado com `mark_shared`: `decide_link(CONFIRMED)` por `RULE` → `False`; por `LLM` → `False`; por `HUMAN` → `True` e o vínculo fica `CONFIRMED`. No mesmo domínio, `decide_link(REJECTED)` por `RULE` → `True`.
+- **D1 e D3, corridas.** (a) Empresa com dois vínculos `CONFIRMED`; a transação A rejeita um por `RULE` e não confirma; B, ao rejeitar o outro, fica bloqueada (`asyncio.wait_for(..., 0.5)` estoura); A confirma; B termina com `True`; resultado: os dois `REJECTED` e a empresa **fora** de `CONFIRMED` (`FREE_EXHAUSTED`). (b) Empresa com um vínculo `CONFIRMED`; B confirma um segundo vínculo e recalcula, sem confirmar a transação; A, ao rejeitar o primeiro, fica bloqueada; B confirma; A termina; resultado: um `CONFIRMED`, um `REJECTED` e a empresa `CONFIRMED`. (c) A faz `decide_link(CONFIRMED)` por `RULE` e não confirma; B chama `mark_shared` e fica bloqueada; A confirma; B termina devolvendo a empresa de A; resultado: vínculo `REVIEW_REQUIRED` com `DOMAIN_SHARED`, `is_shared` verdadeiro, empresa fora de `CONFIRMED`.
+- **D2, o LLM não cria nem sai da zona cinzenta.** `decide_link` por `LLM` em vínculo inexistente → `False` e `get_link` continua devolvendo `None` (com `source=INFORMED` também); em vínculo `CANDIDATE` → `False` e o vínculo continua `CANDIDATE` com `decided_by` nulo; em vínculo `CONFIRMED` por `RULE` e em `REJECTED` por `RULE` → `False`; em `REVIEW_REQUIRED` por `RULE` sem `DOMAIN_SHARED` → `True`; depois disso, nova decisão por `LLM` (condição b) → `True`. Vínculo `CONFIRMED` por `RULE`, depois `mark_shared`: `decide_link(REJECTED)` por `LLM` → `False`, e `decide_link(CONFIRMED)` por `LLM` → `False`.
+- **D2, motivos.** `mark_shared` em vínculo com `reasons == ["R1"]` → `["R1", "DOMAIN_SHARED"]`, e `decided_by` e `checked_at` não mudam. Depois, `decide_link(REJECTED)` por `RULE` com `reasons=("R2",)` → `reasons == ["R2", "DOMAIN_SHARED"]`; com `reasons=("DOMAIN_SHARED", "R2")` → gravadas como vieram, sem repetir. Em domínio não compartilhado, `decide_link` substitui as `reasons` por inteiro.
+- **D4.** `attach_evidence` com evidência de outro domínio → `ValueError`; com evidência do mesmo domínio e `company_id` de outra empresa → `ValueError`; com `company_id` nulo e mesmo domínio → aceita; lista com uma evidência válida e uma inválida → `ValueError` e **nenhuma** ligação criada; `id` de vínculo inexistente → `ValueError`; em todos, `str(erro)` não contém nenhum dos `id` nem o trecho.
+- **D5.** `evidence_seq_at_decision` é nulo no vínculo `CANDIDATE`, `0` depois de decisão sem evidência ligada e igual ao maior `seq` depois de decisão com evidência ligada. Vínculo `CONFIRMED` por `LLM`: evidência ligada **antes** da decisão do LLM, com `captured_at` posterior ao `now` passado a `decide_link` → rebaixamento por `RULE` devolve `False` (a data não conta); evidência ligada **depois**, com `captured_at` anterior ao `checked_at` → devolve `True` (a ordem conta). Religar a mesma evidência não abre a guarda. Depois de `RULE` rebaixar e o `LLM` reconfirmar, a mesma evidência não conta mais (`False`). `add_evidence` com `captured_at = now + 1 s` → `ValueError`; com `captured_at == now` → aceita.
+- **D6.** `add_evidence` com `"\x00"` no trecho → `ValueError`, e o mesmo com `"\x00"` na URL; (P7) o mesmo com `"\x1f"` no trecho e na URL; `str(erro)` não contém o trecho nem a URL. `add_evidence` com `domain_id` inexistente levanta o erro de integridade do banco e `str(erro)` **não** contém o trecho (efeito de `hide_parameters=True`).
+- **D7 (formato por autor, ADR-0007 P1).** Por `RULE` e por `LLM`: `reasons` de 11 itens → `ValueError`; com 10 → aceito; item `"a"`, `"manual_review"`, `"A B"`, `"A:B"` (sufixo em maiúscula), `"1A"`, `"_A"`, `""`, `"A" * 41`, `"A:"` e um texto com e-mail → `ValueError`, sem o item em `str(erro)` e sem gravar nada; `"A" * 40`, `"R1"`, `"BLOCKLISTED:news"` e `"A:" + "b" * 40` → aceitos. Por `HUMAN`: 11 itens → `ValueError`; item de 500 caracteres → aceito; de 501, vazio ou com `\n`, `\t`, `\x00` ou `\x1f` → `ValueError`; `"manual_review"` e `"manual_note: texto livre com espaço"` → aceitos; a mensagem do erro nunca traz o item.
+- **D8.** Duas evidências do mesmo domínio e da mesma empresa, com (`source_url="https://a.example/x|y"`, `excerpt="z"`) e (`source_url="https://a.example/x"`, `excerpt="y|z"`) → dois `id` diferentes (com o separador `|` eram a mesma). O `content_hash` gravado é igual a `sha256_hex("\x1f".join([kind, source_url, excerpt]))` calculado no teste.
+- **D9.** Duas evidências do mesmo domínio, mesma URL e mesmo `kind`, com trechos que só diferem pelo e-mail, cada uma usada por um contato `SITE` e ligada ao mesmo vínculo; suprimir o primeiro e-mail e depois o segundo: resta uma evidência, com `[suprimido]`; o vínculo tem uma ligação; nenhuma exceção de índice único; o segundo `SuppressionOutcome` tem `evidence_deleted == 1` e `evidence_redacted == 0`. Variante: um terceiro contato que usava a evidência fundida passa a apontar para a que ficou (`evidence_id` não nulo). (P8) A ligação que passou para a evidência existente tem o `seq` da ligação apagada: com vínculo `CONFIRMED` por `LLM` decidido depois das duas ligações, a fusão por supressão não abre a guarda (`decide_link` `REVIEW_REQUIRED` por `RULE` → `False`).
+- **D10.** Job `PAUSED_BUDGET` com `finished_at` gravado por `mark_job_finished` em `T`; `set_job_status(CANCELLED, now=T + 60 s)` → `True`, status `CANCELLED` e `finished_at == T`. Job `RUNNING` sem `finished_at` → `set_job_status(COMPLETED, now=T)` grava `finished_at == T`.
+
+**`tests/acceptance/f0/test_health.py`** `[db]`: `create_app(deps)` com `httpx.ASGITransport`: `GET /api/v1/health` → 200; `/docs` existe em `development` e devolve 404 em `production`. (Revisão final) Com `SELECT 1` que não termina, a resposta é 503 em cerca de 2 s e o log traz `health.db_error`.
+
+**(Revisão final) Acrescentados.** `tests/unit/f0/test_redact.py` (padrões e `_fold` da supressão: formas disfarçadas, fold instável falha fechada, valor degenerado recusado, `redact_excerpt` devolve o trecho inteiro substituído); `tests/unit/f0/test_usage.py` (`validate_metadata`: caracteres e `mask_text`); `tests/unit/f0/test_cli.py` (exceção inesperada → `UNEXPECTED`, código 1, sem traceback; `LOG_LEVEL`); `tests/unit/f0/test_stubs.py`; `tests/unit/f0/test_network_isolation.py` (acima); `tests/acceptance/f0/test_repositories_extra.py` `[db]` com as sondas das três rodadas da revisão de segurança, entre elas: supressão concorrente com escritores (sem impasse, sem contato nem evidência com o valor), `upsert_contact` e `upsert_contact_check` com valor suprimido, evidência do mesmo domínio e da mesma empresa redigida, URL com o valor trocada por `about:suprimido`, fusão por colisão herdando `seq`, `add_suppression` com valor não normalizado → `ValueError`, contador acima de `2**31 - 1`, `mark_waiting_budget` em job cancelado, `claim_items` com `options` inválidas, duas transações do mesmo job sem impasse, worker que devolve item de job cancelado ou pausado, retry do desfecho em 40P01/40001, `UNEXPECTED` quando o desfecho não grava, `WORKER_INVALID_ERROR_CODE`, `CancelledError` do handler e do worker, `run_worker` que sobrevive a um ciclo com erro.
 
 ## 9. Fixtures e infraestrutura de teste
 
@@ -3926,7 +4153,9 @@ Padrão **verificado numa sonda local** (pytest 9, pytest-asyncio 1.5, pytest-bd
 from __future__ import annotations
 
 import asyncio
+import ipaddress                                 # (ADR-0006)
 import os
+import socket                                    # (ADR-0006)
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any, TypeVar
@@ -3934,6 +4163,7 @@ from typing import Any, TypeVar
 import pytest
 from alembic import command
 from alembic.config import Config
+from pytest_socket import SocketBlockedError     # (ADR-0006)
 from sqlalchemy import Connection, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
@@ -3961,7 +4191,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     host = make_url(TEST_DATABASE_URL).host or "localhost"
     for item in items:
         uses_db = "db_engine" in getattr(item, "fixturenames", ())
-        if uses_db or DB_DIRS.intersection(item.path.parts):
+        # (ADR-0006) caminho relativo à raiz: o absoluto casaria com um diretório-pai chamado "acceptance"
+        if uses_db or DB_DIRS.intersection(item.path.relative_to(config.rootpath).parts):
             item.add_marker(pytest.mark.db)
             item.add_marker(pytest.mark.allow_hosts([host]))
 
@@ -4043,7 +4274,87 @@ def settings() -> Settings:
         api_key="test-api-key", suppression_pepper="test-pepper",
         crawler_user_agent="LeadIntelligenceBR-Test/0.1",
     )
+
+
+# ---------- guarda de rede complementar (ADR-0006) ----------
+def _host_allowed(host: object, allowed: set[str]) -> bool:
+    """Aceita loopback, caminhos de AF_UNIX e os hosts liberados pela marca."""
+    if host is None or host == "" or isinstance(host, int):
+        return True
+    text = host.decode() if isinstance(host, bytes) else str(host)
+    if text in allowed or text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text.split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _address_host(address: object) -> object:
+    """Host de um endereço de socket; endereços AF_UNIX (str/bytes) não são de rede."""
+    if isinstance(address, tuple) and address:
+        return address[0]
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _guard_name_resolution_and_datagrams(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pytest-socket 0.8.1 com `allow_hosts` só protege `connect`: fecha o resto (R25)."""
+    marker = request.node.get_closest_marker("allow_hosts")
+    if marker is None:
+        return  # `--disable-socket` já cobre tudo
+    arg = marker.args[0] if marker.args else marker.kwargs.get("allowed_hosts", [])
+    allowed = {arg} if isinstance(arg, str) else set(arg)
+
+    def check(host: object, what: str) -> None:
+        if not _host_allowed(host, allowed):
+            raise SocketBlockedError(f"A test tried to use {what} with a host not allowed.")
+
+    real_getaddrinfo, real_gethostbyname = socket.getaddrinfo, socket.gethostbyname
+    real_connect_ex, real_sendto, real_sendmsg = (
+        socket.socket.connect_ex, socket.socket.sendto, socket.socket.sendmsg,
+    )
+
+    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
+        check(host, "socket.getaddrinfo")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def gethostbyname(host: Any) -> Any:
+        check(host, "socket.gethostbyname")
+        return real_gethostbyname(host)
+
+    def connect_ex(self: socket.socket, address: Any) -> Any:
+        check(_address_host(address), "socket.connect_ex")
+        return real_connect_ex(self, address)
+
+    def sendto(self: socket.socket, data: Any, *args: Any) -> Any:
+        check(_address_host(args[-1]) if args else None, "socket.sendto")
+        return real_sendto(self, data, *args)
+
+    def sendmsg(self: socket.socket, buffers: Any, *args: Any) -> Any:
+        address = args[2] if len(args) > 2 else None
+        check(_address_host(address), "socket.sendmsg")
+        return real_sendmsg(self, buffers, *args)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket.socket, "sendto", sendto)
+    monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
 ```
+
+**Guarda de rede complementar (ADR-0006).** No teste marcado com `allow_hosts` (todo teste de banco, pelo gancho acima), o pytest-socket 0.8.1 guarda só `socket.connect`. A fixture autouse `_guard_name_resolution_and_datagrams` fecha o resto **só nesses testes** (sem a marca ela não faz nada: o `--disable-socket` já impede a criação do socket): troca, por `monkeypatch`, `socket.getaddrinfo`, `socket.gethostbyname`, `socket.socket.connect_ex`, `socket.socket.sendto` e `socket.socket.sendmsg` por versões que conferem o host antes de chamar a original. Passa: host ausente, vazio ou inteiro; endereço que não é tupla (AF_UNIX); `localhost`; IP de loopback (IPv4 ou IPv6, com ou sem `%zona`); e os hosts da marca, comparados como **texto exato** (a fixture não interpreta CIDR). Qualquer outro host → `SocketBlockedError`, antes de qualquer pacote. O nome da fixture e os dois auxiliares são internos (prefixo `_`): nenhuma trilha os usa nem os sobrescreve.
+
+**Estado final de `tests/conftest.py` (revisão final; fecha a pendência da rodada ADR-0006).** O código commitado difere do bloco acima nos pontos abaixo; **vale o código**, e o bloco fica como o padrão de partida.
+
+1. **Guarda de `TEST_DATABASE_URL`.** `validate_test_database_url(url)` roda em `pytest_configure` e aborta a coleta com `pytest.UsageError` (a mensagem **nunca** cita a senha nem a URL inteira; uma URL que o SQLAlchemy não aceita vira "não é uma URL de banco válida") quando: o host não está em `ALLOWED_DB_HOSTS = {"localhost", "127.0.0.1", "::1", "postgres_test"}`; o nome do banco não termina em `_test`; ou a query tem `host=` ou `hostaddr=` (que trocariam o host por fora da checagem). Impede que um `.env` ou a variável de ambiente aponte os testes (que fazem `DROP SCHEMA public CASCADE`) para o banco de desenvolvimento ou um banco remoto.
+2. **Rede.** O gancho `pytest_collection_modifyitems` **recusa** (`pytest.UsageError`, com o `nodeid`) qualquer teste que use `@pytest.mark.enable_socket`, a fixture `socket_enabled` ou `@pytest.mark.allow_hosts` escrito à mão: só o `conftest` libera o host do Postgres de teste, e só nos testes de banco (marcados por caminho `tests/acceptance`/`tests/integration` ou por uso de `db_engine`). O caminho do teste só vira marca se estiver dentro da raiz do repositório (`item.path.is_relative_to(config.rootpath)`).
+3. **Guarda de rede complementar** = o gerenciador de contexto `allowed_network_hosts(hosts)`, aplicado pela fixture autouse `_guard_name_resolution_and_datagrams` (sem `monkeypatch`: atribuição direta, restaurada ao sair, para um `monkeypatch.undo()` de teste não a desfazer). Funções de módulo trocadas: `socket.getaddrinfo`, `socket.gethostbyname`, `socket.gethostbyname_ex`, `socket.gethostbyaddr`, `socket.getnameinfo`; métodos de `socket.socket`: `connect_ex`, `sendto`, `sendmsg`. Passa o mesmo conjunto de §"Guarda de rede complementar" (host ausente, vazio, inteiro, AF_UNIX, `localhost`, loopback, hosts da marca em texto exato); o resto levanta `SocketBlockedError`. Cobertura: `tests/unit/f0/test_network_isolation.py` (DNS e conexão bloqueados em teste unitário; cada função acima bloqueada com `allow_hosts`; host liberado passa; a guarda sobrevive a `monkeypatch.undo()`; coleta falha se o teste reabre a rede; URL de banco ruim aborta a coleta sem vazar a senha).
+4. **`_alembic` ancorado.** `ALEMBIC_INI = Path(__file__).parent.parent / "alembic.ini"`: o caminho não depende do diretório de trabalho do pytest (o bloco acima usava `Config("alembic.ini")` relativo).
+5. **`db_connection`** não faz `rollback` se a transação já foi desfeita (`conn.in_transaction()`), porque `committed_session_factory` depende de `db_connection` para desfazer a transação do teste **antes** do `TRUNCATE` (senão o `TRUNCATE` esperaria a trava dela para sempre); o `TRUNCATE` roda com `SET LOCAL lock_timeout = '10s'` para falhar em vez de travar. `migrations_engine` falha com mensagem explícita se o banco `<teste>_migrations` não existe (`CREATE DATABASE "<nome>_migrations"`).
+6. **`test_schema_parity`** (`tests/acceptance/f0/test_schema_parity.py`, `[db]`): aplica `alembic upgrade head` num schema (`parity_mig`) e `Base.metadata.create_all` noutro (`parity_orm`) do banco `_migrations` e compara, sem o prefixo do schema, restrições (`c`, `u`, `p`, `f` com `pg_get_constraintdef`), índices (`pg_indexes`), colunas (tipo, tamanho, precisão, nulidade, default, identidade) e enums (rótulos na ordem); a `alembic_version` só existe do lado da migração e é ignorada. Garante que o ORM (usado pelos repositórios) e a migração `0001` descrevem o mesmo banco. Um segundo teste confere que `downgrade base` deixa só `alembic_version` em `public`.
 
 Fixtures adicionais obrigatórias no mesmo arquivo (assinatura e comportamento):
 
@@ -4065,7 +4376,7 @@ Regras de uso (R25):
 - Teste que usa banco (tudo em `tests/acceptance/` e `tests/integration/`): **função síncrona**; toda operação assíncrona passa por `run(...)`. Nunca misture `async def` com `db_session` (são laços de eventos diferentes).
 - Dentro de `run(...)` vale tudo o que é assíncrono, inclusive `asyncio.gather` (concorrência real, usada com `committed_session_factory`).
 - O código sob teste que faz `async with deps.session_factory() as s, s.begin():` funciona sem mudança: o `commit` vira `SAVEPOINT` e tudo é desfeito no fim do teste. Como todas as sessões do teste compartilham **uma** conexão, não execute duas operações de banco concorrentes com a `session_factory` transacional; para isso existe `committed_session_factory`.
-- A liberação de socket para o Postgres é automática: por caminho (`tests/acceptance/`, `tests/integration/`) ou por uso de fixture de banco. Qualquer outra conexão falha com `SocketBlockedError` ou `SocketConnectBlockedError`.
+- A liberação de socket para o Postgres é automática: por caminho (`tests/acceptance/`, `tests/integration/`) ou por uso de fixture de banco. Qualquer outra conexão falha com `SocketBlockedError` ou `SocketConnectBlockedError`. Nos testes com essa liberação, resolver nome ou enviar datagrama para host que não seja loopback nem o do Postgres também falha com `SocketBlockedError` (guarda complementar acima, ADR-0006).
 - HTTP de adaptadores é simulado com `respx`; DNS com `FakeDnsResolver`. Nenhum teste usa chave, base real nem `sleep` real.
 
 ### 9.2 `tests/acceptance/conftest.py`: steps compartilhados
@@ -4088,11 +4399,11 @@ Argumentos em `MAIÚSCULAS` sem aspas são nomes de membros de enum (`{step}`, `
 | `o domínio "{fqdn}" cadastrado` | `get_or_create_domain` |
 | `o candidato "{fqdn}" de origem {source} para a empresa "{nome}"` | `get_or_create_domain` + `propose_link` (`kind = WEBSITE`) |
 | `o domínio "{fqdn}" confirmado para a empresa "{nome}"` | `propose_link` (`INFORMED`, `WEBSITE`) + `decide_link` (`CONFIRMED`, `RULE`) + `recompute_company_domain_state` |
-| `o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}` | `decide_link` com `source = HEURISTIC`, `kind = WEBSITE` + `recompute_company_domain_state` |
+| `o vínculo da empresa "{nome}" com "{fqdn}" foi {status} por {decided_by}` | (ADR-0007, P5) Monta o estado pelo caminho que `decide_link` permite, com `source = HEURISTIC`, `kind = WEBSITE`, `reasons = ()` e `now = clock.now()`: `get_or_create_domain` + `propose_link` (idempotente se o vínculo já existe); se `decided_by` é `RULE` ou `HUMAN`, `decide_link(status, decided_by)`; se é `LLM` (o LLM não cria vínculo nem decide sobre `CANDIDATE`), primeiro `decide_link(REVIEW_REQUIRED, RULE)` e depois `decide_link(status, LLM)`. Termina com `recompute_company_domain_state`. Se qualquer `decide_link` devolve `False`, o step falha (preparação inválida). Nenhum `.feature` muda. Antes de ADR-0007 chamava `decide_link` direto, sem `propose_link` |
 | `o domínio "{fqdn}" é compartilhado` | `mark_shared(..., MANUAL)` |
 | `o contato "{valor}" importado para a empresa "{nome}"` | `upsert_contact` (`origin = IMPORT`); tipo `EMAIL` se o valor tem `@`, senão `PHONE`; valor normalizado antes |
 | `o contato "{valor}" do cadastro para a empresa "{nome}"` | `upsert_contact` (`origin = REGISTRY`, `company_id`); tipo `EMAIL` se o valor tem `@`, senão `PHONE`; valor normalizado antes. Novo na rodada "ADR-0005" |
-| `o contato "{valor}" publicado no domínio "{fqdn}"` | `add_evidence` (`CONTACT_PUBLISHED`, `PAGE_TEXT`, URL `https://<fqdn>/contato`) + `upsert_contact` (`origin = SITE`) |
+| `o contato "{valor}" publicado no domínio "{fqdn}"` | `add_evidence(..., now=clock.now())` (`CONTACT_PUBLISHED`, `PAGE_TEXT`, URL `https://<fqdn>/contato`; ADR-0007: `now` obrigatório) + `upsert_contact` (`origin = SITE`) |
 | `o valor "{valor}" está na lista de supressão` | `add_suppression` (`OPPOSITION`) **e** `fakes.suppression.suppress(...)` |
 | `um job com as opções pagas desligadas` | `create_job` sobre `ctx.import_id`, `JobOptions()`, orçamento `10.000000`; guarda `ctx.job_id` |
 | `um job com busca, IA e verificação de e-mail ligadas` | Idem, com as três opções em `True` |
@@ -4150,7 +4461,7 @@ Argumentos em `MAIÚSCULAS` sem aspas são nomes de membros de enum (`{step}`, `
 | `o log contém "{texto}"` / `o log não contém "{texto}"` | Em alguma / em nenhuma linha de `log_lines` |
 | `a página "{url}" foi buscada {n:d} vezes` | `fakes.fetcher.calls` |
 
-Os demais steps dos `.feature` da Fase 0 (normalizadores, máscara, migração, repositórios, configuração) ficam em `tests/acceptance/f0/test_<assunto>.py`.
+Os demais steps dos `.feature` da Fase 0 (normalizadores, máscara, migração, repositórios, configuração) ficam em `tests/acceptance/f0/test_<assunto>.py`. (ADR-0007) Os sete steps novos dos cenários de vínculo e supressão ficam em `f0/test_repositorios.py`, não nesta tabela, porque só a Fase 0 os usa; a tabela está em §7.5. Se outra trilha precisar de um deles, ele sobe para esta tabela (como aconteceu com "foi reservado com posse de {n:d} segundos").
 
 ### 9.3 `tests/fixtures/cnpj.py`
 
@@ -4180,9 +4491,12 @@ Dados de teste são sempre fictícios: domínios `.example` (endereços IP de do
 
 ## 10. Erros, limites e observabilidade
 
-- **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
+- **Códigos de erro da Fase 0:** os de §5.1.3 (inclusive `PROVIDER_TIMEOUT` e os `WORKER_*` reservados à T7) mais `DOMAIN_GOLDEN_INVALID` (reservado à T3, §5.10), `CONFIG_PAID_PROVIDER_NOT_ALLOWED`, `CONFIG_LLM_MODEL_REQUIRED`, `CONFIG_MISSING_SECRET`, `CONFIG_WEAK_SECRET` (ADR-0006), `CONFIG_INVALID_VALUE` (ADR-0006), `CONFIG_TARIFFS_INVALID`, `CONFIG_HANDLER_MISMATCH`, `CNPJ_FORMAT`, `CNPJ_REPEATED`, `CNPJ_CHECK_DIGIT`, `UNEXPECTED`.
 - **Retentável:** só subclasses de `RetryableError`. A Fase 0 não levanta nenhuma por conta própria.
 - **Limites fixados aqui:** os de §5.3 (`JOB_ITEM_LEASE_SECONDS = 420`, `STEP_TIMEOUT_SECONDS = 330`, `JOB_ITEM_MAX_ATTEMPTS = 3`, `SEED_PAGE_SIZE = 500`, limites de retry, DNS, API e por provedor), 1.000 linhas por upsert em lote, trecho de evidência de 300 caracteres, 10.000 entradas em `rejected_report`, 50.000 linhas no CSV de decisões.
+- **Limites e recusas do ADR-0007 (vínculos e evidências):** `reasons` de uma decisão: no máximo 10 itens; por `RULE` ou `LLM`, cada um `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$`; por `HUMAN`, de 1 a 500 caracteres sem caractere de controle; trecho e URL de evidência sem `\x00` nem `\x1f`; `captured_at` nunca depois de `now`; evidência só é ligada a vínculo do mesmo domínio (e da mesma empresa, quando a evidência tem empresa). Todas levantam `ValueError` (erro de programação de quem chama, não `AppError`: **nenhum código de erro novo**), com mensagem fixa e sem o valor recusado. Não são retentáveis.
+- **Recusa que não é erro (ADR-0007):** `decide_link` devolve `False`, sem levantar, quando a decisão não cabe ao autor: autoridade menor, `CONFIRMED` não humano em domínio compartilhado, LLM fora da zona cinzenta ou sobre vínculo inexistente, regra sem evidência nova. Quem chama registra o fato em log (evento da própria trilha) e segue; não há contador novo no catálogo abaixo.
+- **Exceções do banco (ADR-0007):** o engine usa `hide_parameters=True`; a mensagem de erro de integridade e a linha de log do SQLAlchemy não trazem os parâmetros do comando (trecho de página, URL, valor normalizado).
 - **Contadores do job** (`jobs.counters`, via `StepResult.counters` ou `increment_counters`). Chave: `^[a-z0-9_]+(\.[a-z0-9_]+)+$`, **sempre em minúsculas**, inclusive o trecho que vem de enum. O catálogo abaixo é **fechado** (B14, D13, R28): é a única lista de chaves do projeto, `app/domain/counters.py` a reproduz, e chave fora dela é recusada. Chave nova é pedido à Fase 0 (§12). As consultas de métricas da Fase 2 (spec 09, Anexo C) leem **estas** chaves.
 
 | Chave | Quem incrementa (trilha, momento) | Métrica do README §15 que consome |
@@ -4246,17 +4560,20 @@ Nomes antigos que as specs das trilhas usavam e a chave que vale: `registry_acti
 | Risco | Defesa na Fase 0 | Coberto por |
 |---|---|---|
 | Gasto por engano | Provedores `fake` por padrão; validador de `Settings`; `BudgetGate` como único caminho; stub de orçamento com limite zero | `configuracao.feature`, `pipeline_stubs.feature`, `test_fakes.py` |
-| Teste acessando rede ou serviço pago | `--disable-socket` global; liberação só do host do Postgres de teste | `configuracao.feature` (`@R25`) |
+| Teste acessando rede ou serviço pago | `--disable-socket` global; liberação só do host do Postgres de teste; nos testes com essa liberação, guarda própria de resolução de nomes, `connect_ex`, `sendto` e `sendmsg` (§9.1, ADR-0006) | `configuracao.feature` (`@R25`) |
 | Dado pessoal em log | `RedactingFilter` obrigatório; `mask`; exceções sem mensagem; proibição de `print` (regra `T20` do Ruff) | `privacidade_logs.feature`, `test_logging.py` |
 | CPF em razão social | `strip_cpf`; `CompanyIdentity.legal_name` já sem CPF | `privacidade_logs.feature` (`@R6`) |
 | Valor suprimido reentrar | `upsert_contact` consulta `suppression_list` na mesma transação, para qualquer origem (`IMPORT`, `SITE`, `REGISTRY`); lista guarda só hash com pepper | `repositorios.feature` (`@R17`) |
 | Contato do cadastro ou com cara de pessoa física usado sem critério (ADR-0005) | A origem e as marcações `looks_personal` e `deobfuscated` ficam gravadas em toda linha de `contacts` e saem na exportação; a supressão continua valendo; a base legal do uso é avaliação dos sócios (README §4, pendente) | `repositorios.feature` (`@R16`, `@R17`) |
-| Segredo vazando | `SecretStr`; `.env` fora do git e da imagem; produção exige segredos | `configuracao.feature` (`@R9`) |
+| Segredo vazando | `SecretStr`; `.env` fora do git e da imagem; produção exige segredos e pepper de 32 bytes ou mais; `api` e `worker` recebem o `.env` inteiro (`env_file`); o isolamento é de rede: `db_api` e `db_worker`, o worker não alcança a API (§3.3, ADR-0006, P1 = B) (ADR-0006) | `configuracao.feature` (`@R9`); revisão do `compose.yaml` |
 | SSRF por domínio malformado | `normalize_fqdn` recusa IP, `localhost`, credenciais na URL (descartadas), esquema diferente de HTTP(S). **Isto não substitui** as defesas do fetcher (T4), que valida o destino depois da resolução | `normalizadores.feature` (`@R3`) |
-| Worker alcançando rede interna (SSRF que passe pelo fetcher) | Camada 1: rede `egress` própria, banco em rede interna, sem portas, sem capacidades (§3.3). Camada 2: filtro de destino no host (`docker/egress-rules.sh`), **aplicado pelo dono antes do piloto**. Sem a camada 2 o risco residual é: destino privado alcançável se o fetcher falhar. **Risco a aceitar pelo dono, por escrito, se o piloto rodar sem ela** | revisão do `compose.yaml`; lista de verificação do piloto (spec 09) |
+| Worker alcançando rede interna (SSRF que passe pelo fetcher) | Camada 1: rede `egress` própria, banco em rede interna só do worker (`db_worker`; a API fica em `db_api`, ADR-0006), sem portas, sem capacidades (§3.3). Camada 2: filtro de destino no host (`docker/egress-rules.sh`: `DOCKER-USER`, `INPUT` e IPv6, ADR-0006), **aplicado pelo dono antes do piloto**. Sem a camada 2 o risco residual é: destino privado alcançável se o fetcher falhar. **Risco a aceitar pelo dono, por escrito, se o piloto rodar sem ela** | revisão do `compose.yaml`; lista de verificação do piloto (spec 09) |
 | Métrica lendo zero por nome de contador errado | Catálogo fechado e validação em `StepResult` e `increment_counters` | `pipeline_stubs.feature` (`@R28`), `test_counters.py` |
 | Resultado gravado por worker que perdeu a posse; etapa paga rodando em job pausado | Token de posse; `claim_items` e `reserve_budget` condicionados ao status do job | `repositorios.feature` (`@R18`, `@R19`, `@R29`) |
 | Injeção de SQL | Só SQLAlchemy com parâmetros; nenhum SQL montado por concatenação | revisão |
+| Texto do site injetando instruções no matcher e decidindo vínculo (ADR-0007) | O LLM nunca cria vínculo, só decide na zona cinzenta sem `DOMAIN_SHARED` ou sobre decisão própria; domínio compartilhado só confirma por `HUMAN`; evidência só liga a vínculo do mesmo domínio e da mesma empresa; "evidência nova" por `seq`, sem relógio | `repositorios.feature` (`@R26`, `@R34`), `test_repositories_extra.py` |
+| Escrita concorrente quebrando R34 ou confirmando em domínio compartilhado (ADR-0007) | Ordem fixa de travas `companies` → `domains` → `company_domains` em `decide_link`, `recompute_company_domain_state` e `mark_shared`; `READ COMMITTED` | `test_repositories_extra.py` (corridas `[db]`) |
+| Dado pessoal ou fórmula de planilha em `reasons`, e trecho de página em exceção do banco (ADR-0007) | `reasons` de formato fechado para `RULE` e `LLM`; texto livre só de `HUMAN`, limitado e sem caractere de controle, tratado como entrada não confiável na exportação (spec 08); `hide_parameters=True`; `add_evidence` recusa `\x00` e `\x1f`; validações antes de qualquer SQL | `test_repositories_extra.py` (D6, D7) |
 | Dado inconsistente entre trilhas | `CHECK`, `UNIQUE`, FK e enums nativos; migração única; comparação ORM × banco | `migracao.feature` |
 | Resposta do LLM fora do contrato | `MatchResult` com `extra="forbid"` | `test_models.py` (o restante é T3) |
 
@@ -4344,7 +4661,7 @@ Abertas por esta revisão:
 | Q19 | A regra de rede do worker (§3.3) tem duas camadas; a segunda (`docker/egress-rules.sh`, filtro de destino no host) depende de o dono aplicá-la na máquina do piloto. A sintaxe do Compose e das regras não foi conferida na documentação do Docker. | **Camada 1 obrigatória no `compose.yaml`; camada 2 aplicada antes do piloto, ou risco aceito por escrito (§11).** |
 | Q20 | A tabela de derivação de `identity_basis` (§5.4.11) foi escrita aqui a partir das specs 05 e 08, que divergiam. | **Vale a tabela de §5.4.11 até as trilhas T5 e T8 confirmarem.** |
 | Q21 | Os valores de `PROVIDER_LIMITS` (§5.3) são estimativas, não limites contratados dos provedores. | **Valem como padrão conservador; T3 e T6 ajustam por pedido de mudança com o plano contratado em mãos.** |
-| Q22 | V12 pede "evidência nova" sem defini-la. `decide_link` não recebe ids de evidência. | **Evidência nova = evidência ligada ao vínculo (`company_domain_evidence`) com `captured_at` posterior ao `checked_at` da decisão atual (§5.7).** Não muda a assinatura de `decide_link` nem `LinkDecision`; a spec 03 confirma que a reavaliação por regra grava e liga a evidência antes de decidir. |
+| Q22 | V12 pede "evidência nova" sem defini-la. `decide_link` não recebe ids de evidência. | **Evidência nova = ligação do vínculo (`company_domain_evidence`) com `seq` maior que `company_domains.evidence_seq_at_decision` (§5.7; ADR-0007 substituiu a definição por `captured_at` posterior ao `checked_at`).** Não muda a assinatura de `decide_link` nem `LinkDecision`; a spec 03 confirma que a reavaliação por regra grava e liga a evidência antes de decidir. |
 | Q23 | Para a empresa `CONFIRMED` nunca ficar sem vínculo `CONFIRMED` (R34), o recálculo precisa de um estado de destino quando não sobra vínculo confirmado nem em revisão; a spec 00 dizia "mantém", a spec 08 R21 já presumia outra coisa. | **`recompute_company_domain_state(force=True)` grava `FREE_EXHAUSTED` (`last_search_at` nulo) ou `NOT_FOUND`, como a tabela da spec 08; sem `force` continua mantendo (é o que a spec 03 R7 usa).** |
 | Q24 | V06 exige alguém que estacione ou cancele o item cuja posse vence **depois** da pausa ou do cancelamento. | **`park_paid_items` e `cancel_open_items` aceitam `job_id=None` (varredura de todos os jobs `PAUSED_BUDGET` / `CANCELLED`) e o worker as chama uma vez por ciclo.** Mudança compatível: quem passa `job_id` não muda. A spec 07 acrescenta as duas chamadas ao ciclo. |
 
@@ -4354,7 +4671,7 @@ Vindas da primeira versão:
 |---|---|---|
 | Q3 | Empresa sem domínio confirmado pode ter e-mail e telefone importados. O README não diz se eles são validados. | **Sim: `DOMAIN_PAID` sem confirmação (ou não permitida pelas opções) encadeia `VALIDATE_FREE`, pulando `CONTACTS`.** Ressalva decidida (ADR-0004, 07 Q8): se o item `DOMAIN_PAID` da empresa ficou `WAITING_BUDGET`, não há etapa posterior naquele job e esses contatos só são validados no job seguinte. |
 | Q4 | `docs/processo/02-bdd-e-tdd.md` manda `scenarios("<assunto>.feature")`, mas com `bdd_features_base_dir` (pedido para esta spec) o caminho é relativo a `tests/acceptance`. | **`scenarios("<tn>/<assunto>.feature")`.** O documento de processo precisa ser ajustado. |
-| Q11 | `.env.example` traz `SUPPRESSION_PEPPER` vazio e o README diz que o desenvolvimento funciona sem chaves. | **Fora de produção, pepper vazio usa uma constante de desenvolvimento; em produção, vazio é erro.** Hashes gerados em desenvolvimento não valem em produção. |
+| Q11 | `.env.example` traz `SUPPRESSION_PEPPER` vazio e o README diz que o desenvolvimento funciona sem chaves. | **Fora de produção, pepper vazio usa uma constante de desenvolvimento; em produção, vazio é erro, e com menos de 32 bytes também (`CONFIG_WEAK_SECRET`, ADR-0006).** Hashes gerados em desenvolvimento não valem em produção. |
 | Q12 | A árvore do README §5 não tem `tests/acceptance/`, `docs/processo/` nem `docs/pedidos/`; `CLAUDE.md` e o processo os usam. `docs/templates/pedido-mudanca-congelado.md` é citado e ainda não existe. | **Criados/assumidos conforme `CLAUDE.md`.** O README precisa ganhar essas pastas; o modelo de pedido está em §12. |
 | Q13 | `docker compose exec api pytest` (README §12) exige um Postgres de teste, que o README não lista entre os serviços. | **Serviço `postgres_test` no perfil `test`; portas de host 54320/54321.** O comando do README passa a exigir `docker compose --profile test up -d`. |
 | Q14 | Dependências fora da tabela de stack do README: `uvicorn`, `python-multipart`, `idna`, `tldextract`, `openai` (versão maior 3, não conferida pela Fase 0). | **Incluídas.** A T3 confere a API do SDK `openai` na documentação oficial antes de usar. |
@@ -4365,6 +4682,14 @@ Vindas da primeira versão:
 | Q19 | (ADR-0005) Contatos de origem `IMPORT` e `REGISTRY` devem receber a marcação `looks_personal`? A heurística (listas de nomes, spec 04 R24) é interna da T4 e não está em `app.core`. | **No MVP, não: T1 e T2 gravam `false` (não avaliado); só contato de site é marcado.** Quem filtra por `looks_personal` na exportação deve saber que em `IMPORT` e `REGISTRY` o `false` não afirma nada. Se o dono quiser a marcação nas três origens, a regra de R24 vira função de `app.core` (pedido à Fase 0) e T1 e T2 passam a chamá-la. |
 | Q20 | (ADR-0005) Qual `identity_basis` vale para contato de origem `REGISTRY`? Ele não depende de vínculo de domínio. | **`IMPORTED`** (§5.4.11, linha 1a; provisório, alinhado à spec 08): como o contato importado, ele é da empresa e não passa por vínculo de domínio. Não foi criado membro novo em `IdentityBasis`. A diferença de pontuação entre `REGISTRY`, `SITE` e `IMPORT` fica com a spec 05, por `ContactScoreInput.origin`. Alternativa, se o dono preferir premiar o cadastro: `CNPJ_EXACT`. |
 | Q21 | (ADR-0005) O mesmo valor importado e presente no cadastro da Receita fica com qual origem? | **A de quem gravou primeiro** (regra já existente do upsert: `origin` nunca muda). É uma linha só por empresa e valor. |
+
+## Pedidos abertos
+
+Pedidos de mudança em arquivo congelado que a revisão final levantou e que **o dono ainda não decidiu**. Não estão aplicados nem na spec nem no código.
+
+| Pedido | Alvo | Estado |
+|---|---|---|
+| **Liquidação de reservas órfãs pode contar duas vezes.** Hoje `settle_orphan_reservations` (§5.7 `jobs.py`, A14) liquida pelo estimado toda linha de `provider_usage` com `actual_cost_usd` nulo, e `settle_usage` (§5.7 `provider_usage.py`) grava sem conferir que a linha ainda está em aberto. Se uma chamada demora e termina **depois** de a partida do worker já ter liquidado a linha, `settle_usage` regrava a linha e a liquidação do orçamento (`settle_budget`) move o custo de novo (`spent_usd` soma duas vezes; `reserved_usd` não fica negativo só por causa do `GREATEST`). **Proposta:** `settle_usage(...) -> bool` com `WHERE id = :id AND actual_cost_usd IS NULL` (devolve `False` se a linha já foi liquidada, e o `BudgetGate` então **não** chama `settle_budget`); e um **prazo mínimo de idade** para uma linha ser considerada órfã em `settle_orphan_reservations` (por exemplo `created_at < now - STEP_TIMEOUT_SECONDS - folga`, para não liquidar chamada ainda em curso). Muda a assinatura de `settle_usage` (arquivo congelado `app/repositories/`) e o contrato do `BudgetGate` (§5.4.8, itens 2 e 9). | T7 (que implementa o `BudgetGate` real e a recuperação na partida) | **Decisão do dono pendente.** Até lá vale o texto atual; a F0 não corrige. |
 
 ## Histórico de pedidos aplicados
 
@@ -4386,6 +4711,8 @@ Texto para o orquestrador aplicar no README §9 ("Modelo de dados"). Esta spec *
 | `job_items` | `created_at` | `TIMESTAMPTZ NOT NULL` | Auditoria e ordenação de relatórios |
 | `company_domains` | `created_at` | `TIMESTAMPTZ NOT NULL` | Ordem da fila de revisão |
 | `company_domains` | `updated_at` | `TIMESTAMPTZ NOT NULL` | Data da decisão de revisão |
+| `company_domains` | `evidence_seq_at_decision` | `BIGINT NULL` | (ADR-0007) Maior `company_domain_evidence.seq` ligado ao vínculo quando a última decisão foi gravada (`0` se nenhum; nulo em `CANDIDATE`); define "evidência nova" sem depender de relógio |
+| `company_domain_evidence` | `seq` | `BIGINT GENERATED ALWAYS AS IDENTITY` | (ADR-0007) Ordem de criação da ligação; só a fusão de evidências da supressão a informa (`OVERRIDING SYSTEM VALUE`) |
 | `contacts` | `looks_personal` | `BOOLEAN NOT NULL DEFAULT false` | ADR-0005: e-mail com cara de pessoa física é gravado e marcado (marcação feita pela T4; `false` em `IMPORT` e `REGISTRY` = não avaliado) |
 | `contacts` | `deobfuscated` | `BOOLEAN NOT NULL DEFAULT false` | ADR-0005: o valor foi obtido desfazendo ofuscação na página |
 
@@ -4422,4 +4749,5 @@ A definição exata de cada um (nome, colunas, predicado) é a de §5.6; se este
 - Em `domains`: "O FQDN canônico não tem `www.`; só o host é guardado."
 - Em `jobs.counters`: "As chaves são as do catálogo fechado da spec 00 §10."
 - Em `contacts` (ADR-0005): "`origin` é `IMPORT`, `SITE` ou `REGISTRY`. Contato `IMPORT` ou `REGISTRY` pertence à empresa; contato `SITE` pertence ao domínio. `looks_personal` e `deobfuscated` são marcações, não filtros: o contato marcado é validado e exportado; a supressão vale para qualquer origem."
+- Em `company_domains` (ADR-0007): "`reasons` guarda códigos curtos (até 10) quando decide `RULE` ou `LLM`; só `HUMAN` grava texto livre (até 500 caracteres por item). Em domínio compartilhado só `HUMAN` confirma o vínculo; o LLM nunca cria vínculo."
 - Em `registry_records` (ADR-0005): "Guarda só o domínio do e-mail cadastrado (sinal de domínio). O e-mail completo e os telefones 1 e 2 são gravados em `contacts` com `origin = REGISTRY`."

@@ -1,0 +1,25 @@
+"""Estado do job (spec 00 §5.9)."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from app.domain.deps import Deps
+from app.domain.enums import JobStatus
+from app.repositories import job_items as items_repo
+from app.repositories import jobs as jobs_repo
+
+_CANCELLABLE = frozenset({JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PAUSED_BUDGET})
+
+
+async def cancel_job(deps: Deps, job_id: UUID) -> bool:
+    """Cancela o job e seus itens abertos numa transação (R30); `False` se não houve mudança."""
+    now = deps.clock.now()
+    async with deps.session_factory() as session:
+        changed = await jobs_repo.set_job_status(
+            session, job_id, JobStatus.CANCELLED, now=now, expected=_CANCELLABLE
+        )
+        if changed:
+            await items_repo.cancel_open_items(session, job_id, now=now)
+        await session.commit()
+    return changed

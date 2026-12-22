@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
@@ -10,3 +12,4 @@ htmlcov/
 tests/golden/
 /data/
 *.csv.gz
+data/

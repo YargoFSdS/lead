@@ -1,0 +1,16 @@
+.env
+**/.env
+**/.env.*
+!.env.example
+.git
+tests/golden
+data
+.venv
+__pycache__
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov

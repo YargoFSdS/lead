@@ -93,3 +93,46 @@ Funcionalidade: Configuração, tarifas e isolamento de rede
     E o matcher fake devolve REVIEW_REQUIRED para todo candidato
     E o verificador fake devolve UNKNOWN
     E cada fake registrou exatamente 1 chamada
+
+  # novo 2026-12-21 ADR-0006
+  @R9 @seguranca
+  Cenário: produção recusa pepper fraco
+    Dado a variável "APP_ENV" igual a "production"
+    E a variável "API_KEY" igual a "chave-da-api"
+    E a variável "SUPPRESSION_PEPPER" igual a "pepper-curto"
+    E a variável "CRAWLER_USER_AGENT" igual a "LeadIntelligenceBR/0.1 (+https://empresa.example/bot)"
+    Quando a configuração é carregada
+    Então a configuração é recusada com o erro "CONFIG_WEAK_SECRET"
+
+  # novo 2026-12-21 ADR-0006
+  @R25 @seguranca
+  Cenário: teste com banco liberado não envia datagrama para fora
+    Quando um teste com banco liberado tenta enviar um datagrama UDP para "203.0.113.10" na porta 53
+    Então o envio é bloqueado pelo ambiente de teste
+
+  # novo 2026-12-21 ADR-0006
+  @R24 @custo
+  Cenário: consumo de duas requisições do mesmo bloco é somado
+    Dado uma cobrança aberta do provedor "brave" para a operação "search"
+    Quando o consumo de 0 unidades com http_status 503 é informado
+    E o consumo de 1 unidades com http_status 200 é informado
+    Então o consumo registrado é de 1 unidades
+    E o metadado "http_status" registrado é 200
+
+  # novo 2026-12-21 ADR-0006
+  @R24 @custo
+  Cenário: consumo informado depois da liquidação é recusado
+    Dado uma cobrança aberta do provedor "brave" para a operação "search"
+    Quando o consumo de 1 unidades com http_status 200 é informado
+    E a cobrança é liquidada
+    E o consumo de 5 unidades com http_status 200 é informado
+    Então o informe é recusado
+    E o consumo registrado é de 1 unidades
+
+  # novo 2026-12-21 ADR-0006
+  @R24 @custo
+  Cenário: metadado fora da lista não é aceito
+    Dado uma cobrança aberta do provedor "brave" para a operação "search"
+    Quando o metadado "query" com valor "empresa exemplo" é informado
+    Então o informe é recusado
+    E a mensagem do erro não contém "empresa exemplo"

@@ -1,0 +1,43 @@
+version = 1
+
+[[tariff]]
+provider = "fake"
+operation = "search"
+unit = "request"
+usd_per_unit = "0"
+valid_from = "2000-01-01"
+
+[[tariff]]
+provider = "fake"
+operation = "match"
+unit = "request"
+usd_per_unit = "0"
+valid_from = "2000-01-01"
+
+[[tariff]]
+provider = "fake"
+operation = "verify"
+unit = "email"
+usd_per_unit = "0"
+valid_from = "2000-01-01"
+
+[[tariff]]
+provider = "brave"
+operation = "search"
+unit = "request"
+usd_per_unit = "0.005"        # US$ 5 por 1.000 buscas (README §13, consultado em 2026-12-21)
+valid_from = "2026-12-21"
+
+[[tariff]]
+provider = "millionverifier"
+operation = "verify"
+unit = "email"
+usd_per_unit = "0.0039"       # pacote de 10 mil por US$ 39 (README §13)
+valid_from = "2026-12-21"
+
+[[tariff]]
+provider = "openai"
+operation = "match"
+unit = "request"
+usd_per_unit = "0.001"        # ESTIMATIVA provisória por chamada; o dono ajusta ao escolher LLM_MODEL (ADR-0003, D11)
+valid_from = "2026-12-21"

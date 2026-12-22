@@ -58,6 +58,8 @@ Funcionalidade: Normalizadores compartilhados
       | WWW.EMPRESA.EXAMPLE.                    | empresa.example       | empresa.example       |
       | http://user:senha@empresa.example:8080/ | empresa.example       | empresa.example       |
       | açúcar.com.br                           | xn--acar-0oa8i.com.br | xn--acar-0oa8i.com.br |
+      # novo 2026-12-21 ADR-0006
+      | www.www.empresa.example                 | empresa.example       | empresa.example       |
 
   @R3 @seguranca
   Esquema do Cenário: endereço que não é domínio público é recusado

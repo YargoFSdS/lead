@@ -405,10 +405,10 @@ Também são contratos da Fase 0: `ContactClassifier`, `SuppressionChecker`, `Bu
 | companies | id, cnpj, cnpj_root, is_head, legal_name, trade_name, city, state, eligibility, domain_state, domain_state_at, last_search_at, import_id, created_at, updated_at |
 | registry_records | cnpj, status, status_date, is_head, legal_nature_code, cnae_main, email_domain, email_domain_kind, email_domain_root_count, snapshot, loaded_at |
 | domains | id, fqdn, registrable_domain, dns_status, mx_status, catch_all, needs_js, is_shared, shared_reason, checked_at, crawled_at |
-| company_domains | id, company_id, domain_id, kind, status, source, decided_by, inherited, rule_version, confidence, reasons, checked_at, created_at, updated_at |
+| company_domains | id, company_id, domain_id, kind, status, source, decided_by, inherited, rule_version, confidence, reasons, checked_at, evidence_seq_at_decision (ADR-0007), created_at, updated_at |
 | evidence | id, domain_id, company_id, source_type, kind, source_url, captured_at, excerpt, content_hash |
-| company_domain_evidence | company_domain_id, evidence_id |
-| contacts | id, company_id, domain_id, type, normalized_value, value_hash, department, department_confidence, rule_id, origin, evidence_id, first_seen_at, last_seen_at |
+| company_domain_evidence | company_domain_id, evidence_id, seq (ADR-0007) |
+| contacts | id, company_id, domain_id, type, normalized_value, value_hash, department, department_confidence, rule_id, origin, looks_personal, deobfuscated, evidence_id, first_seen_at, last_seen_at |
 | contact_checks | type, value_hash, status, line_type, provider, checked_at, expires_at, metadata_minimized |
 | imports | id, kind, filename, sha256, status, row_count, accepted_count, rejected_count, rejected_report, created_at |
 | jobs | id, import_id, status, options, max_companies, budget_usd, reserved_usd, spent_usd, counters, idempotency_key, seed_cursor, seeded_at, created_at, started_at, finished_at |
@@ -708,6 +708,8 @@ flowchart LR
 **Fase 0** é sequencial, com um agente e revisão humana linha a linha: é o único ponto em que um erro se multiplica por oito. Em paralelo, o dono rotula a amostra.
 
 **Fase 1** roda as oito trilhas ao mesmo tempo, cada uma em seu worktree. T4 e T6 entregam primeiro o fetcher seguro e o resolvedor DNS, porque a avaliação da T3 depende deles.
+
+**Ordem de início (ADR-0008, 2026-12-21).** A **T1 é a primeira trilha depois da Fase 0**: a entrada principal passa a ser a lista exportada pelo RadarLead (CSV, troca de arquivos), e é ela que alimenta todas as outras. Em seguida vem a **T2 reduzida** (registro a partir da lista, sem carregar os dados abertos da Receita). As demais trilhas seguem como descrito acima. As seções 6.1 e 6.2 ainda descrevem o desenho anterior; o ajuste delas está pedido no ADR-0008 (PM2) e depende de aprovação do dono.
 
 **Fase 2** liga provedores reais, roda 100 empresas, depois 1.000, e fecha com as decisões abaixo.
 

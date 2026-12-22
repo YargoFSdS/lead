@@ -47,7 +47,7 @@ flowchart LR
 
 - Uma trilha = um worktree = um `planejador` + N `implementador` em sequência.
 - T4 (marco 1: fetcher seguro) e T6 (marco 1: resolvedor DNS) entregam primeiro; T3 usa os fakes até lá.
-- Paralelismo recomendado: até 4 trilhas ativas por vez para caber no tempo de revisão do dono. Ordem sugerida: **onda A** T4, T6, T1, T7 → **onda B** T3, T2, T5, T8.
+- Paralelismo recomendado: até 4 trilhas ativas por vez para caber no tempo de revisão do dono. Ordem (ADR-0008): **primeiro** T1 (entrada = lista exportada pelo RadarLead) e, logo depois, T2 reduzida (registro a partir da lista) → **onda A** T4, T6, T7 (pode começar junto com a T1) → **onda B** T3, T5, T8.
 - Mudança em arquivo congelado: o agente para, preenche `docs/templates/pedido-mudanca-congelado.md`, o dono aplica na `main` e as trilhas fazem rebase.
 
 ### Fase 2 — integração e piloto

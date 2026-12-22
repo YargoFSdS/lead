@@ -1,12 +1,14 @@
 # 01 — Ingestão (T1)
 
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21; ajustada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21
-> Dono: T1. Lê: README §2, §4, §5, §6.1, §9, §14 e §17; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`; `docs/adr/0005-remocao-travas-privacidade.md`.
-> Status: rascunho
+> Dono: T1. Lê: README §2, §4, §5, §6.1, §9, §14 e §17; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`; `docs/adr/0005-remocao-travas-privacidade.md`; `docs/adr/0008-radarlead-como-entrada-da-t1.md`; `docs/provider-contracts.md` (seção "RadarLead — exportação CSV").
+> Status: rascunho — reaberta pelo ADR-0008 em 2026-12-21; aguarda aprovação do dono (decisões D1, D2, D5, D6 e D7 do ADR) e o ajuste do README pedido em PM2. T1 é a **primeira trilha depois da Fase 0**.
+
+**Mudança do ADR-0008 (vale acima do texto anterior desta spec).** A entrada principal passa a ser o CSV exportado pelo RadarLead (`radarlead --nicho <slug> exportar --uf <UF>`), reconhecido pelo cabeçalho (R21). O CSV genérico do README §6.1 continua aceito, sem mudança. As regras novas são R21 a R28; R1 a R20 continuam valendo para os dois formatos, salvo onde R21–R28 dizem o contrário. Os contatos `E-mail`, `Telefone` e `Telefone 2` da lista entram com `origin = REGISTRY` (R24). Nenhum contrato congelado muda.
 
 ## 1. Objetivo
 
-Entregar a importação em streaming de CSV de empresas (validação de CNPJ, normalização, remoção de CPF, deduplicação, supressão e relatório de rejeições sem dados) e a leitura do CSV de decisões de revisão manual. A T1 não é dona de nenhuma etapa (`Step`): ela alimenta `companies`, `contacts`, `domains`, `company_domains` e `imports`, de onde o worker semeia a etapa `REGISTRY`.
+Entregar a importação em streaming de CSV de empresas — a lista exportada pelo RadarLead (entrada principal) ou o CSV genérico — com validação de CNPJ, normalização, remoção de CPF, deduplicação, supressão e relatório de rejeições sem dados, e a leitura do CSV de decisões de revisão manual. A T1 não é dona de nenhuma etapa (`Step`): ela alimenta `companies`, `contacts`, `domains`, `company_domains` e `imports`, de onde o worker semeia a etapa `REGISTRY`.
 
 ## 2. Escopo
 
@@ -21,8 +23,18 @@ Entregar a importação em streaming de CSV de empresas (validação de CNPJ, no
 - Checagem da lista de supressão antes de gravar contato importado.
 - Relatório de rejeições em `imports.rejected_report` (lista de `{line, reason}`), sem nenhum valor de célula.
 - Leitura do CSV de decisões de revisão: cabeçalho, extração das colunas, entrega das linhas a `apply_review_decisions` (T8) e registro do resultado em `imports`.
+- **Lista do RadarLead (ADR-0008):** reconhecimento do formato pelo cabeçalho, mapeamento das colunas reais para os campos da empresa, retirada do apóstrofo de proteção contra fórmula, contatos de origem `REGISTRY` (e-mail e telefones) e `IMPORT` (WhatsApp), contagem do estado do lead (R21–R28).
 
 **Fora (não faça):**
+
+- Ler o `.json`, o `.xlsx` ou o `RESUMO*.md` do RadarLead. O JSON traz nomes de sócios e trechos de evidência; só o CSV é entrada.
+- Ler qualquer coluna do RadarLead fora da lista de R22 (endereço, bairro, CEP, prova, redes sociais, quantidade de sócios etc.).
+- Depender de coluna que o RadarLead ainda não exporta (`Nome Fantasia`, `CNAE Principal`, `Situação Cadastral`, `Nicho`, `Fonte E-mail`, `Fonte Telefone`): estão pedidas ao Pedro (ADR-0008) e, enquanto não forem confirmadas, são colunas desconhecidas como outra qualquer.
+- Guardar `id`, `Estado`, `Estado WhatsApp`, `Tipo Tel`, `Tipo E-mail`, nicho ou UF do arquivo em coluna do banco: não existe coluna para isso (R26, R28).
+- Filtrar leads por `Estado` (`confirmado`/`indício`): todos os que têm CNPJ válido são importados.
+- Gravar `registry_records` ou decidir elegibilidade: é da T2 (spec 02), que lê o mesmo arquivo depois.
+- Extrair número de dentro de link `wa.me` ou de qualquer URL (R25).
+- Chamar o RadarLead, ler o banco dele ou devolver resultado para ele: a volta é a exportação da T8.
 
 - Endpoint `POST /imports`, limite de upload, sanitização do nome do arquivo, autenticação: T8.
 - **Validar ou aplicar decisões de revisão** (UUID, `CONFIRMAR`/`REJEITAR`, estado do vínculo, `domain_state` da empresa): T8 (`app/services/review/decisions.py`, spec 08 R21–R22). A T1 entrega texto cru (ADR-0003, D08).
@@ -48,6 +60,7 @@ app/services/ingestion/
 ├── reader.py              # único módulo que conhece Polars: cabeçalho, delimitador, lotes
 ├── report.py              # relatório de rejeições ({line, reason}) e contagens para o log
 ├── companies.py           # regra por linha e por lote do CSV de empresas (funções puras)
+├── radarlead.py           # ADR-0008: assinatura do cabeçalho, mapa de colunas, unprotect_cell, to_generic_row (funções puras)
 ├── review_decisions.py    # leitura do CSV de decisões e montagem das ReviewDecisionRow
 └── errors.py              # ImportFileError (subclasse de PermanentError) e os códigos IMPORT_*
 tests/unit/t1/
@@ -80,7 +93,7 @@ from app.domain.enums import (
     ImportKind,            # COMPANIES, REVIEW_DECISIONS
     ImportStatus,          # PROCESSING, COMPLETED, FAILED
     ContactType,           # EMAIL, PHONE
-    ContactOrigin,         # IMPORT, SITE
+    ContactOrigin,         # IMPORT (CSV genérico; WhatsApp da lista), REGISTRY (e-mail e telefones da lista, R24)
     DomainLinkKind,        # WEBSITE, EMAIL
     DomainSource,          # INFORMED, IMPORT_EMAIL, ...
 )
@@ -143,7 +156,33 @@ def normalize_uf(raw: str | None) -> str | None: ...
 def plan_batch(rows: Sequence[CsvRow], *, seen_cnpjs: set[str],
                is_free_domain: Callable[[str], bool]) -> BatchPlan: ...
 def drop_suppressed(plan: BatchPlan, suppressed: set[tuple[ContactType, str]]) -> BatchPlan: ...
+
+# app/services/ingestion/radarlead.py — funções puras (ADR-0008; R21–R26)
+RADARLEAD_SIGNATURE: frozenset[str]          # {"id", "cnpj", "estado", "via/origem"}
+RADARLEAD_USED_COLUMNS: frozenset[str]       # as 11 colunas lidas de R22, já normalizadas (strip + lower)
+RADARLEAD_KNOWN_COLUMNS: frozenset[str]      # as 34 do cabeçalho real, normalizadas
+
+def is_radarlead_header(columns: Sequence[str]) -> bool: ...        # columns já normalizadas
+def unprotect_cell(raw: str | None) -> str | None: ...              # R23
+def classify_lead_state(raw: str | None) -> str: ...                # R26: "confirmed" | "hint" | "not_found" | "other"
+def to_generic_row(row: CsvRow) -> RadarLeadRow: ...                # R22: aplica unprotect_cell e renomeia
+
+@dataclass(frozen=True, slots=True)
+class RadarLeadRow:
+    row: CsvRow                 # chaves do CSV genérico: cnpj, razao_social, nome_fantasia, cidade, uf, website, email, telefone
+    phone_2: str | None         # célula "Telefone 2"
+    whatsapp: str | None        # célula "WhatsApp"
+    lead_state: str             # resultado de classify_lead_state
 ```
+
+Em `companies.py` entra uma segunda função pura, ao lado de `plan_batch` (que não muda de assinatura nem de comportamento):
+
+```python
+def plan_radarlead_batch(rows: Sequence[RadarLeadRow], *, seen_cnpjs: set[str],
+                         is_free_domain: Callable[[str], bool]) -> BatchPlan: ...
+```
+
+Ela aplica à `row` de cada `RadarLeadRow` as mesmas regras de `plan_batch` (R2, R5, R6, R7, R11), com as diferenças de R24 e R25. Os itens de contato do `BatchPlan` passam a ser `(type, normalized_value, origin)`; em `plan_batch` a origem é sempre `ContactOrigin.IMPORT`. O `BatchPlan` ganha a contagem `lead_states: Mapping[str, int]` (vazia no CSV genérico).
 
 `import_companies` é exatamente `return await run_companies_import(deps, stream=stream, filename=filename)`; `import_review_decisions` idem com `run_review_import`. O parâmetro extra de `run_companies_import` existe só para os testes injetarem um predicado de provedor gratuito fictício. A T1 **não importa** `app.services.review`: chega ao aplicador por `deps.review_applier`.
 
@@ -366,6 +405,97 @@ A T1 não chama provedor, não cria job nem contato, e não copia `note` para `i
 
 - Não há atalho por SHA-256: reenviar o mesmo arquivo **reaplica** as decisões (a aplicação da T8 é idempotente e responde `unchanged`). O registro de `imports` com o mesmo `(kind, sha256)` é reaproveitado: `create_import` devolve `criado = False`, a T1 chama **sempre** `reopen_import` e regrava contagens e relatório com `finish_import`; não se cria um segundo registro e `already_imported` fica `False`.
 - Como a aplicação é uma transação única, o arquivo tem no máximo `REVIEW_MAX_ROWS` (`app.domain.constants`, 50.000) linhas de dados. Acima disso, `ImportFileError` com `IMPORT_TOO_MANY_ROWS` antes de chamar o aplicador.
+
+### Lista do RadarLead (ADR-0008)
+
+O contrato do arquivo está em `docs/provider-contracts.md`, seção "RadarLead — exportação CSV": é o que o código do RadarLead grava hoje (`motor/exportar.py`). Itens marcados `A CONFIRMAR` lá não podem virar regra aqui por suposição. R21 a R28 só valem para `kind = COMPANIES`; o CSV de revisão não muda.
+
+### R21 — Reconhecimento do formato pelo cabeçalho
+
+- Depois de R1 (UTF-8 com ou sem BOM, delimitador, `strip()` e `lower()` nos nomes), o arquivo é **lista do RadarLead** se o cabeçalho contém as quatro colunas `id`, `cnpj`, `estado` e `via/origem`. Faltando qualquer uma, é **CSV genérico** e nada desta seção se aplica.
+- O formato é decidido uma vez, na leitura do cabeçalho, e vale para o arquivo inteiro. Não existe parâmetro, opção de linha de comando nem `ImportKind` novo: os dois formatos entram por `import_companies` com `kind = COMPANIES`.
+- O arquivo real vem em UTF-8 com BOM, separado por vírgula, com CRLF: R1 já cobre. A T1 não exige as 34 colunas nem a ordem; exige só a assinatura.
+- Na lista do RadarLead, "coluna reconhecida" (para `IMPORT_DUPLICATE_COLUMN`, R15) é qualquer uma das 11 de R22 ou `id`. `import.unknown_columns` conta as colunas do cabeçalho que não estão entre as 34 do contrato (`RADARLEAD_KNOWN_COLUMNS`).
+- Os nomes do CSV genérico que não coincidem (`email`, `website`, `cidade`, `razao_social`, `nome_fantasia`) **não** são lidos numa lista do RadarLead: contam como desconhecidos.
+- O evento de log `import.started` leva `format` = `"radarlead"` ou `"generic"`.
+- Quem decide é `reader.py` (expõe o formato junto com o iterador de lotes). `runner.py` escolhe a função de plano: `plan_batch` para o genérico; `to_generic_row` + `plan_radarlead_batch` para a lista do RadarLead. O resto do fluxo de R13, R14 e R15 (SHA-256, lotes de 1.000, supressão, transação por lote, `finish_import`) é o mesmo. `upsert_contact` recebe a `origin` que veio no plano.
+
+### R22 — Mapeamento de colunas
+
+Só estas 11 colunas são lidas. Nome do cabeçalho real → nome normalizado (o que o código compara) → destino:
+
+| Coluna do RadarLead | Normalizado | Vira | Regra aplicada |
+|---|---|---|---|
+| `CNPJ` | `cnpj` | `companies.cnpj` | R2 (vem com máscara; `normalize_cnpj` aceita) |
+| `Razão Social` | `razão social` | `companies.legal_name` | R5, R6 |
+| `Nome` | `nome` | `companies.trade_name` | R5, R6. É o nome de exibição do RadarLead (ADR-0008, D6) |
+| `Município` | `município` | `companies.city` | R6 |
+| `UF` | `uf` | `companies.state` | R6 |
+| `Site` | `site` | vínculo `WEBSITE`, `INFORMED`, `CANDIDATE` | R7 |
+| `E-mail` | `e-mail` | contato `EMAIL` | R8 com as diferenças de R24 |
+| `Telefone` | `telefone` | contato `PHONE` | R9 com as diferenças de R24 |
+| `Telefone 2` | `telefone 2` | contato `PHONE` | R9 com as diferenças de R24 |
+| `WhatsApp` | `whatsapp` | contato `PHONE`, se normalizar | R25 |
+| `Estado` | `estado` | nada no banco; contagem | R26 |
+
+- `id` só é usado na assinatura (R21). O valor da célula não é lido (R28).
+- As outras 22 colunas (`Bairro`, `Porte`, `MEI?`, `Via/Origem`, `Prova`, `Tipo Tel`, `Estado WhatsApp`, `Tipo E-mail`, `CNPJ no Site?`, `Instagram`, `Facebook`, `Outras Redes`, `App Setor`, `URL App Setor`, `Unidades/Rede`, `Parceiros Endereço`, `Qtd Sócios`, `Endereço Completo`, `CEP`, `Data Abertura`, `Fonte`, `Atualizado Em`) nunca são lidas (R27).
+- `to_generic_row` aplica `unprotect_cell` (R23) a cada uma das 11 células e devolve um `RadarLeadRow`: as chaves do CSV genérico (`cnpj`, `razao_social`, `nome_fantasia`, `cidade`, `uf`, `website`, `email`, `telefone`) mais `phone_2`, `whatsapp` e `lead_state`. Daí em diante a linha segue as mesmas funções do CSV genérico.
+- `CNPJ no Site? = sim` **não** confirma nada: a T1 só cria `CANDIDATE` (seção 2).
+
+### R23 — Apóstrofo de proteção contra fórmula
+
+O RadarLead põe um apóstrofo na frente de toda célula que começa, depois de espaços, com `=`, `+`, `-`, `@`, tabulação ou retorno de carro. `unprotect_cell(raw)`:
+
+| Entrada | Saída |
+|---|---|
+| `None` | `None` |
+| começa com `'` e o primeiro caractere depois do apóstrofo e de espaços é `=`, `+`, `-` ou `@` | o texto sem **esse** apóstrofo |
+| começa com `'` seguido de tabulação ou retorno de carro | o texto sem esse apóstrofo |
+| qualquer outro caso (inclusive `'Aspas no nome`) | inalterado |
+
+Só um apóstrofo é retirado (`''+55…` vira `'+55…`). A função é aplicada antes de qualquer outra regra e só na lista do RadarLead. A sanitização de fórmula na **saída** continua sendo da T8.
+
+### R24 — Origem dos contatos da lista
+
+Diferenças em relação a R8 e R9, só para a lista do RadarLead (ADR-0008, D2):
+
+| Célula | Tipo | `origin` | Vínculo de domínio derivado |
+|---|---|---|---|
+| `E-mail` | `EMAIL` | `REGISTRY` | **nenhum** (a T1 não propõe `IMPORT_EMAIL` para e-mail da lista; o sinal de domínio vai por `registry_records`, spec 02, e quem cria o candidato `REGISTRY_EMAIL` é a T3) |
+| `Telefone` | `PHONE` | `REGISTRY` | — |
+| `Telefone 2` | `PHONE` | `REGISTRY` | — |
+| `WhatsApp` | `PHONE` | `IMPORT` | — (R25) |
+
+- Normalização, avisos (`email_invalid`, `phone_invalid`), supressão (R10) e gravação (`upsert_contact` com `company_id`, `department = UNKNOWN`, `looks_personal` e `deobfuscated` no padrão `False`) são os de R8, R9 e R10. Só muda o valor de `origin` passado em `ContactUpsert`.
+- Ordem dentro da linha: `E-mail`, `Telefone`, `Telefone 2`, `WhatsApp`. Valor normalizado repetido na mesma linha gera **um** contato, com a origem da primeira célula que o trouxe (telefone igual ao WhatsApp fica `REGISTRY`).
+- Célula `Telefone 2` inválida conta um aviso `phone_invalid` próprio (uma linha pode contar dois).
+- Se o valor já existe para a empresa com outra origem, o repositório mantém a linha e a origem existentes (spec 00, R16 e Q21).
+- E-mail em provedor gratuito também vira contato `REGISTRY`.
+- No CSV genérico nada muda: a origem é `IMPORT` e o e-mail corporativo continua gerando o vínculo `IMPORT_EMAIL` (R8).
+
+### R25 — Coluna `WhatsApp`
+
+- Célula vazia: nada.
+- `normalize_phone_br(célula)` devolve E.164: contato `PHONE` com `origin = IMPORT`.
+- Devolve `None` (por exemplo, a célula é um link): nenhum contato; aviso `whatsapp_invalid` (só contagem). A T1 **não** extrai número de URL nem tenta outro formato: o formato real dessa coluna está `A CONFIRMAR` com o Pedro.
+- A T1 não lê `Estado WhatsApp` e não afirma nada sobre o número ter WhatsApp (README §6.8).
+
+### R26 — Estado do lead e lead sem CNPJ
+
+- `classify_lead_state(célula de Estado)`, depois de `strip()` e `casefold()`: `confirmado` → `confirmed`; `indício` ou `indicio` → `hint`; `não achado` ou `nao achado` → `not_found`; qualquer outra coisa, inclusive vazio → `other`.
+- O estado **não** decide nada e não é gravado: todas as linhas com CNPJ válido são importadas (ADR-0008, D5). Para cada linha **aceita**, soma 1 em `import.lead_state.<valor>` (§10).
+- Lead sem CNPJ (célula `CNPJ` vazia; o `id` começa com `resgate:` ou `ext:`) é rejeitado com `IMPORT_CNPJ_MISSING`, como em R2, sem derrubar o lote (ADR-0008, D7). CNPJ malformado segue R2.
+
+### R27 — Só as colunas de R22 saem do leitor
+
+Na lista do RadarLead, `reader.py` projeta as 11 colunas de R22 **antes** de coletar qualquer lote (`select` no plano lazy). As outras 22 colunas nunca viram objeto Python, nunca são gravadas e nunca aparecem em log ou exceção. Coluna de R22 ausente do cabeçalho equivale a célula ausente em todas as linhas (só `cnpj` é obrigatória, e a assinatura já a garante).
+
+### R28 — O que identifica o lead na volta
+
+- A chave de devolução para o RadarLead é o **CNPJ** (no RadarLead, `id` é o CNPJ para todo lead que tem CNPJ). A T1 não guarda `id`.
+- O arquivo exportado chama-se `<slug-do-nicho>-<UF>.csv`; esse nome-base fica em `imports.filename` (R17). A T1 não interpreta o nome. Um arquivo é uma importação: é pelo `import_id` que a exportação da T8 separa um nicho/UF do outro.
+- Reexportar o mesmo nicho gera outro arquivo (outro SHA-256): é outra importação, e as empresas passam para ela (R12, D01).
 
 ## 7. Cenários de aceite (BDD)
 
@@ -859,6 +989,218 @@ Funcionalidade: Leitura do CSV de decisões de revisão manual
     E o estado de domínio da empresa "11222333000181" é CONFIRMED
 ```
 
+### `tests/acceptance/t1/importacao_radarlead.feature` (ADR-0008 — a escrever depois da aprovação)
+
+Arquivo **novo**. Todos os cenários abaixo são novos e estão **a aprovar**; o `.feature` só é criado em `tests/acceptance/t1/` depois que o dono aprovar esta spec. Convenções dos steps novos: "um arquivo do RadarLead … com os leads:" gera o arquivo em `tmp_path` com o cabeçalho real de 34 colunas na ordem do contrato, BOM UTF-8, vírgula e CRLF; coluna de R22 não citada na tabela fica vazia; `id` não citado recebe o CNPJ da linha sem máscara (ou fica como citado); `Estado` não citado vale `confirmado`; `Via/Origem` não citado vale `principal (porta1_receita)`; **toda coluna nunca lida** é preenchida com o marcador `NAO-LER`. "dado lido do arquivo" é qualquer lote entregue por `reader.py`, observado por um espião. Os demais steps são os de `importacao_empresas.feature`.
+
+```gherkin
+# language: pt
+@t1 @radarlead
+Funcionalidade: Importação da lista exportada pelo RadarLead
+  Para validar os contatos das empresas que o RadarLead descobriu
+  Como operador do lote
+  Quero importar o CSV de "radarlead exportar" como ele é, sem editar o arquivo
+
+  # novo 2026-12-21 ADR-0008
+  @R21 @R22
+  Cenário: a exportação do RadarLead é reconhecida pelo cabeçalho e vira empresas
+    Dado um arquivo do RadarLead "barbearias-SC.csv" com os leads:
+      | CNPJ               | Razão Social           | Nome            | Município     | UF |
+      | 11.222.333/0001-81 | Exemplo Um Ltda        | Barbearia Um    | Florianópolis | SC |
+      | 22.333.444/0001-81 | Exemplo Dois Comercio  | Barbearia Dois  | Joinville     | SC |
+    Quando o arquivo "barbearias-SC.csv" é importado
+    Então a importação termina COMPLETED com 2 linhas aceitas e 0 rejeitadas
+    E a empresa "11222333000181" tem razão social "Exemplo Um Ltda" e nome fantasia "Barbearia Um"
+    E a empresa "11222333000181" tem cidade "Florianópolis" e UF "SC"
+    E a importação registra o nome "barbearias-SC.csv" e o SHA-256 do arquivo
+    E o log da importação informa o formato "radarlead"
+
+  # novo 2026-12-21 ADR-0008
+  @R21
+  Esquema do Cenário: sem a assinatura completa o arquivo é tratado como CSV genérico
+    Dado um arquivo CSV "quase.csv" com o cabeçalho do RadarLead sem a coluna "<coluna>" e 1 lead com e-mail "contato@empresa.example"
+    Quando o arquivo "quase.csv" é importado
+    Então o log da importação informa o formato "generic"
+    E a empresa do arquivo não tem nenhum contato
+
+    Exemplos:
+      | coluna     |
+      | id         |
+      | Estado     |
+      | Via/Origem |
+
+  # novo 2026-12-21 ADR-0008
+  @R24
+  Cenário: e-mail e telefones da lista viram contatos de origem REGISTRY
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | E-mail                  | Telefone        | Telefone 2      |
+      | 11.222.333/0001-81 | contato@empresa.example | (48) 99999-0001 | (48) 3000-0002  |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem exatamente 3 contatos
+    E a empresa "11222333000181" tem o contato de e-mail "contato@empresa.example" de origem REGISTRY
+    E a empresa "11222333000181" tem o contato de telefone "+5548999990001" de origem REGISTRY
+    E a empresa "11222333000181" tem o contato de telefone "+554830000002" de origem REGISTRY
+
+  # novo 2026-12-21 ADR-0008
+  @R24
+  Cenário: e-mail da lista não gera vínculo de domínio na importação
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | E-mail                  |
+      | 11.222.333/0001-81 | contato@empresa.example |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem o contato de e-mail "contato@empresa.example" de origem REGISTRY
+    E a empresa "11222333000181" não tem nenhum vínculo de domínio
+
+  # novo 2026-12-21 ADR-0008
+  @R22 @R7
+  Cenário: site da lista vira candidato INFORMED e "CNPJ no Site?" não confirma nada
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | Site                         | CNPJ no Site? |
+      | 11.222.333/0001-81 | https://www.empresa.example/ | sim           |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem um vínculo CANDIDATE de origem INFORMED com o domínio "empresa.example"
+    E nenhum vínculo da empresa "11222333000181" está CONFIRMED
+
+  # novo 2026-12-21 ADR-0008
+  @R25
+  Cenário: WhatsApp em número vira contato de telefone de origem IMPORT
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | WhatsApp          |
+      | 11.222.333/0001-81 | '+55 48 99999-0003 |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem o contato de telefone "+5548999990003" de origem IMPORT
+
+  # novo 2026-12-21 ADR-0008
+  @R25
+  Cenário: WhatsApp que não é número é descartado com aviso, sem extrair nada do link
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | WhatsApp                      |
+      | 11.222.333/0001-81 | https://wa.me/5548999990003   |
+    Quando o arquivo "lista.csv" é importado
+    Então a importação termina COMPLETED com 1 linhas aceitas e 0 rejeitadas
+    E a empresa "11222333000181" não tem nenhum contato
+    E o log da importação conta 1 avisos do tipo "whatsapp_invalid"
+
+  # novo 2026-12-21 ADR-0008
+  @R24
+  Cenário: o mesmo número em Telefone e WhatsApp vira um contato só, de origem REGISTRY
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | Telefone        | WhatsApp      |
+      | 11.222.333/0001-81 | (48) 99999-0001 | 48999990001   |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem exatamente 1 contatos
+    E a empresa "11222333000181" tem o contato de telefone "+5548999990001" de origem REGISTRY
+
+  # novo 2026-12-21 ADR-0008
+  @R23
+  Cenário: o apóstrofo de proteção contra fórmula é retirado antes de ler a célula
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | Razão Social       | Nome            |
+      | 11.222.333/0001-81 | '=Exemplo Um Ltda  | 'Aspas Barbearia |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem razão social "=Exemplo Um Ltda" e nome fantasia "'Aspas Barbearia"
+
+  # novo 2026-12-21 ADR-0008
+  @R26
+  Cenário: lead sem CNPJ é rejeitado sem derrubar o lote
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | id                | CNPJ               | Nome           |
+      |                   | 11.222.333/0001-81 | Barbearia Um   |
+      | ext:osm:123456    |                    | Barbearia Rua  |
+      | resgate:osm:789   |                    | Barbearia Vila |
+    Quando o arquivo "lista.csv" é importado
+    Então a importação termina COMPLETED com 1 linhas aceitas e 2 rejeitadas
+    E o relatório de rejeições contém a linha 3 com o motivo IMPORT_CNPJ_MISSING
+    E o relatório de rejeições contém a linha 4 com o motivo IMPORT_CNPJ_MISSING
+    E existem exatamente 1 empresas no banco
+
+  # novo 2026-12-21 ADR-0008
+  @R26
+  Cenário: leads de qualquer estado são importados e o estado é só contado
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | Estado      |
+      | 11.222.333/0001-81 | confirmado  |
+      | 22.333.444/0001-81 | indício     |
+      | 33.444.555/0001-81 | não achado  |
+      | 44.555.666/0001-81 | Outro Valor |
+    Quando o arquivo "lista.csv" é importado
+    Então a importação termina COMPLETED com 4 linhas aceitas e 0 rejeitadas
+    E existem exatamente 4 empresas no banco
+    E o log da importação conta os estados de lead: 1 "confirmed", 1 "hint", 1 "not_found" e 1 "other"
+
+  # novo 2026-12-21 ADR-0008
+  @R27 @privacidade
+  Cenário: colunas que não são usadas nunca saem do arquivo
+    Dado um arquivo do RadarLead "lista.csv" com 3 leads fictícios de CNPJ válido
+    Quando o arquivo "lista.csv" é importado
+    Então nenhum dado lido do arquivo contém o marcador "NAO-LER"
+    E o marcador "NAO-LER" não aparece em nenhuma tabela nem no log
+
+  # novo 2026-12-21 ADR-0008
+  @R24 @R10 @privacidade
+  Cenário: contato suprimido não entra pela lista do RadarLead
+    Dado o e-mail "contato@empresa.example" está na lista de supressão
+    E o telefone "+5548999990001" está na lista de supressão
+    E um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | E-mail                  | Telefone        | Telefone 2     |
+      | 11.222.333/0001-81 | contato@empresa.example | (48) 99999-0001 | (48) 3000-0002 |
+    Quando o arquivo "lista.csv" é importado
+    Então a empresa "11222333000181" tem exatamente 1 contatos
+    E a empresa "11222333000181" tem o contato de telefone "+554830000002" de origem REGISTRY
+    E o log da importação conta 2 contatos suprimidos
+
+  # novo 2026-12-21 ADR-0008
+  @R24 @R17 @privacidade
+  Cenário: e-mail e telefone da lista não aparecem em claro no log
+    Dado um arquivo do RadarLead "lista.csv" com os leads:
+      | CNPJ               | E-mail                  | Telefone        |
+      | 11.222.333/0001-81 | contato@empresa.example | (48) 99999-0001 |
+    Quando o arquivo "lista.csv" é importado
+    Então o log não contém "contato@empresa.example", "999990001" nem "99999-0001"
+
+  # novo 2026-12-21 ADR-0008
+  @R28 @R12
+  Cenário: reexportar o mesmo nicho atualiza as empresas sem duplicar
+    Dado um arquivo do RadarLead "barbearias-SC.csv" com 100 leads fictícios de CNPJ válido
+    E o arquivo "barbearias-SC.csv" foi importado
+    E um arquivo do RadarLead "barbearias-SC-v2.csv" com os mesmos 100 leads e mais 10 leads novos
+    Quando o arquivo "barbearias-SC-v2.csv" é importado
+    Então a importação termina COMPLETED com 110 linhas aceitas e 0 rejeitadas
+    E existem exatamente 110 empresas no banco
+    E existem exatamente 2 importações de empresas registradas
+    E as 110 empresas pertencem à importação de "barbearias-SC-v2.csv"
+
+  # novo 2026-12-21 ADR-0008
+  @R21 @R8
+  Cenário: o CSV genérico continua gravando origem IMPORT e o vínculo IMPORT_EMAIL
+    Dado um arquivo CSV "generico.csv" com as linhas:
+      | cnpj           | razao_social    | email                   |
+      | 11222333000181 | Exemplo Um Ltda | contato@empresa.example |
+    Quando o arquivo "generico.csv" é importado
+    Então o log da importação informa o formato "generic"
+    E a empresa "11222333000181" tem o contato de e-mail "contato@empresa.example" de origem IMPORT
+    E a empresa "11222333000181" tem um vínculo CANDIDATE de origem IMPORT_EMAIL com o domínio "empresa.example"
+
+  # novo 2026-12-21 ADR-0008
+  @R21 @R15
+  Cenário: o arquivo JSON do RadarLead não é aceito
+    Dado um arquivo "barbearias-SC.json" com um documento JSON de leads
+    Quando o arquivo "barbearias-SC.json" é importado
+    Então a importação é recusada com o erro de arquivo IMPORT_MISSING_REQUIRED_COLUMN
+    E existem exatamente 0 empresas no banco
+
+  # novo 2026-12-21 ADR-0008
+  @R16 @R21
+  Cenário: o comando import-companies importa a lista do RadarLead sem opção extra
+    Dado um arquivo do RadarLead "barbearias-SC.csv" com 3 leads fictícios de CNPJ válido
+    Quando o comando "import-companies --file barbearias-SC.csv" é executado
+    Então o comando termina com código 0
+    E a saída contém o identificador da importação, 3 aceitas e 0 rejeitadas
+    E a saída não contém nenhum valor de célula do arquivo
+```
+
+Rodada ADR-0008 (2026-12-21), **a aprovar**: os 18 cenários acima (arquivo novo). Nenhum cenário existente foi alterado ou removido: os de `importacao_empresas.feature`, `privacidade_importacao.feature` e `decisoes_revisao.feature` continuam valendo para o CSV genérico. Steps novos da T1: `um arquivo do RadarLead "…" com os leads:`, `um arquivo do RadarLead "…" com N leads fictícios de CNPJ válido`, `um arquivo CSV "…" com o cabeçalho do RadarLead sem a coluna "…" e 1 lead com e-mail "…"`, `o log da importação informa o formato "…"`, `o log da importação conta os estados de lead: …`, `nenhum dado lido do arquivo contém o marcador "…"`, `a empresa "…" tem razão social "…" e nome fantasia "…"`, `a empresa "…" tem exatamente N contatos`, `as N empresas pertencem à importação de "…"`, `existem exatamente N importações de empresas registradas`.
+
 Critérios do README §17 cobertos: "Importar e reimportar 1.000 empresas sem duplicação" (R12, R13); "Processar entradas inválidas sem derrubar o lote" (R4, R15); a parte de importação de "Não exportar contatos … suprimidos" (R10). README §15: "CNPJ numérico e alfanumérico, válido e inválido; normalização de nomes" e "Supressão impedindo reimportação".
 
 Cenário **novo, a aprovar** (acrescentado no alinhamento): "comando import-companies com arquivo ilegível sai com erro e só o código" (R16 passou a seguir os códigos de saída da spec 00). Cenários **alterados** no alinhamento: motivos de rejeição e de erro de arquivo (nomes da spec 00), domínio sem `www.` (D10), avisos e contagens no log em vez de no relatório (D12).
@@ -902,6 +1244,50 @@ Sem banco: só funções puras (`text.py`, `companies.py`, `report.py`, `review_
 | site e e-mail no mesmo domínio | duas propostas (`WEBSITE` e `EMAIL`) para o mesmo `fqdn` |
 | `drop_suppressed(plano, {(EMAIL, "contato@empresa.example")})` | contato removido, proposta `IMPORT_EMAIL` derivada removida, proposta `INFORMED` mantida, `contacts_suppressed=1` |
 
+`tests/unit/t1/test_radarlead.py` (ADR-0008; funções puras de `radarlead.py` e `plan_radarlead_batch`)
+
+- `is_radarlead_header`: as 34 colunas reais normalizadas → `True`; só as quatro da assinatura → `True`; sem `id`, sem `estado` ou sem `via/origem` → `False`; cabeçalho do CSV genérico (`cnpj`, `razao_social`, `email`) → `False`.
+- `RADARLEAD_KNOWN_COLUMNS` tem 34 itens e é igual ao cabeçalho da fixture `radarlead/cabecalho_real.csv` depois de `strip()` e `lower()`; `RADARLEAD_USED_COLUMNS` tem 11 itens e está contido nele.
+
+| `unprotect_cell(entrada)` | Saída |
+|---|---|
+| `None` | `None` |
+| `"'+55 48 99999-0003"` | `"+55 48 99999-0003"` |
+| `"'=SOMA(A1)"`, `"'-x"`, `"'@x"` | `"=SOMA(A1)"`, `"-x"`, `"@x"` |
+| `"'  =x"` (espaços depois do apóstrofo) | `"  =x"` |
+| `"''+55"` | `"'+55"` |
+| `"'Aspas Barbearia"`, `"Barbearia"`, `""`, `"'"` | inalterado |
+
+| `classify_lead_state(entrada)` | Saída |
+|---|---|
+| `"confirmado"`, `" Confirmado "` | `"confirmed"` |
+| `"indício"`, `"indicio"`, `"INDÍCIO"` | `"hint"` |
+| `"não achado"`, `"nao achado"` | `"not_found"` |
+| `None`, `""`, `"Outro Valor"` | `"other"` |
+
+| `to_generic_row` / `plan_radarlead_batch` — entrada (células por nome normalizado) | Saída |
+|---|---|
+| `cnpj="11.222.333/0001-81"`, `razão social="Exemplo Um Ltda"`, `nome="Barbearia Um"`, `município="Florianópolis"`, `uf="sc"` | empresa `11222333000181`, `legal_name="Exemplo Um Ltda"`, `trade_name="Barbearia Um"`, `city="Florianópolis"`, `state="SC"` |
+| `e-mail="contato@empresa.example"` | contato `(EMAIL, "contato@empresa.example", REGISTRY)`; **nenhuma** proposta de vínculo |
+| `telefone="(48) 99999-0001"`, `telefone 2="(48) 3000-0002"` | contatos `(PHONE, "+5548999990001", REGISTRY)` e `(PHONE, "+554830000002", REGISTRY)` |
+| `whatsapp="'+55 48 99999-0003"` | contato `(PHONE, "+5548999990003", IMPORT)` |
+| `whatsapp="https://wa.me/5548999990003"` | sem contato; aviso `whatsapp_invalid` |
+| `telefone="(48) 99999-0001"`, `whatsapp="48999990001"` | um contato só, `REGISTRY` |
+| `telefone="123"`, `telefone 2="456"` | sem contato; `phone_invalid = 2` |
+| `site="https://www.empresa.example/"` | proposta `fqdn="empresa.example"`, `WEBSITE`, `INFORMED` |
+| `cnpj=""` (com qualquer outra célula preenchida) | rejeição `IMPORT_CNPJ_MISSING` |
+| `estado="indício"` em linha aceita | `lead_states["hint"] == 1`; em linha rejeitada, não conta |
+| `razão social="MARIA EXEMPLO 12345678909"` | `legal_name="MARIA EXEMPLO"`, `cpf_removed=1` (R5 vale também aqui) |
+| linha com as chaves do CSV genérico (`email`, `website`) e sem as do RadarLead | sem contato, sem vínculo |
+
+- `plan_batch` (CSV genérico) continua devolvendo todos os contatos com origem `IMPORT` e a proposta `IMPORT_EMAIL` (teste de regressão com a mesma linha de e-mail).
+
+`tests/unit/t1/test_reader.py` (acréscimos do ADR-0008)
+
+- Arquivo com o cabeçalho real de 34 colunas, BOM e CRLF: formato `radarlead`; cada linha entregue tem só as 11 chaves de R22 (as que existirem no cabeçalho) e nenhuma célula das outras 22 colunas (teste com o marcador `NAO-LER`).
+- Cabeçalho do RadarLead com `E-mail` repetido → `IMPORT_DUPLICATE_COLUMN`; com `Bairro` repetido (coluna não lida) → aceito.
+- Coluna extra fora das 34 → conta 1 em `unknown_columns`; as 22 conhecidas e não lidas contam 0.
+
 `tests/unit/t1/test_report.py`
 
 - Entradas só com as chaves `line` e `reason`; acumula no máximo 10.000 e continua contando `rejected_count`; contagens de aviso por código; serialização não contém nenhum valor passado como célula (teste com marcadores); `file_error("IMPORT_ENCODING_INVALID")` produz exatamente `[{"line": 0, "reason": "IMPORT_ENCODING_INVALID"}]`.
@@ -920,6 +1306,7 @@ Em `tests/fixtures/t1/` (todos fictícios, domínios `.example`):
 
 - `empresas_minimo.csv` (só coluna `cnpj`), `empresas_completo.csv` (exemplo do README §6.1 com CNPJ de teste), `empresas_ponto_virgula.csv`, `empresas_bom.csv`, `empresas_invalidas.csv`, `empresas_latin1.csv` (bytes inválidos em UTF-8), `sem_coluna_cnpj.csv`, `vazio.csv`.
 - `revisao_minimo.csv` (`company_domain_id,decisao,motivo_decisao`) e `revisao_fila_19_colunas.csv` (cabeçalho da fila da spec 08 R20, com colunas de contexto preenchidas por marcadores).
+- `radarlead/cabecalho_real.csv` (só a linha de cabeçalho, copiada de `CSV_COLUNAS` do RadarLead: 34 colunas, BOM, CRLF) e `radarlead/exemplo-SC.csv` (cerca de 10 leads **fictícios** escritos à mão no layout real: com e sem e-mail, celular e fixo, `confirmado`/`indício`/`não achado`, um com `WhatsApp` em número, um com link, um sem CNPJ com `id` `ext:osm:1`, uma célula com apóstrofo de proteção; colunas nunca lidas com `NAO-LER`). **Nenhum arquivo real exportado pelo RadarLead entra no repositório**; a amostra de 50 empresas pedida ao Pedro fica fora do git.
 - Arquivos de 1.000, 2.000 e 5.000 empresas e o de 50.001 decisões **não** são versionados: são gerados em `tmp_path` com a fixture `cnpj_factory` (`tests/fixtures/cnpj.py`, Fase 0), de semente fixa.
 
 ## 10. Erros, limites e observabilidade
@@ -928,8 +1315,8 @@ Em `tests/fixtures/t1/` (todos fictícios, domínios `.example`):
 - Códigos de linha: R4. Códigos de rejeição do CSV de revisão (`REVIEW_*`) vêm da T8 e são só repassados.
 - Falha de banco ou do verificador de supressão: a exceção sobe; a importação fica `PROCESSING` e R13 cobre a reexecução.
 - Limites: lote de 1.000; relatório de 10.000 entradas (`REJECTED_REPORT_MAX_ENTRIES`); texto de 255 caracteres; 50.000 linhas no CSV de revisão; conjunto de CNPJs vistos em memória (dimensionado para alguns milhões de linhas; acima disso, dividir o arquivo).
-- Contagens da importação. A importação não roda dentro de um job, então **não** escreve em `jobs.counters`; as chaves abaixo seguem o formato do catálogo da spec 00 §10 (prefixo `import.`) e saem no campo `counters` do evento de log `import.completed`: `import.rows_accepted`, `import.rows_rejected`, `import.companies_created`, `import.companies_updated`, `import.contacts_created`, `import.contacts_suppressed`, `import.domain_links_proposed`, `import.cpf_removed`, `import.unknown_columns`, `import.warnings.<código de aviso>` (`uf_invalid`, `website_invalid`, `email_invalid`, `phone_invalid`, `value_truncated`), `import.review_applied`, `import.review_unchanged`, `import.review_skipped`.
-- Logs (JSON): `import.started`, `import.batch`, `import.completed`, `import.failed`, com `import_id`, `kind`, contagens, `error_code`, duração.
+- Contagens da importação. A importação não roda dentro de um job, então **não** escreve em `jobs.counters`; as chaves abaixo seguem o formato do catálogo da spec 00 §10 (prefixo `import.`) e saem no campo `counters` do evento de log `import.completed`: `import.rows_accepted`, `import.rows_rejected`, `import.companies_created`, `import.companies_updated`, `import.contacts_created`, `import.contacts_suppressed`, `import.domain_links_proposed`, `import.cpf_removed`, `import.unknown_columns`, `import.warnings.<código de aviso>` (`uf_invalid`, `website_invalid`, `email_invalid`, `phone_invalid`, `value_truncated` e, só na lista do RadarLead, `whatsapp_invalid`), `import.review_applied`, `import.review_unchanged`, `import.review_skipped`. Só na lista do RadarLead (ADR-0008): `import.lead_state.confirmed`, `import.lead_state.hint`, `import.lead_state.not_found`, `import.lead_state.other` (R26) e `import.contacts_registry` (quantos dos contatos gravados têm origem `REGISTRY`).
+- Logs (JSON): `import.started`, `import.batch`, `import.completed`, `import.failed`, com `import_id`, `kind`, `format` (`radarlead` ou `generic`, R21), contagens, `error_code`, duração.
 - **Nunca logado:** valor de célula (CNPJ, nome, cidade, site, e-mail, telefone, motivo de decisão), sequência de CPF, linha bruta, caminho de diretório do arquivo, mensagem de exceção do leitor de CSV (ela pode citar o conteúdo da linha — logue só o tipo do erro).
 
 ## 11. Segurança e privacidade
@@ -945,6 +1332,11 @@ Em `tests/fixtures/t1/` (todos fictícios, domínios `.example`):
 | Texto livre do revisor (`motivo_decisao`) vazando | R19: não vai para `imports`, relatório nem log | cenário `@privacidade` de revisão |
 | Decisão de revisão gerando gasto | R19: nenhum provedor é chamado | cenário `@seguranca @custo` |
 | Mensagem de erro do parser vazando conteúdo | R15: a exceção carrega só o código | `test_reader.py` com marcador |
+| Endereço, prova, redes sociais e contagem de sócios da lista do RadarLead lidos "por conveniência" | R27: projeção das 11 colunas antes de coletar | cenário "colunas que não são usadas nunca saem do arquivo"; `test_reader.py` |
+| Nomes de sócios e trechos de evidência do JSON do RadarLead entrando no sistema | Seção 2: só o CSV é entrada | cenário "o arquivo JSON do RadarLead não é aceito" |
+| Contato do cadastro entrando sem a origem visível | R24: `origin = REGISTRY` para e-mail e telefones da lista | cenários `@R24` |
+| Fórmula de planilha reativada ao tirar o apóstrofo | R23 tira o apóstrofo só na entrada; o valor é gravado como texto e a T8 sanitiza de novo na saída | cenário `@R23`; registrado para a T8 |
+| Arquivo real do RadarLead (dados de empresas reais) versionado como fixture | Seção 9: fixtures escritas à mão, fictícias | revisão |
 
 ## 12. Pedidos à Fase 0
 
@@ -956,12 +1348,14 @@ Os pedidos originais foram atendidos pela spec 00 (com os nomes dela, adotados a
 ## 13. Critério de pronto
 
 - `make lint type test` verde, sem rede.
-- Todos os cenários da seção 7 (menos o `@pendente`) e todos os casos da seção 8 passando; R1 a R20 citadas em pelo menos um teste.
+- Todos os cenários da seção 7 (menos o `@pendente`; quatro arquivos `.feature`, contando `importacao_radarlead.feature`) e todos os casos da seção 8 passando; R1 a R28 citadas em pelo menos um teste.
+- Os nomes de coluna do RadarLead aparecem só em `radarlead.py`; nenhuma referência às 22 colunas não lidas fora de `RADARLEAD_KNOWN_COLUMNS`; `ContactOrigin.REGISTRY` aparece só no caminho da lista do RadarLead.
+- `docs/provider-contracts.md`, seção "RadarLead — exportação CSV": os itens `A CONFIRMAR` continuam marcados assim até a resposta do Pedro; o agente não os resolve por suposição.
 - Cobertura de linhas ≥ 85% em `app/services/ingestion/`.
 - Polars importado só em `reader.py`; nenhuma importação de `httpx`, `dns` ou de provedores no pacote; nenhuma lógica de validação de decisão de revisão no pacote.
 - Nenhuma função de validação ou normalização de CNPJ, e-mail, telefone, domínio ou CPF definida no pacote (só chamadas a `app.core.normalize`); nenhum SQL de escrita fora de `app/repositories/`.
 - Nenhum valor de célula formatado em chamada de log ou em mensagem de exceção.
-- `docs/provider-contracts.md` não muda (a T1 não fala com terceiros).
+- A T1 não faz chamada a terceiros; o único contrato externo é o layout do arquivo do RadarLead, já registrado em `docs/provider-contracts.md`.
 
 ## 14. Fora de escopo e decisões adiadas
 
@@ -971,6 +1365,8 @@ Os pedidos originais foram atendidos pela spec 00 (com os nomes dela, adotados a
 - Comando de linha para importar decisões de revisão: hoje só por `POST /imports`.
 - Deduplicação em arquivo além de alguns milhões de linhas sem conjunto em memória.
 - Fase 2: cenário `@pendente` de ponta a ponta com o aplicador real da T8.
+- ADR-0008, adiado: reconhecer as colunas pedidas ao Pedro (`Nome Fantasia`, `CNAE Principal`, `Situação Cadastral`, `Nicho`, `Fonte E-mail`, `Fonte Telefone`) quando ele confirmar os títulos; extrair número de link `wa.me`; nível de WhatsApp (`docs/integracao-radarlead.md` §4.2, exige coluna nova); guardar `Estado` do lead; ler `radar_enriquecimento.leads` direto do banco (Opção A).
+- Medir no piloto com a lista real: leads sem CNPJ, células `WhatsApp` que não normalizam, contatos por empresa, estados de lead.
 
 ## Questões ao dono
 
@@ -981,3 +1377,7 @@ Resolvidas pelo ADR-0003 e retiradas daqui: `companies.import_id` na reimportaç
 3. **CNPJ sem zeros à esquerda (D39)** (planilha que tratou a coluna como número): rejeitado como `CNPJ_FORMAT`. Provisório: manter a rejeição e contar no piloto.
 4. **Departamento de contato importado (D42)** fica `UNKNOWN`: ninguém classifica contatos de origem `IMPORT`. Provisório: manter e descontar da `unknown_rate` os de origem `IMPORT`.
 5. **Avisos por linha deixaram de ser guardados (consequência de D12).** Com `rejected_report` reduzido à lista `{line, reason}`, o operador não vê mais em qual linha um campo opcional (UF, site, e-mail, telefone) foi descartado; só a contagem por tipo, no log. Proposta: aceitar no MVP; se fizer falta no piloto, pedir coluna `warnings_report` em `imports`.
+6. **Lista do RadarLead (ADR-0008).** As decisões D1 (CSV atual como entrada), D2 (origem `REGISTRY` para e-mail e telefones; `IMPORT` para WhatsApp), D5 (importar todos os estados), D6 (`Nome` → `trade_name`) e D7 (lead sem CNPJ rejeitado) estão no ADR-0008 com a proposta desta spec; R21–R28 as adotam. Se o dono responder diferente em D2, muda só a tabela de R24 e os cenários `@R24`.
+7. **E-mail da lista não gera vínculo `IMPORT_EMAIL` (R24).** O sinal de domínio do e-mail cadastrado passa a vir só de `registry_records` (spec 02). Se o dono optar por manter o stub da etapa `REGISTRY` (ADR-0008, D3), esse sinal deixa de existir e R24 deve voltar a propor `IMPORT_EMAIL`.
+8. **README em conflito até PM2 ser aplicado.** O README §6.1 descreve só o CSV genérico. Esta spec fica `rascunho` até o dono aplicar PM2 do ADR-0008.
+9. **Perguntas para o Pedro** (formato, `WhatsApp`, colunas extras, amostra de 50 empresas): lista no ADR-0008. Nenhuma regra desta spec depende das respostas; elas podem **acrescentar** regras depois.

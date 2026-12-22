@@ -2,6 +2,7 @@
 
 > Alinhada à spec 00, ao ADR-0003 e ao ADR-0004 (ressalvas da verificação: V02, V05, N5) em 2026-12-21
 > Alinhada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21: a exportação inclui contatos de origem `REGISTRY`, com `looks_personal` e com `deobfuscated`; colunas `origin`, `looks_personal`, `deobfuscated`; filtros `origins` e `include_personal` (R13, R14, R16, R17). Onde um texto anterior desta spec disser o contrário, vale o ADR-0005.
+> Alinhada ao ADR-0007 (vínculos: concorrência e autoridade; resolução de P1 a P9) em 2026-12-21: `reasons` de `HUMAN` com formato próprio (até 10 itens, 500 caracteres, sem controle); a T8 monta `manual_review` e `manual_note` conforme R22 e sanitiza `motivos` por item (R18, R20). Todo trecho alterado leva a marca `(ADR-0007)`.
 > Dono: T8. Lê: README §2, §4, §5, §9 (Qualidade), §10, §11 (estados de job), §14; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`.
 > Status: rascunho
 >
@@ -611,6 +612,8 @@ Os tipos de evidência do vínculo entram na consulta da página (uma agregaçã
 
 Exceção única: a coluna `valor` quando `tipo_contato = PHONE` e o texto casa com `^\+[1-9][0-9]{7,14}$` (`e164_phone=True`) não recebe prefixo. Colunas geradas pelo sistema (datas, enums, booleanos, score, UUID) passam pela mesma função; por construção nunca são marcadas. A separação de colunas é garantida pelas aspas (R16), não pela sanitização.
 
+(ADR-0007, P1) **Campo `reasons` na fila de revisão.** `company_domains.reasons` deixou de ser só código curto: o autor `HUMAN` grava texto livre (até 500 caracteres por item, sem controle, spec 00 §5.7), como o `manual_note: <texto>` de R22, e outro chamador futuro poderia gravar um item que começa por `=`, `+`, `-` ou `@`, ou que tem `|`, `;` e aspas. Por isso a coluna `motivos` (R20) é sanitizada **por item** com `sanitize_cell` antes de unir com `; ` e a célula inteira passa de novo pela função; sozinha, a sanitização da célula só protegeria o primeiro item. Teste em seção 8, `test_csv_safety.py`: lista `["name_match", "=cmd|' /C calc'!A0"]` → célula `name_match; '=cmd|' /C calc'!A0`.
+
 **R19 — Logs da exportação.** A exportação registra `export.started` (tipo, filtros, `request_id`) e `export.completed` (`rows`, `excluded` por motivo, duração) ou `export.failed`. Nenhum log contém valor de contato, razão social, URL de evidência ou trecho. Quando for inevitável referenciar um contato (depuração), usar `mask()`.
 
 ### Revisão manual
@@ -630,7 +633,7 @@ Exceção única: a coluna `valor` quando `tipo_contato = PHONE` e o texto casa 
 | 9 | `vinculo_origem` | `company_domains.source` |
 | 10 | `decidido_por` | `company_domains.decided_by` |
 | 11 | `confianca` | `company_domains.confidence` (`0.00` a `1.00` ou vazio) |
-| 12 | `motivos` | `company_domains.reasons`, unidos por `; ` |
+| 12 | `motivos` | `company_domains.reasons`, unidos por `; ` (ADR-0007: cada item passa por `sanitize_cell` **antes** da junção e a célula inteira passa de novo por ela; o item `manual_note: …` é texto livre de um revisor, tratado como entrada não confiável) |
 | 13 | `urls_evidencia` | até 3 `evidence.source_url` do vínculo, mais recentes primeiro, unidas por ` \| ` |
 | 14 | `trecho_evidencia` | `excerpt` da evidência mais recente, cortado em 200 caracteres |
 | 15 | `dominio_compartilhado` | `domains.is_shared` (`true`, `false`) |
@@ -668,6 +671,8 @@ O `reason` é sempre um código fixo (`error_code` com prefixo `REVIEW_`); nunca
 **R22 — Efeito de uma decisão aplicada.** Na `session` recebida (transação de quem chamou), com o vínculo lido e travado por `get_link_by_id(session, id, for_update=True)`:
 
 - A escrita é `decide_link(session, LinkDecision(company_id=..., domain_id=..., kind=..., source=..., inherited=..., confidence=..., status=<novo>, decided_by=DecidedBy.HUMAN, rule_version="manual-v1", reasons=<motivos atuais + novos>), now=now)`, preservando `kind`, `source`, `inherited` e `confidence` do vínculo lido. Motivo acrescentado: `manual_review` (e `manual_note: <texto>` cortado em 200 caracteres, se houver).
+- (ADR-0007, P1) **Formato de `reasons` desta escrita.** `decided_by = HUMAN` é o único autor que a spec 00 (§5.7, `decide_link`, passo 1) deixa gravar texto livre: até 10 itens, cada um de 1 a 500 caracteres e sem caractere de controle (categoria `Cc`); fora disso `decide_link` levanta `ValueError` e a decisão inteira falharia. Por isso a T8 monta a lista assim, nesta ordem: (1) parte dos `reasons` atuais do vínculo lido, **sem** os itens `manual_review` e `manual_note: …` de decisões humanas anteriores (a correção da própria decisão humana substitui a nota, não a empilha); (2) acrescenta `manual_review`; (3) se `motivo_decisao` não está vazio, acrescenta `manual_note: <texto>`, onde `<texto>` é o conteúdo da célula depois de remover os caracteres de controle (a quebra de linha e a tabulação viram um espaço), aparado e cortado em 200 caracteres; texto que fica vazio depois disso não acrescenta item; (4) se a lista passou de 10 itens, descarta os **mais antigos** dos `reasons` atuais até sobrar 10 (os dois itens novos nunca saem). `DOMAIN_SHARED` não precisa ser preservado aqui: `decide_link` o reacrescenta sozinho em domínio compartilhado (spec 00 §5.7, passo 7), mas a T8 nem chega a esse caso, porque recusa `REVIEW_SHARED_DOMAIN` (R21).
+- (ADR-0007) `manual_review` e `manual_note` em minúsculas existem **só** em decisão `HUMAN`; nenhuma spec os usa como motivo de `RULE` ou `LLM` (o padrão de `RULE` e `LLM` é `^[A-Z][A-Z0-9_]{0,39}(:[A-Za-z0-9_.-]{1,253})?$` e os recusaria). Os motivos em minúsculas das fixtures de R20 (`name_match`, `cnpj_not_found`) são o mesmo caso: a fixture do cenário os grava direto no banco (SQL de teste, não `decide_link`), para exercitar a exportação; não são o formato que a T3 grava. Pergunta registrada no ADR-0007 (P1).
 - Depois de cada decisão aplicada: `recompute_company_domain_state(session, company_id, now=now, force=True)`. O estado resultante é o da tabela abaixo (é o que a função da spec 00 calcula; os testes da T8 conferem).
 - `CONFIRMAR`: vínculo vira `CONFIRMED`; `companies.domain_state` vira `CONFIRMED`.
 - `REJEITAR`: vínculo vira `REJECTED`; `companies.domain_state` é recalculado:
@@ -1970,6 +1975,8 @@ Sem banco e sem rede. Arquivos em `tests/unit/t8/`.
 
 Propriedade (hypothesis): para todo texto, a saída não contém CR, LF nem tabulação; e o primeiro caractere depois de espaços nunca está no conjunto perigoso, salvo no caso E.164. Idempotência: `sanitize_cell(sanitize_cell(x)) == sanitize_cell(x)`.
 
+(ADR-0007, P1) Coluna `motivos` da fila de revisão (junção por item): `["name_match", "=cmd|' /C calc'!A0"]` → `"name_match; '=cmd|' /C calc'!A0"`; `["=1", "manual_review"]` → `"'=1; manual_review"`; `["manual_note: a\nb"]` → `"manual_note: a b"`; lista vazia → `""`.
+
 ### `test_csv_stream.py` — `encode_csv` (R12, R16)
 
 - Cabeçalho mais zero linhas: uma linha, terminada em CRLF.
@@ -2036,6 +2043,7 @@ Propriedade (hypothesis): para todo texto, a saída não contém CR, LF nem tabu
 - A função não chama `commit`, `rollback` nem `begin` na sessão recebida.
 - Reaplicação: `unchanged` e nenhuma escrita.
 - `manual_note` cortado em 200 caracteres; nota vazia não acrescenta motivo.
+- (ADR-0007, P1) Montagem de `reasons` (R22): nota com `\n`, `\t` ou `\x00` entra com espaço no lugar (ou sem o caractere) e `decide_link` nunca recebe caractere de controle; motivos atuais com `manual_review` e `manual_note: antiga` saem e entram os novos (sem empilhar); vínculo com 10 motivos atuais mais os dois novos fica com 10, perdendo os mais antigos; nota composta só de controles não acrescenta item. Com `decide_link` real (banco), a escrita com a lista montada **não** levanta `ValueError`.
 - A tabela de recálculo de `domain_state` de R22 é conferida com banco, nos cenários (a função é da Fase 0).
 
 ### `test_suppression_service.py` (R23 a R25)
