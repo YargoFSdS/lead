@@ -42,6 +42,16 @@ _NUNCA_LIDAS = {
 }
 
 
+# cópia literal da lista de docs/provider-contracts.md (RadarLead, 34 colunas, nesta ordem)
+_COLUNAS_DO_CONTRATO = [
+    "id", "UF", "Município", "Bairro", "Nome", "Porte", "MEI?", "Estado", "Via/Origem", "Prova",
+    "Telefone", "Tipo Tel", "Telefone 2", "WhatsApp", "Estado WhatsApp", "E-mail", "Tipo E-mail",
+    "Site", "CNPJ no Site?", "Instagram", "Facebook", "Outras Redes", "App Setor", "URL App Setor",
+    "Unidades/Rede", "Parceiros Endereço", "Qtd Sócios", "Endereço Completo", "CEP", "CNPJ",
+    "Razão Social", "Data Abertura", "Fonte", "Atualizado Em",
+]  # fmt: skip
+
+
 @pytest.fixture(params=["cabecalho_real.csv", "exemplo-SC.csv"])
 def arquivo(request: pytest.FixtureRequest) -> Path:
     return _PASTA / request.param
@@ -72,6 +82,7 @@ def test_cabecalho_de_exemplo_igual_ao_real_com_34_colunas() -> None:
     exemplo = _linhas(_PASTA / "exemplo-SC.csv")
     assert len(real) == 1
     assert len(real[0]) == 34
+    assert real[0] == _COLUNAS_DO_CONTRATO
     assert exemplo[0] == real[0]
 
 

@@ -1,9 +1,9 @@
 """Steps da trilha T1 (importação de empresas), usados pelos `.feature` de `tests/acceptance/t1/`.
 
-T1-01: os steps da importação de arquivo (gerar, importar, resultado do arquivo) têm corpo completo.
-T1-02: os steps de banco (empresas, importações, contatos, vínculos de domínio) também.
-T1-03: os steps de log, privacidade, supressão, falha simulada e lotes também.
-T1-05: os steps de linha de comando (comando, código, saída) e o defeito de documento JSON também.
+Steps da importação de arquivo (gerar, importar, resultado), de banco, de log e privacidade, de
+supressão, de falha simulada, de lotes e de linha de comando. A captura de log (formatada e bruta)
+começa na fixture `t1`, antes do Quando; os steps de "não contém" usam a captura bruta (sem máscara)
+e exigem que a importação tenha logado `import.completed` ou `import.failed`.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ from app.repositories.models import CompanyRow, ImportRow
 from app.services.ingestion import runner
 from tests.acceptance.t1._arquivos import empresas_ficticias, escreve_csv
 from tests.acceptance.t1._banco import Banco, todo_texto
+from tests.acceptance.t1._captura import CapturaBruta
 from tests.conftest import TEST_NOW, Fakes
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -83,13 +84,27 @@ class T1State:
     cli_code: int | None = None
     cli_out: str = ""
     cli_err: str = ""
+    bruto: CapturaBruta = field(default_factory=CapturaBruta)
 
 
 @pytest.fixture
-def t1(tmp_path: Path) -> T1State:
+def captura_bruta() -> Iterator[CapturaBruta]:
+    captura = CapturaBruta()
+    logger = logging.getLogger("app")
+    logger.addHandler(captura)
+    try:
+        yield captura
+    finally:
+        logger.removeHandler(captura)
+
+
+@pytest.fixture
+def t1(tmp_path: Path, log_lines: list[str], captura_bruta: CapturaBruta) -> T1State:
+    # `log_lines` e a captura bruta vêm antes de qualquer Quando: dependem só desta fixture.
+    del log_lines
     tempdir = tmp_path / "tmp"
     tempdir.mkdir()
-    return T1State(arquivos=tmp_path / "arquivos", tempdir=tempdir)
+    return T1State(arquivos=tmp_path / "arquivos", tempdir=tempdir, bruto=captura_bruta)
 
 
 def _caminho(t1: T1State, nome: str) -> Path:
@@ -130,7 +145,7 @@ def _defeito(defeito: str, cnpj_factory: CnpjFactory) -> bytes:
         return _arquivo_com_bytes_invalidos(2000, 1500, cnpj_factory)
     if defeito == "com um documento JSON de leads":
         return _DOCUMENTO_JSON.encode()
-    raise NotImplementedError(f"T1-05: {defeito}")
+    raise ValueError(f"defeito desconhecido: {defeito}")
 
 
 # Export JSON do RadarLead (nunca lido: spec 01 §2). A primeira linha é só `{`.
@@ -272,11 +287,12 @@ def _suprime(
 
 
 def _sem_sequencia(
-    db_session: AsyncSession, run: Callable[..., Any], log_lines: list[str], valor: str
+    db_session: AsyncSession, run: Callable[..., Any], t1: T1State, valor: str
 ) -> None:
     # a mensagem não cita o valor: ele é dado pessoal ou o próprio marcador do cenário
+    t1.bruto.exige_importacao_logada()
     assert valor not in todo_texto(db_session, run), "a sequência aparece em alguma tabela"
-    assert not any(valor in linha for linha in log_lines), "a sequência aparece no log"
+    assert not t1.bruto.contem(valor), "a sequência aparece no log"
 
 
 # --- Dado / Dados (geração de arquivos) -------------------------------------------------------
@@ -885,16 +901,16 @@ def t1_log_conta_estados(log_lines: list[str], lista: str) -> None:
 
 @then(parsers.re(r'a sequência "(?P<valor>[^"]*)" não aparece em nenhuma tabela nem no log'))
 def t1_sequencia_ausente(
-    db_session: AsyncSession, run: Callable[..., Any], log_lines: list[str], valor: str
+    db_session: AsyncSession, run: Callable[..., Any], t1: T1State, valor: str
 ) -> None:
-    _sem_sequencia(db_session, run, log_lines, valor)
+    _sem_sequencia(db_session, run, t1, valor)
 
 
 @then(parsers.re(r'o marcador "(?P<valor>[^"]*)" não aparece em nenhuma tabela nem no log'))
 def t1_marcador_ausente(
-    db_session: AsyncSession, run: Callable[..., Any], log_lines: list[str], valor: str
+    db_session: AsyncSession, run: Callable[..., Any], t1: T1State, valor: str
 ) -> None:
-    _sem_sequencia(db_session, run, log_lines, valor)
+    _sem_sequencia(db_session, run, t1, valor)
 
 
 @then(parsers.re(r'nenhum dado lido do arquivo contém o marcador "(?P<valor>[^"]*)"'))
@@ -920,20 +936,22 @@ def t1_entradas_so_line_reason(
 
 @then(parsers.re(r"o relatório e o log não contêm (?P<lista>.+)"))
 def t1_relatorio_e_log_sem(
-    t1: T1State, db_session: AsyncSession, run: Callable[..., Any], log_lines: list[str], lista: str
+    t1: T1State, db_session: AsyncSession, run: Callable[..., Any], lista: str
 ) -> None:
+    t1.bruto.exige_importacao_logada()
     relatorio = json.dumps(
         _linha_do_arquivo(t1, db_session, run).rejected_report, ensure_ascii=False
     )
     for texto in _aspas(lista):
         assert texto not in relatorio, "texto no relatório de rejeições"
-        assert not any(texto in linha for linha in log_lines), "texto no log"
+        assert not t1.bruto.contem(texto), "texto no log"
 
 
 @then(parsers.re(r"o log não contém (?P<lista>.+)"))
-def t1_log_sem(log_lines: list[str], lista: str) -> None:
+def t1_log_sem(t1: T1State, lista: str) -> None:
+    t1.bruto.exige_importacao_logada()
     for texto in _aspas(lista):
-        assert not any(texto in linha for linha in log_lines), "texto no log"
+        assert not t1.bruto.contem(texto), "texto no log"
 
 
 @then(parsers.re(r'o registro da importação não contém "(?P<texto>[^"]*)"'))
@@ -957,13 +975,21 @@ def t1_registra_nome_e_sha(
 
 @then(parsers.re(r"nenhum arquivo criado pela importação resta depois dela"))
 def t1_nenhum_arquivo_resta(t1: T1State) -> None:
-    assert list(t1.tempdir.iterdir()) == []
+    # o runner cria o temporário em `tempfile.tempdir` (= t1.tempdir, spec R14/§5); varre-se todo o
+    # tmp_path, exceto a pasta dos arquivos de entrada, que a importação não pode mexer
+    raiz = t1.tempdir.parent
+    restos = [c for c in raiz.rglob("*") if t1.arquivos not in (c, *c.parents)]
+    assert [c for c in restos if c != t1.tempdir] == [], "arquivo criado pela importação restou"
 
 
 @then(parsers.re(r"nenhum lote gravado teve mais de (?P<n>\d+) linhas"))
 def t1_lote_maximo(t1: T1State, n: str) -> None:
     assert t1.batch_sizes, "nenhum lote foi gravado"
     assert max(t1.batch_sizes) <= int(n), f"lote de {max(t1.batch_sizes)} linhas"
+    # R14: lotes cheios de `n` linhas; o número de lotes é o teto de total / n
+    total = sum(t1.batch_sizes)
+    esperado = -(-total // int(n))
+    assert len(t1.batch_sizes) == esperado, f"{len(t1.batch_sizes)} lotes, não {esperado}"
 
 
 @then(parsers.re(r"o comando termina com código (?P<codigo>\d+)"))
@@ -1001,4 +1027,5 @@ def t1_saida_sem_celulas(t1: T1State) -> None:
 
 @then(parsers.re(r'a saída de erro contém "(?P<texto>[^"]*)"'))
 def t1_saida_erro_contem(t1: T1State, texto: str) -> None:
-    assert texto in t1.cli_err, "texto esperado ausente da saída de erro"
+    # R16: `stderr` recebe só o código de erro
+    assert t1.cli_err.strip() == texto, "a saída de erro não é só o código esperado"

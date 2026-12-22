@@ -105,8 +105,8 @@ _RADARLEAD_R22_SEM_ESTADO = frozenset(
 
 def _valor_radarlead(lead: Mapping[str, str], coluna: str) -> str:
     """Valor de uma célula do RadarLead: o citado, ou o padrão da coluna (ver T1-05)."""
-    citado = lead.get(coluna, "")
-    if citado:
+    citado = lead.get(coluna)
+    if citado is not None:  # citado, ainda que vazio: vale o que o cenário escreveu
         return citado
     if coluna == "id":
         # id é o CNPJ sem máscara (ou vazio em lead sem CNPJ)

@@ -104,6 +104,16 @@ def _importa_revisao(
     clock.advance(60)
 
 
+def _esperadas_da_fixture() -> list[tuple[int, str, str, str | None]]:
+    """Linhas de decisão da fila de 19 colunas: (linha, company_domain_id, decisão, motivo)."""
+    with (_FIXTURES_T1 / "revisao_fila_19_colunas.csv").open(newline="", encoding="utf-8") as f:
+        dados = list(csv.DictReader(f))
+    return [
+        (indice, d["company_domain_id"], d["decisao"], d["motivo_decisao"] or None)
+        for indice, d in enumerate(dados, start=2)
+    ]
+
+
 def _recebidas(fakes: Fakes) -> list[ReviewDecisionRow]:
     """Linhas da última chamada do aplicador (a T1 chama uma vez por importação)."""
     assert fakes.review_applier.calls, "o aplicador de decisões não foi chamado"
@@ -225,8 +235,13 @@ def aplicador_recebeu_exatamente(fakes: Fakes, datatable: list[list[str]]) -> No
 
 
 @then(parsers.re(r"o aplicador de decisões recebeu (?P<n>\d+) linhas"))
-def aplicador_recebeu_n_linhas(fakes: Fakes, n: str) -> None:
-    assert len(_recebidas(fakes)) == int(n)
+def aplicador_recebeu_n_linhas(t1: T1State, fakes: Fakes, n: str) -> None:
+    recebidas = _recebidas(fakes)
+    assert len(recebidas) == int(n)
+    # a fila exportada: as linhas têm de ser as da fixture, em qualquer variação de formato
+    if t1.last_file == _NOME_FILA:
+        obtidas = [(r.line, r.company_domain_id, r.decision_raw, r.note) for r in recebidas]
+        assert obtidas == _esperadas_da_fixture()
 
 
 @then(
@@ -278,6 +293,8 @@ def revisao_termina_completed(
     assert linha.status == ImportStatus.COMPLETED
     assert resumo.accepted_count == int(aceitas) == linha.accepted_count
     assert resumo.rejected_count == int(rejeitadas) == linha.rejected_count
+    total = int(aceitas) + int(rejeitadas)
+    assert resumo.row_count == total == linha.row_count
 
 
 @then(
@@ -305,9 +322,12 @@ def importacoes_de_revisao_registradas(
 
 
 @then(parsers.re(r"o erro é propagado"))
-def erro_propagado(t1: T1State) -> None:
+def erro_propagado(t1: T1State, fakes: Fakes) -> None:
     assert t1.error is not None, "nenhum erro foi propagado"
     assert not isinstance(t1.error, AppError), repr(t1.error)
+    # o erro é o que o fake levantou (OperationalError), não outro qualquer do runner
+    assert isinstance(t1.error, sqlalchemy.exc.OperationalError), repr(t1.error)
+    assert len(fakes.review_applier.calls) == 1, "o aplicador devia ter sido chamado uma vez"
 
 
 @then(parsers.re(r"nenhuma importação de decisões de revisão fica COMPLETED"))
@@ -318,9 +338,10 @@ def nenhuma_revisao_completed(db_session: AsyncSession, run: Callable[..., Any])
 
 @then(parsers.re(r'o relatório da importação e o log não contêm "(?P<texto>[^"]*)"'))
 def relatorio_e_log_sem_texto(
-    db_session: AsyncSession, run: Callable[..., Any], log_lines: list[str], texto: str
+    t1: T1State, db_session: AsyncSession, run: Callable[..., Any], texto: str
 ) -> None:
+    t1.bruto.exige_importacao_logada()
     linha = _unica_importacao_de_revisao(db_session, run)
     relatorio = json.dumps(linha.rejected_report, ensure_ascii=False)
     assert texto not in relatorio, "texto no relatório da importação"
-    assert not any(texto in linha_log for linha_log in log_lines), "texto no log"
+    assert not t1.bruto.contem(texto), "texto no log"
