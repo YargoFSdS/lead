@@ -182,7 +182,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Arquivos:** `testes/test_campanha_aceitacao.py`, `testes/apoio_campanha.py` (`escrever_campanha(pasta, **campos)`, `estabelecimento(**campos)`, `fabrica_pg(estabelecimentos)` no molde de `_pg_porta1` de `test_nichos_generico.py`, respondendo também à consulta `total_estimado`)
 - **Modelo:** haiku
 - **Pronto quando:** `TUDO` rodado antes de qualquer mudança e o resultado anotado no relatório; depois, `ALVO` coleta os 6 testes e todos falham por `SystemExit` do argparse (subcomando `campanha` inexistente), nunca por `ImportError`.
-- [ ] feita
+- [x] feita
 
 ### RC-02 — Definição da campanha
 - **Regras:** R1, R2, R5
@@ -203,7 +203,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Paralela com:** RC-03, RC-05, RC-06, RC-07
 - **Depende de:** D1 (formato). A leitura do arquivo fica só em `ler_campanha`; `validar_dados` recebe dicionário.
 - **Pronto quando:** `ALVO` com os testes desta tarefa verdes; suíte antiga verde.
-- [ ] feita
+- [x] feita
 
 ### RC-03 — Auditoria aceita secundário sem prova quando o perfil declara
 - **Regras:** R3, R16
@@ -216,7 +216,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Paralela com:** RC-02, RC-05, RC-06, RC-07
 - **Depende de:** P1. Sem o sim do Pedro, não começa.
 - **Pronto quando:** testes verdes e `TUDO` verde.
-- [ ] feita
+- [x] feita
 
 ### RC-04 — Perfil da campanha
 - **Regras:** R3, R4, R16
@@ -235,7 +235,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Depende de:** RC-02, RC-03
 - **Paralela com:** RC-08
 - **Pronto quando:** testes verdes; `test_nichos_generico.py` (guarda arquitetural) verde.
-- [ ] feita
+- [x] feita
 
 ### RC-05 — Escrita do CSV reutilizável
 - **Regras:** R12, R16
@@ -248,7 +248,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Modelo:** sonnet (toca o exportador)
 - **Paralela com:** RC-02, RC-03, RC-06, RC-07
 - **Pronto quando:** testes verdes e `TestExportacao` de `test_motor_pipeline.py` verde sem alteração.
-- [ ] feita
+- [x] feita
 
 ### RC-06 — Estado da campanha
 - **Regras:** R9, R13
@@ -262,7 +262,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Modelo:** haiku
 - **Paralela com:** RC-02, RC-03, RC-05, RC-07
 - **Pronto quando:** testes verdes.
-- [ ] feita
+- [x] feita
 
 ### RC-07 — Estimativa de volume
 - **Regras:** R6
@@ -275,7 +275,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Modelo:** sonnet (orçamento de volume)
 - **Paralela com:** RC-02, RC-03, RC-05, RC-06
 - **Pronto quando:** testes verdes.
-- [ ] feita
+- [x] feita
 
 ### RC-08 — Seleção e exportação da campanha
 - **Regras:** R8, R9, R10, R11, R12, C3
@@ -296,7 +296,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Depende de:** RC-02, RC-05, RC-06
 - **Paralela com:** RC-04
 - **Pronto quando:** testes verdes.
-- [ ] feita
+- [x] feita
 
 ### RC-09 — Orquestração `rodar_campanha`
 - **Regras:** R6, R7, R13, R14
@@ -313,7 +313,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Modelo:** sonnet (toca a Porta 1 e a guarda de volume)
 - **Depende de:** RC-04, RC-07, RC-08
 - **Pronto quando:** testes verdes.
-- [ ] feita
+- [x] feita
 
 ### RC-10 — Subcomando `campanha` na CLI
 - **Regras:** R4 (aviso), R5, R15
@@ -327,7 +327,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Modelo:** haiku
 - **Depende de:** RC-09
 - **Pronto quando:** `ALVO` inteiro verde e `TUDO` verde.
-- [ ] feita
+- [x] feita
 
 ### RC-11 — Documentação e verificação final
 - **Regras:** todas
@@ -335,7 +335,7 @@ CLI: `radarlead [--banco X] campanha listar [--campanhas PASTA]`, `campanha vali
 - **Modelo:** haiku
 - **Depende de:** RC-10
 - **Pronto quando:** `TUDO` verde com a saída colada no relatório; `git status` limpo; lista dos commits do ramo para o Pedro.
-- [ ] feita
+- [x] feita
 
 Ordem: RC-01 → {RC-02, RC-03, RC-05, RC-06, RC-07} → {RC-04, RC-08} → RC-09 → RC-10 → RC-11.
 
