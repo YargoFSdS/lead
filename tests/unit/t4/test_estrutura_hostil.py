@@ -276,3 +276,23 @@ def test_nos_dentro_de_template_contam_na_camada_2() -> None:
     html = "<body><template>" + "<i></i>" * (MAX_NODES + 1) + "</template>"
 
     assert tree_exceeds_limits(LexborHTMLParser(html))
+
+
+def test_aspas_depois_de_igual_sem_nome_nao_escondem_a_estrutura() -> None:
+    """M2: `<x =">` fecha a tag no `>`; as aspas não abrem valor sem nome de atributo."""
+    assert is_oversized('<body><x =">' + "<div>" * 79000 + '">')
+    assert is_oversized("<body><x =\"'>" + "<div>" * 79000 + "'\">")
+
+
+def test_aspas_depois_de_nome_e_igual_continuam_abrindo_valor() -> None:
+    html = '<body><a title=">">' + "<div>" * 100 + "</div>" * 100
+    assert not is_oversized(html)
+    assert not is_oversized('<body><div data-x = "a>b" class=y>' + "<p>x" * 10)
+
+
+def test_fim_nao_encontrado_nao_esconde_estrutura_pesada_depois() -> None:
+    """M2: tag, comentário ou texto bruto sem fim com muito `<` depois não passam."""
+    corpo = "<div>" * 79000
+    assert is_oversized('<body><x a="' + corpo)  # aspas sem fim
+    assert is_oversized("<body><!-- sem fim " + corpo)
+    assert is_oversized("<body><script>var x; " + corpo)

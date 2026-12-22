@@ -142,9 +142,12 @@ class HtmlTooLarge(Exception):
 # --- estimativa tolerante -------------------------------------------------------------------
 
 _TOL_TOKEN: Final = re.compile(r"<!--|<(/?)([A-Za-z][^\s/>]*)|<[/!?]")
-# Resto de uma tag de abertura até o `>`; aspas só abrem valor depois de `=`. Quantificadores
-# possessivos: sem retrocesso, linear mesmo sem `>` no fim.
-_TOL_TAG_REST: Final = re.compile(r"""(?:[^>=]++|=\s*+(?:"[^"]*+"|'[^']*+'|[^\s>"']*+))*+>""")
+# Resto de uma tag de abertura até o `>`, como o tokenizador do HTML: um nome de atributo começa em
+# qualquer caractere (até `=`) e só depois de um nome e do `=` as aspas abrem valor (`<x =">` fecha
+# no `>`). Quantificadores possessivos: sem retrocesso, linear mesmo sem `>` no fim.
+_TOL_TAG_REST: Final = re.compile(
+    r"""(?:[\s/]++|[^\s/>][^\s/>=]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s>"'][^\s>]*+|(?=>))|(?!\s*+=)))*+>"""
+)
 _TOL_COMMENT_END: Final = re.compile(r"--!?>")
 _RAW_TEXT: Final = {
     name: re.compile(f"</{name}", re.IGNORECASE)
@@ -186,6 +189,15 @@ _SIBLINGS: Final[dict[str, tuple[frozenset[str], frozenset[str]]]] = {
 SIBLING_SCAN: Final = 32
 
 
+def _rest_exceeds(html: str, pos: int, tags: int) -> bool:
+    """Fim não encontrado: não confia na leitura do parser; mede o que sobra de forma conservadora.
+
+    Se a regex discordar do parser real, uma página hostil não escapa do teto por aqui. Só roda
+    uma vez por página (a estimativa termina aqui).
+    """
+    return tags + html.count("<", pos) > MAX_TAGS or _strict_exceeds(html[pos:])
+
+
 def _tolerant_exceeds(html: str) -> bool:
     """Estimativa que imita o parser; verdadeira se ainda assim passa de algum teto. Linear."""
     stack: list[str] = []
@@ -217,15 +229,17 @@ def _tolerant_exceeds(html: str) -> bool:
                 pos = start + 2
             else:
                 end = _TOL_COMMENT_END.search(html, start)
-                if end is None:
-                    return False  # comentário sem fim: o resto do documento é comentário
+                if (
+                    end is None
+                ):  # comentário sem fim: o resto seria comentário, se o parser concordar
+                    return _rest_exceeds(html, start, tags)
                 pos = end.end()
             continue
         name = m.group(2)
         if name is None:  # `<!doctype`, `<?x`, `</` sem letra: comentário "falso" até o `>`
             gt = html.find(">", m.end())
             if gt < 0:
-                return False
+                return _rest_exceeds(html, m.end(), tags)
             pos = gt + 1
             continue
         name = name.lower()
@@ -235,14 +249,14 @@ def _tolerant_exceeds(html: str) -> bool:
                 pop_through(name)
             continue
         rest = _TOL_TAG_REST.match(html, m.end())
-        if rest is None:
-            return False  # tag sem `>`: o parser descarta o resto
+        if rest is None:  # tag sem `>`: o parser descartaria o resto, se concordar com a regex
+            return _rest_exceeds(html, m.end(), tags)
         pos = rest.end()
         foreign = count.get("svg", 0) + count.get("math", 0) > 0
         if not foreign and name in _RAW_TEXT:
             end_raw = _RAW_TEXT[name].search(html, pos)
-            if end_raw is None:
-                return False  # texto bruto sem fim engole o resto
+            if end_raw is None:  # texto bruto sem fim engole o resto, se o parser concordar
+                return _rest_exceeds(html, pos, tags)
             pos = end_raw.start()
             continue
         if name not in _FORMATTING:

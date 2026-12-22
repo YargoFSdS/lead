@@ -99,12 +99,16 @@ class _Skips:
     def __init__(self) -> None:
         self.rejected: set[tuple[EmailVerdict, str]] = set()
         self.obfuscated = 0
+        self._verdicts: dict[str, str | None] = {}
 
     def email(self, candidate: str) -> str | None:
-        """Valor aceito (R22) ou None, já registrando o descarte."""
+        """Valor aceito (R22) ou None, já registrando o descarte (memoizado por candidato, R29)."""
+        if candidate in self._verdicts:
+            return self._verdicts[candidate]
         value, verdict = clean_email(candidate)
         if value is None:
             self.rejected.add((verdict, candidate.strip().lower()))
+        self._verdicts[candidate] = value
         return value
 
     def count(self, verdict: EmailVerdict) -> int:
@@ -379,18 +383,19 @@ class _Merged:
 def _merge(occurrences: list[Occurrence], site_fqdn: str) -> list[_Merged]:
     merged: dict[tuple[ContactType, str], _Merged] = {}
     for occ in occurrences:
+        key = (occ.type, occ.value)
+        current = merged.get(key)
+        if current is not None:
+            # O valor é o mesmo: `looks_personal` já foi avaliado na primeira ocorrência (R29).
+            current.personal = current.personal or occ.person_node
+            current.all_deobfuscated = current.all_deobfuscated and occ.deobfuscated
+            if _rank(occ) < _rank(current.winner):
+                current.winner = occ
+            continue
         personal = occ.person_node
         if occ.type is ContactType.EMAIL and not personal:
             personal = looks_personal(occ.value.rpartition("@")[0], site_fqdn=site_fqdn)
-        key = (occ.type, occ.value)
-        current = merged.get(key)
-        if current is None:
-            merged[key] = _Merged(occ, personal, occ.deobfuscated)
-            continue
-        current.personal = current.personal or personal
-        current.all_deobfuscated = current.all_deobfuscated and occ.deobfuscated
-        if _rank(occ) < _rank(current.winner):
-            current.winner = occ
+        merged[key] = _Merged(occ, personal, occ.deobfuscated)
     return list(merged.values())
 
 

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from bisect import bisect_left, bisect_right
+from functools import cache
 from typing import Final
 
 from app.domain.enums import ContactType, EvidenceSourceType
 from app.services.contact_extraction.emails import find_emails
-from app.services.contact_extraction.obfuscation import find_obfuscated, strip_invisible
+from app.services.contact_extraction.obfuscation import find_obfuscated
 from app.services.contact_extraction.occurrences import Occurrence
 from app.services.contact_extraction.phones import find_phones
 
@@ -18,34 +20,97 @@ ELLIPSIS: Final[str] = "…"
 EXCERPT_MAX_CHARS: Final[int] = 160
 EXCERPT_SIDE_CHARS: Final[int] = 60
 LABEL_MAX_CHARS: Final[int] = 80
+ANCHOR_MAX_CHARS: Final[int] = 500  # texto da âncora antes da redação (custo limitado, R29)
 
 _CPF_RE: Final = re.compile(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}")
 _DIGITS_RE: Final = re.compile(r"\d{7,}")
 # Redação própria, mais larga que a extração (R22, R23): errar para o lado de esconder.
 _TOKEN_RE: Final = re.compile(r"\S+")
 _AT_SIGNS: Final = "@\uff20\ufe6b"  # @, ＠ (largura total) e ﹫ (pequeno)
-_AT_WORDS: Final = frozenset(["at", "arroba"])
-_BRACKET_AT_RE: Final = re.compile(r"\[\s*(?:@|at)\s*\]", re.IGNORECASE)
-# 8 ou mais dígitos com separadores comuns de telefone/CPF/CNPJ no meio (`+351 912 345 678`).
-# Separadores: hífens Unicode (\u2010-\u2015, \u2212, \uff0d) e `/ _ · * : , ;`.
-_DIGIT_RUN_RE: Final = re.compile(r"\d[\d\s().+\-\u2010-\u2015\u2212\uff0d/_\u00b7*:,;]{6,}\d")
+# Núcleo alfanumérico do token (`-at-`, `*at*`, `at:`, `arroba,`, `(a)`) que vale como arroba.
+_AT_WORDS: Final = frozenset(["at", "arroba", "a"])
+_BRACKET_AT_RE: Final = re.compile(r"[\[({]\s*(?:@|at|arroba|a)\s*[\])}]", re.IGNORECASE)
+# 8 ou mais dígitos; entre dois dígitos, até 3 caracteres que não sejam letra nem dígito
+# (qualquer separador, inclusive `[98888][7777]`). Possessivo e sem ambiguidade: linear.
+_DIGIT_RUN_RE: Final = re.compile(r"\d(?:[\W_]{0,3}+\d)++")
 _MIN_DIGITS_REDACTED: Final = 8
 _CONTROL_RE: Final = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
 )
 _CF_PLACEHOLDER: Final = "[email protected]"
 _ARROW: Final = " → "
+# Invisíveis que não estão na categoria Cf: seletor de grafema, seletores de variação, braille
+# em branco. (U+180E e as marcas de tag E0000-E007F já são Cf.)
+_INVISIBLE_EXTRA: Final = (
+    {0x034F, 0x180E, 0x2800}
+    | set(range(0xFE00, 0xFE10))
+    | set(range(0xE0000, 0xE0080))
+    | set(range(0xE0100, 0xE01F0))
+)
 
 Span = tuple[int, int]
 
 
+# Onde a categoria Cf mora (Unicode 15): varrer só estas faixas custa milissegundos; varrer os
+# 1,1 milhão de pontos de código custa 0,15 s por processo (e segundos sob cobertura).
+_CF_SCAN_RANGES: Final = (
+    range(0x0000, 0x2100),
+    range(0xFE00, 0x10000),
+    range(0x11000, 0x11100),
+    range(0x13000, 0x13500),
+    range(0x1BC00, 0x1BD00),
+    range(0x1D100, 0x1D200),
+    range(0xE0000, 0xE0200),
+)
+
+
+@cache
+def _invisible_table() -> dict[int, None]:
+    """Tabela de `str.translate`: toda a categoria Cf mais os invisíveis extras (uma vez)."""
+    cf = (cp for r in _CF_SCAN_RANGES for cp in r if unicodedata.category(chr(cp)) == "Cf")
+    return dict.fromkeys([*cf, *_INVISIBLE_EXTRA])
+
+
 def _clean(text: str) -> str:
-    """Remove controles e invisíveis (ZW) e colapsa espaços."""
-    return " ".join(_CONTROL_RE.sub("", strip_invisible(text)).split())
+    """Remove controles e invisíveis (Cf e afins) e colapsa espaços."""
+    stripped = text if text.isascii() else text.translate(_invisible_table())
+    return " ".join(_CONTROL_RE.sub("", stripped).split())
 
 
 def _overlaps(a: Span, b: Span) -> bool:
     return a[0] < b[1] and b[0] < a[1]
+
+
+def _alnum_core(token: str) -> str:
+    return "".join(ch for ch in token if ch.isalnum()).lower()
+
+
+def _dot_follows(text: str, tokens: list[Span], index: int, pos: int) -> bool:
+    """Há ponto no resto do token `index` (a partir de `pos`) ou no token seguinte."""
+    if "." in text[pos : tokens[index][1]]:
+        return True
+    return index + 1 < len(tokens) and "." in text[slice(*tokens[index + 1])]
+
+
+def _word_at_run(text: str, tokens: list[Span], i: int) -> list[int]:
+    """Índices a redigir quando o token `i` é uma arroba por extenso (`at`, `-at-`, `a`...).
+
+    Só vale com vizinho antes e domínio com ponto depois (`gmail.com` ou `gmail . com`); se o
+    seguinte já é um e-mail com `@`, ele mesmo é tratado em outro lugar.
+    """
+    if not 0 < i < len(tokens) - 1:
+        return []
+    following = text[slice(*tokens[i + 1])]
+    if "@" in following:
+        return []
+    if "." in following:
+        return [i - 1, i, i + 1]
+    if i + 2 < len(tokens) and text[tokens[i + 2][0]] == ".":
+        run = [i - 1, i, i + 1, i + 2]
+        if text[slice(*tokens[i + 2])] == "." and i + 3 < len(tokens):
+            run.append(i + 3)
+        return run
+    return []
 
 
 def _address_like_spans(text: str) -> list[Span]:
@@ -59,10 +124,9 @@ def _address_like_spans(text: str) -> list[Span]:
     marked: set[int] = set()
     for i, (start, end) in enumerate(tokens):
         token = text[start:end]
-        if token.strip("()[]{}<>").lower() in _AT_WORDS:
-            # `nome (arroba) dominio.tld` / `nome at dominio.tld`, sem colchete
-            if 0 < i < count - 1 and "." in text[slice(*tokens[i + 1])]:
-                marked.update((i - 1, i, i + 1))
+        if _alnum_core(token) in _AT_WORDS:
+            # `nome (arroba) dominio.tld` / `nome -at- dominio.tld` / `nome arroba gmail . com`
+            marked.update(_word_at_run(text, tokens, i))
             continue
         if not any(sign in token for sign in _AT_SIGNS):
             continue
@@ -75,6 +139,10 @@ def _address_like_spans(text: str) -> list[Span]:
     for m in _BRACKET_AT_RE.finditer(text):
         first = bisect_right(starts, m.start()) - 1
         last = bisect_right(starts, m.end() - 1) - 1
+        if m.group().strip("[({ })]").lower() == "a" and not _dot_follows(
+            text, tokens, last, m.end()
+        ):
+            continue  # `(a)` sozinho é item de lista; só vale com domínio logo depois
         marked.update(range(first, last + 1))
         if tokens[first][0] == m.start() and first > 0:
             marked.add(first - 1)
@@ -92,20 +160,34 @@ def _digit_run_spans(text: str) -> list[Span]:
     ]
 
 
-def _subtract(cut: Span, keep: list[Span], text: str) -> list[Span]:
-    """`cut` sem os trechos em `keep`; sobra só o que tem letra ou dígito (pontuação não é dado)."""
-    pieces = [cut]
-    for k in keep:
-        rest: list[Span] = []
-        for a, b in pieces:
-            if not _overlaps((a, b), k):
-                rest.append((a, b))
-                continue
-            if a < k[0]:
-                rest.append((a, k[0]))
-            if k[1] < b:
-                rest.append((k[1], b))
-        pieces = rest
+def _disjoint(spans: list[Span]) -> tuple[list[Span], list[int]]:
+    """Trechos ordenados, sem sobreposição, e a lista dos fins (para busca binária)."""
+    merged: list[Span] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged, [e for _, e in merged]
+
+
+def _subtract(cut: Span, keep: tuple[list[Span], list[int]], text: str) -> list[Span]:
+    """`cut` sem os trechos em `keep`; sobra só o que tem letra ou dígito (pontuação não é dado).
+
+    `keep` vem de `_disjoint`: a busca binária acha o primeiro trecho que toca `cut` (R29).
+    """
+    spans, ends = keep
+    pieces: list[Span] = []
+    cursor, stop = cut
+    i = bisect_right(ends, cursor)
+    while i < len(spans) and spans[i][0] < stop:
+        start, end = spans[i]
+        if start > cursor:
+            pieces.append((cursor, start))
+        cursor = max(cursor, end)
+        i += 1
+    if cursor < stop:
+        pieces.append((cursor, stop))
     return [(a, b) for a, b in pieces if any(ch.isalnum() for ch in text[a:b])]
 
 
@@ -197,7 +279,8 @@ def _redact(
         hi = min(len(text), center[1] + WINDOW_MARGIN_CHARS)
     candidates = scan.near(lo, hi) if windowed else scan.others
     # O que toca o valor próprio perde só a parte de fora dele; o resto continua redigido.
-    cuts = [piece for s in candidates for piece in _subtract(s, own, text)]
+    keep = _disjoint(own)
+    cuts = [piece for s in candidates for piece in _subtract(s, keep, text)]
     cuts.sort()
     merged: list[list[int]] = []
     for start, end in cuts:
@@ -227,7 +310,7 @@ def _prepare(occ: Occurrence, cache: ScanCache | None) -> tuple[str, str, str]:
     """Texto do bloco, trecho publicado e texto da âncora, já limpos (D4, D5)."""
     block = cache.clean(occ.block_text) if cache is not None else _clean(occ.block_text)
     published = _clean(occ.published)
-    anchor = _clean(occ.anchor_text)
+    anchor = _clean(occ.anchor_text)[:ANCHOR_MAX_CHARS]
     if occ.deobfuscated and occ.value not in block and _CF_PLACEHOLDER in block:
         block = block.replace(_CF_PLACEHOLDER, occ.value)  # D5: o que o navegador mostra
     if occ.deobfuscated and anchor == _CF_PLACEHOLDER:

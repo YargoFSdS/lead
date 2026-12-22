@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
+import unicodedata
 from datetime import UTC, datetime
+from html import escape
 
 import pytest
 
@@ -123,3 +126,109 @@ def test_rotulo_json_ld_nao_vaza_telefone_com_separador_unicode() -> None:
     for c in achados:
         assert "98888" not in c.excerpt
         assert "souza" not in c.excerpt
+
+
+# --- quarta rodada (M1): invisíveis, separadores e arroba por extenso -------------------------
+
+INVISIVEIS = ["\u200e", "\u200f", "\u061c", "\u034f", "\u180e", "\ufe0f", "\U000e0020", "\u2800"]
+SEPARADORES = [*list("~|=\\'\"•・﹣⁃⁻#%!?^→°§"), "][", "{-}"]
+ARROBAS_COM_ESPACO = [
+    "(a)",
+    "[a]",
+    "-at-",
+    "*at*",
+    "_at_",
+    "'at'",
+    "/at/",
+    "«at»",
+    "at:",
+    "arroba,",
+    "-arroba-",
+    "at",
+    "ARROBA",
+]
+
+
+def _sem_vazar(html: str, proibidos: tuple[str, ...]) -> None:
+    texto = _evidencia(html, PROPRIO)
+    assert PROPRIO in texto
+    for trecho in proibidos:
+        assert trecho not in texto, texto
+
+
+@pytest.mark.parametrize("invisivel", INVISIVEIS, ids=lambda c: f"U+{ord(c):04X}")
+@pytest.mark.parametrize("com_hifen", [False, True], ids=["colado", "com-hifen"])
+def test_invisivel_no_meio_do_telefone_vizinho_nao_esconde_o_vazamento(
+    invisivel: str, com_hifen: bool
+) -> None:
+    meio = f"{invisivel}-" if com_hifen else invisivel
+    _sem_vazar(f"<body><p>Ana 98888{meio}7777 / {PROPRIO}</p>", ("98888", "7777"))
+
+
+@pytest.mark.parametrize("separador", SEPARADORES)
+def test_separador_exotico_no_telefone_vizinho_e_redigido(separador: str) -> None:
+    if separador == "][":
+        numero = "[98888][7777]"
+    elif separador == "{-}":
+        numero = "98888{-}7777"
+    else:
+        numero = f"98888{separador}7777"
+    html = f"<body><p>Ana {escape(numero, quote=False)} / {PROPRIO}</p>"
+    _sem_vazar(html, ("98888", "7777"))
+
+
+@pytest.mark.parametrize("arroba", ARROBAS_COM_ESPACO)
+def test_arroba_por_extenso_com_enfeite_no_email_vizinho_e_redigida(arroba: str) -> None:
+    _sem_vazar(
+        f"<body><p>Ana ana.souza {escape(arroba, quote=False)} gmail.com / {PROPRIO}</p>",
+        ("gmail", "souza"),
+    )
+
+
+@pytest.mark.parametrize("arroba", ["(a)", "[a]"])
+def test_arroba_entre_colchetes_colada_no_email_vizinho_e_redigida(arroba: str) -> None:
+    _sem_vazar(
+        f"<body><p>Ana ana.souza{arroba}gmail.com / {PROPRIO}</p>",
+        ("gmail", "souza"),
+    )
+
+
+def test_arroba_com_dominio_separado_por_pontos_soltos_e_redigida() -> None:
+    _sem_vazar(
+        f"<body><p>Ana ana.souza arroba gmail . com / {PROPRIO}</p>",
+        ("gmail", "souza"),
+    )
+
+
+def test_a_isolado_antes_do_proprio_email_nao_vira_redacao() -> None:
+    texto = _evidencia(f"<body><p>Escreva a {PROPRIO} hoje</p>", PROPRIO)
+
+    assert "[…]" not in texto
+    assert "Escreva a" in texto
+
+
+def test_ancora_gigante_com_o_proprio_email_repetido_termina_rapido() -> None:
+    """M4: custo da redação da âncora é limitado (corte + busca binária)."""
+    ancora = "rh@empresa.com.br " * (2_000_000 // 18)
+    html = f'<body><p><a href="mailto:{PROPRIO}">{ancora}</a></p>'
+
+    inicio = time.perf_counter()
+    achados = [c for c in _extrai(html).contacts if c.contact.normalized_value == PROPRIO]
+
+    # ~1 s em linha, ~2,6 s sob cobertura; a versão quadrática levava minutos
+    assert time.perf_counter() - inicio < 5.0
+    assert len(achados) == 1
+    assert len(achados[0].excerpt) <= 160
+
+
+def test_toda_a_categoria_cf_e_removida_do_texto() -> None:
+    """M1: não é uma lista de caracteres; é a categoria Unicode inteira mais os extras."""
+    from app.services.contact_extraction.evidence import _clean
+
+    cf = [cp for cp in range(0x110000) if unicodedata.category(chr(cp)) == "Cf"]
+    assert cf
+    for cp in cf:
+        assert _clean(f"a{chr(cp)}b") == "ab", hex(cp)
+    for cp in (0x034F, 0x2800, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)):
+        assert _clean(f"a{chr(cp)}b") == "ab", hex(cp)
+    assert _clean("a  b\n c") == "a b c"

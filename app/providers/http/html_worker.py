@@ -8,7 +8,13 @@ de memória mata o worker e devolve o valor `default` do chamador (a página vir
 O "pool" são `SLOTS` executores de um worker cada. A chamada adquire um slot ANTES de começar o
 prazo (tempo de fila não conta) e, no estouro, só o executor daquela chamada é morto e recriado: as
 vizinhas em voo seguem intactas. Cancelamento (desligamento) também mata o filho da chamada;
-`shutdown_pool()` mata todos (chamada pelo encerramento do worker; `atexit` é rede de segurança).
+`shutdown_pool()` mata todos. Quem chama hoje é o `atexit` deste módulo; o worker da T7 deve
+chamá-la no desligamento quando houver a integração (pendência registrada na entrega da T4).
+
+Cada rastreio de domínio abre `isolation_budget()`: depois do primeiro estouro (prazo, memória ou
+morte do worker) as demais chamadas daquele domínio pulam o processo e devolvem o `default`, e o
+tempo isolado acumulado do domínio tem teto (`DOMAIN_BUDGET_SECONDS`). Um domínio hostil não
+ocupa os slots por dezenas de segundos enquanto os honestos esperam.
 
 Não há API pública para configurar em produção: os padrões abaixo valem. Os testes trocam o pool
 por execução em linha com `use_inline()`.
@@ -22,10 +28,13 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import math
 import multiprocessing
 import resource
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Final
 
@@ -35,7 +44,38 @@ SLOTS: Final = 2  # executores de 1 worker cada = chamadas simultâneas em filho
 MEMORY_LIMIT_BYTES: Final = 512 * (1 << 20)
 TIMEOUT_SECONDS: Final = 10.0  # prazo de parede por chamada (sem fila), incluindo a partida
 
+# Tempo de CPU por chamada no filho (RLIMIT_CPU, relativo ao que o worker já gastou): laço de CPU
+# que o prazo de parede não pega por falta de relógio (ex.: worker sufocado) também é morto.
+CPU_LIMIT_SECONDS: Final = 30
+# Orçamento acumulado de tempo isolado por rastreio de domínio (soma das chamadas, sem a fila).
+DOMAIN_BUDGET_SECONDS: Final = 20.0
+
 _inline: bool = False
+
+
+@dataclass(slots=True)
+class IsolationBudget:
+    """Estado de um rastreio de domínio: tempo isolado gasto e se o disjuntor abriu."""
+
+    spent: float = 0.0
+    tripped: bool = False
+
+    def exhausted(self) -> bool:
+        return self.tripped or self.spent >= DOMAIN_BUDGET_SECONDS
+
+
+_budget: ContextVar[IsolationBudget | None] = ContextVar("html_isolation_budget", default=None)
+
+
+@contextlib.contextmanager
+def isolation_budget() -> Iterator[IsolationBudget]:
+    """Escopo de um rastreio de domínio; as chamadas de `run_isolated` dentro dele o dividem."""
+    budget = IsolationBudget()
+    token = _budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _budget.reset(token)
 
 
 class _Slot:
@@ -93,6 +133,17 @@ def _init_worker(memory_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
 
 
+def _guarded[T](call: Callable[[], T]) -> T:
+    """Roda no filho: limita o CPU desta chamada (soma do que o worker já usou + o limite)."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    cap = math.ceil(usage.ru_utime + usage.ru_stime) + CPU_LIMIT_SECONDS
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    if hard != resource.RLIM_INFINITY:
+        cap = min(cap, hard)
+    resource.setrlimit(resource.RLIMIT_CPU, (cap, hard))
+    return call()
+
+
 def _get_pool() -> _Pool:
     global _pool
     loop = asyncio.get_running_loop()
@@ -104,7 +155,11 @@ def _get_pool() -> _Pool:
 
 
 def shutdown_pool() -> None:
-    """Mata todos os workers e descarta o pool. Chame no encerramento do processo (idempotente)."""
+    """Mata todos os workers e descarta o pool (idempotente).
+
+    Quem chama hoje é o `atexit` deste módulo; o worker da T7 passa a chamar no desligamento
+    quando houver integração.
+    """
     global _pool
     pool, _pool = _pool, None
     if pool is None:
@@ -136,28 +191,43 @@ async def run_isolated[T](
     call = partial(fn, *args, **kwargs)
     if _inline:
         return await asyncio.to_thread(call)
+    budget = _budget.get()
+    if budget is not None and budget.exhausted():
+        return default  # disjuntor aberto ou orçamento do domínio esgotado: nem tenta
     limit = TIMEOUT_SECONDS if limit_seconds is None else limit_seconds
     pool = _get_pool()
+    loop = asyncio.get_running_loop()
     slot = await pool.idle.get()  # fila sem prazo: só a execução é cronometrada
+    started = loop.time()
     try:
         for attempt in (1, 2):
-            future = asyncio.get_running_loop().run_in_executor(slot.get(), call)
+            future = loop.run_in_executor(slot.get(), partial(_guarded, call))
             try:
                 return await asyncio.wait_for(future, limit)
             except TimeoutError:
                 slot.kill()
+                _trip(budget)
                 return default
             except MemoryError:
+                _trip(budget)
                 return default
             except BrokenExecutor:
-                # O worker morreu (memória, falha do parser). Uma nova tentativa limpa; se
+                # O worker morreu (memória, CPU, falha do parser). Uma nova tentativa limpa; se
                 # repetir, a página é a causa.
                 slot.kill()
                 if attempt == 2:
+                    _trip(budget)
                     return default
             except asyncio.CancelledError:
                 slot.kill()  # desligamento: não deixa o filho rodando
                 raise
         return default  # pragma: no cover
     finally:
+        if budget is not None:
+            budget.spent += loop.time() - started
         pool.idle.put_nowait(slot)
+
+
+def _trip(budget: IsolationBudget | None) -> None:
+    if budget is not None:
+        budget.tripped = True

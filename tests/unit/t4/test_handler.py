@@ -881,3 +881,42 @@ async def test_trecho_do_sufixo_nao_vaza_o_contato_suprimido(
     excertos = [e[2] for e in _kinds(rec, "add_evidence")]
     assert excertos
     assert all("maria" not in x for x in excertos)
+
+
+async def test_crawl_e_extracao_de_cada_dominio_dividem_um_orcamento_de_isolamento(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: um escopo de disjuntor por domínio, aberto antes do crawl e vigente na extração."""
+    from app.providers.http import html_worker
+
+    vistos: list[tuple[str, Any]] = []
+    a, b = target("a.example"), target("b.example")
+    plan: dict[str, CrawlResult | BaseException] = {
+        t.fqdn: result(pages=(page(f"https://{t.fqdn}/"),)) for t in (a, b)
+    }
+    h, _, crawler = build((a, b), plan)
+
+    original = crawler.crawl
+
+    async def crawl(fqdn: str, **kw: Any) -> CrawlResult:
+        budget = html_worker._budget.get()
+        assert budget is not None
+        vistos.append((fqdn, budget))
+        return await original(fqdn, **kw)
+
+    def extrai(html: str, *, page_url: str, **_: Any) -> ExtractionResult:
+        budget = html_worker._budget.get()
+        assert budget is not None
+        vistos.append((page_url, budget))
+        return ExtractionResult(contacts=(), counters={})
+
+    monkeypatch.setattr(crawler, "crawl", crawl)
+    monkeypatch.setattr(handler, "extract_contacts", extrai)
+
+    await h.handle(_ctx())
+
+    escopos = [b for _, b in vistos]
+    assert escopos[0] is escopos[1]  # crawl e extração do domínio: mesmo escopo
+    assert escopos[2] is escopos[3]
+    assert escopos[0] is not escopos[2]  # cada domínio tem o seu
+    assert html_worker._budget.get() is None  # nada vaza para fora

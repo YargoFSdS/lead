@@ -297,3 +297,11 @@ def test_senha_em_url_com_usuario_nao_vira_email() -> None:
         "rh@empresa.com.br",
         "a:b@c.example"[2:],
     ]
+
+
+def test_senha_com_dois_pontos_na_url_com_credencial_nao_vira_email() -> None:
+    from app.services.contact_extraction.emails import find_emails
+
+    assert find_emails("veja https://a:b:senha@host.example/x") == []
+    assert find_emails("veja https://a:senha@host.example/x") == []
+    assert [m[0] for m in find_emails("fale senha@host.example")] == ["senha@host.example"]

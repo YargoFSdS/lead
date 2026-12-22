@@ -112,8 +112,9 @@ def clean_email(candidate: str) -> tuple[str | None, EmailVerdict]:
     return value, EmailVerdict.OK
 
 
-# `https://ana:senha@intranet.example/x`: o que vem depois de `://usuario:` é senha, não e-mail.
-_USERINFO_BEFORE_RE = re.compile(r"://[^\s/@:?#]{0,64}:\Z")
+# `https://ana:senha@intranet.example/x`: o que vem depois de `://usuario:` é senha, não e-mail;
+# a senha pode ter `:` (`https://a:b:senha@host`), então o usuário aceita `:`.
+_USERINFO_BEFORE_RE = re.compile(r"://[^\s/@?#]{0,64}:\Z")
 _USERINFO_LOOKBACK = 80
 
 
