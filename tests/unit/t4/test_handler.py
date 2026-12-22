@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +24,7 @@ from app.domain.enums import (
     Department,
     EvidenceKind,
     EvidenceSourceType,
+    PageKind,
     Step,
     StepOutcome,
 )
@@ -796,3 +797,87 @@ async def test_nenhuma_linha_de_log_tem_url_caminho_trecho_ou_contato(
             "/contato",
         ):
             assert proibido not in texto
+
+
+async def test_contato_com_erro_de_texto_e_descartado_sozinho(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ruim = site_contact("ruim@a.example", excerpt="x \ud800 ruim@a.example")
+    bom = site_contact("vendas@a.example")
+    h, rec, ctx = _um_dominio(build, {A_URL: (ruim, bom)})
+    original = handler.evidence_repo.add_evidence
+
+    async def add_evidence(session: Any, data: Any, *, now: Any) -> Any:
+        data.excerpt.encode("utf-8")  # como evidence_content_hash
+        return await original(session, data, now=now)
+
+    monkeypatch.setattr(handler.evidence_repo, "add_evidence", add_evidence)
+    caplog.set_level(logging.DEBUG)
+    res = await h.handle(ctx)
+
+    assert res.outcome is StepOutcome.DONE
+    assert res.counters["contacts.found"] == 1
+    assert [d.normalized_value for d, _, _ in handler.contacts_repo.calls] == ["vendas@a.example"]
+    assert [e[0] for e in rec.events].count("mark_crawled") == 1
+    assert "ruim@" not in " ".join(r.getMessage() + str(vars(r)) for r in caplog.records)
+
+
+async def test_extract_errors_e_skipped_oversized_vao_so_ao_log(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    a = target("a.example")
+    h, _, _ = build(
+        (a,),
+        {"a.example": result(pages=(page(A_URL),))},
+        extraction_counters={"extract_errors": 2, "skipped_oversized": 3},
+    )
+    with caplog.at_level(logging.INFO):
+        res = await h.handle(_ctx())
+    (r,) = _log(caplog, "crawl.summary")
+    assert r.extract_errors == 2  # type: ignore[attr-defined]
+    assert r.skipped_oversized == 3  # type: ignore[attr-defined]
+    assert not any("extract_errors" in k or "oversized" in k for k in res.counters)
+
+
+async def test_extracao_roda_fora_do_event_loop(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    threads: list[int] = []
+
+    def fake(html: str, **_: Any) -> ExtractionResult:
+        threads.append(threading.get_ident())
+        return ExtractionResult(contacts=(), counters={})
+
+    a = target("a.example")
+    h, _, _ = build((a,), {"a.example": result(pages=(page(A_URL),))})
+    monkeypatch.setattr(handler, "extract_contacts", fake)
+    await h.handle(_ctx())
+
+    assert threads
+    assert threading.get_ident() not in threads
+
+
+async def test_trecho_do_sufixo_nao_vaza_o_contato_suprimido(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.contact_extraction import extract_contacts as real_extract
+    from app.services.crawling.crawler import CrawledPage
+
+    html = "<html><body><p>RH: maria.rh@a.example ou rh@a.example</p></body></html>"
+    pagina = CrawledPage(
+        url=A_URL, kind=PageKind.HOME, html=html, fetched_at=datetime(2026, 12, 22, tzinfo=UTC)
+    )
+    h, rec, _ = build(
+        (target("a.example"),),
+        {"a.example": result(pages=(pagina,))},
+        suppressed={"maria.rh@a.example"},
+    )
+    monkeypatch.setattr(handler, "extract_contacts", real_extract)
+    res = await h.handle(_ctx())
+
+    assert res.outcome is StepOutcome.DONE
+    excertos = [e[2] for e in _kinds(rec, "add_evidence")]
+    assert excertos
+    assert all("maria" not in x for x in excertos)

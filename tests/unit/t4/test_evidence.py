@@ -308,3 +308,58 @@ def test_structured_data_redige_e_mail_e_telefone_vizinhos_no_tipo_e_no_hint() -
     assert "123.456.789" not in trecho
     assert REDACTED in trecho
     assert trecho.endswith(": vendas@empresa.example")
+
+
+def test_valor_que_e_sufixo_de_outro_nao_vaza_o_outro() -> None:
+    bloco = "RH: maria.rh@empresa.example ou rh@empresa.example"
+    occ = _email(bloco, value="rh@empresa.example")
+
+    trecho = make_excerpt(occ)
+    rotulo = make_label(occ)
+
+    assert "maria" not in trecho
+    assert "maria" not in rotulo
+    assert "rh@empresa.example" in trecho
+    assert REDACTED in trecho
+
+
+def test_valor_que_e_sufixo_de_outro_com_o_outro_depois() -> None:
+    bloco = "rh@empresa.example ou maria.rh@empresa.example"
+    occ = _email(bloco, value="rh@empresa.example")
+
+    assert "maria" not in make_excerpt(occ)
+    assert "maria" not in make_label(occ)
+
+
+def test_sem_ocorrencia_exata_cai_no_caminho_da_ancora() -> None:
+    occ = _email("só maria.rh@empresa.example aqui", value="rh@empresa.example")
+
+    assert "maria" not in make_excerpt(occ)
+    assert "maria" not in make_label(occ)
+
+
+def test_controles_bidi_saem_do_trecho_e_do_rotulo() -> None:
+    bloco = (
+        "Contato \u202emoc\u202c \u2066ab\u2069 \u202a\u202b\u202d\u2067\u2068 "
+        "vendas@empresa.example"
+    )
+    occ = _email(bloco)
+
+    for texto in (make_excerpt(occ), make_label(occ)):
+        assert not any(c in texto for c in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def test_surrogate_solto_no_bloco_ou_no_rotulo_estruturado_encoda() -> None:
+    bloco = "Fale \ud800 com vendas@empresa.example \udfff"
+    occ = _email(bloco)
+    estruturado = Occurrence(
+        type=ContactType.EMAIL,
+        value="vendas@empresa.example",
+        source=EvidenceSourceType.STRUCTURED_DATA,
+        order=0,
+        structured_type="Org\ud800",
+        structured_hint="V\udfffendas",
+    )
+
+    for texto in (make_excerpt(occ), make_label(occ), make_excerpt(estruturado)):
+        texto.encode("utf-8")

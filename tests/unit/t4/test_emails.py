@@ -23,8 +23,8 @@ def _verdicts(text: str) -> list[EmailVerdict]:
 
 def test_regex_literal_da_spec() -> None:
     expected = (
-        r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@"
-        r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9-])"
+        r"(?<![\w.%+-])[A-Za-z0-9._%+-]{1,64}@"
+        r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w-])"
     )
     assert EMAIL_RE.pattern == expected
 
@@ -236,3 +236,27 @@ def test_exatamente_cem_caracteres_nao_e_lixo() -> None:
 def test_valor_que_normalize_email_rejeita_e_lixo() -> None:
     assert clean_email("a..b@empresa.example") == (None, JUNK)
     assert clean_email("x@localhost") == (None, JUNK)
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "joão@empresa.example",
+        "conceição.souza@empresa.example",
+        "contato@mail.empresа.com.br",  # "а" cirílico
+        "contato@empresa.example_x",
+        "Ωcontato@empresa.example",
+        "contato@empresa.exampleé",
+    ],
+)
+def test_letra_unicode_colada_nas_bordas_nao_gera_endereco_parcial(texto: str) -> None:
+    assert find_emails(texto) == []
+
+
+def test_ponto_final_de_frase_continua_extraido() -> None:
+    assert [c for c, _, _ in find_emails("Escreva para contato@empresa.com.br.")] == [
+        "contato@empresa.com.br"
+    ]
+    assert [c for c, _, _ in find_emails("(contato@empresa.example), ou nós")] == [
+        "contato@empresa.example"
+    ]

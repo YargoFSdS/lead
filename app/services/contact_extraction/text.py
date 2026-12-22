@@ -6,6 +6,9 @@ levanta ImportError de propósito.
 
 from __future__ import annotations
 
+import bisect
+import re
+
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 # Tags removidas com o conteúdo (R26). Comentários também saem (tag "-comment").
@@ -30,7 +33,10 @@ HIDDEN_STYLES = ("display:none", "visibility:hidden")
 
 # Propriedades que ocultam só quando o valor é zero (R26): `font-size:0.8em` é visível.
 ZERO_HIDDEN_PROPERTIES = frozenset({"font-size", "opacity"})
-ZERO_UNITS = ("rem", "px", "em", "%")
+
+# Teto do texto de um bloco usado só como contexto (R27, R29): evita memória e custo
+# proporcionais a blocos aninhados que repetem o mesmo texto.
+BLOCK_TEXT_MAX_CHARS = 50_000
 
 # Ancestrais usados como bloco de contexto (R27).
 BLOCK_TAGS = frozenset(
@@ -76,13 +82,12 @@ def _children(node: LexborNode) -> list[LexborNode]:
     return out
 
 
+_ZERO_RE = re.compile(r"(?:0+\.?0*|\.0+)(?:[a-z]+|%)?")
+
+
 def _is_zero_value(value: str) -> bool:
-    """Verdadeiro para 0, 0px, 0em, 0rem, 0%, 0.0, 00 (sem espaços, minúsculas)."""
-    for unit in ZERO_UNITS:
-        if value.endswith(unit):
-            value = value[: -len(unit)]
-            break
-    return "0" in value and value.replace(".", "").strip("0") == ""
+    """Verdadeiro para 0, 0.0, .0, 00 seguidos de qualquer unidade (letras ou %)."""
+    return _ZERO_RE.fullmatch(value) is not None
 
 
 def _zero_hides(style: str) -> bool:
@@ -148,7 +153,7 @@ def collapse(text: str) -> str:
     return " ".join(text.split())
 
 
-def _visible_text_of(root: LexborNode) -> str:
+def visible_text_of(root: LexborNode) -> str:
     """Texto dos descendentes de `root` que não estão ocultos, com espaço entre fragmentos."""
     parts: list[str] = []
     stack = list(reversed(_children(root)))
@@ -161,6 +166,45 @@ def _visible_text_of(root: LexborNode) -> str:
             continue
         stack.extend(reversed(_children(node)))
     return collapse(" ".join(parts))
+
+
+class TextIndex:
+    """Texto visível de qualquer nó, lido numa única descida (sem reler descendentes por bloco).
+
+    Cada nó guarda a faixa dos fragmentos de texto da sua subtree; o texto de um bloco é a junção
+    dessa faixa, limitada a BLOCK_TEXT_MAX_CHARS (só serve de contexto; R27, R29).
+    """
+
+    def __init__(self, root: LexborNode) -> None:
+        self._pieces: list[str] = []
+        self._cum: list[int] = [0]  # _cum[i] = caracteres (com separador) antes do fragmento i
+        self._ranges: dict[LexborNode, tuple[int, int]] = {}
+        starts: dict[LexborNode, int] = {}
+        stack: list[tuple[LexborNode, bool]] = [(root, False)]
+        while stack:
+            node, leaving = stack.pop()
+            if leaving:
+                self._ranges[node] = (starts[node], len(self._pieces))
+                continue
+            starts[node] = len(self._pieces)
+            if node.tag == "-text":
+                piece = collapse(node.text(deep=False))
+                if piece:
+                    self._pieces.append(piece)
+                    self._cum.append(self._cum[-1] + len(piece) + 1)
+                self._ranges[node] = (starts[node], len(self._pieces))
+                continue
+            stack.append((node, True))
+            stack.extend((c, False) for c in reversed(_children(node)) if not _hidden_here(c))
+
+    def text(self, node: LexborNode) -> str:
+        span = self._ranges.get(node)
+        if span is None:
+            return visible_text_of(node)[:BLOCK_TEXT_MAX_CHARS]
+        lo, hi = span
+        end = bisect.bisect_right(self._cum, self._cum[lo] + BLOCK_TEXT_MAX_CHARS, lo, hi + 1) - 1
+        joined = " ".join(self._pieces[lo : max(end, min(lo + 1, hi))])
+        return joined[:BLOCK_TEXT_MAX_CHARS]
 
 
 def visible_text(html: str) -> str:
@@ -182,7 +226,7 @@ def block_text(node: LexborNode) -> str:
     top = node
     while current is not None:
         if current.tag in BLOCK_TAGS:
-            return _visible_text_of(current)
+            return visible_text_of(current)
         top = current
         current = current.parent
-    return _visible_text_of(top)
+    return visible_text_of(top)

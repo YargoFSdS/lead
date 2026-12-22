@@ -305,3 +305,30 @@ def test_type_e_contact_type_gigantes_sao_truncados() -> None:
 
     assert itens
     assert all(len(i.hint or "") <= 80 and len(i.node_type or "") <= 80 for i in itens)
+
+
+@pytest.mark.parametrize(
+    "tipo",
+    ["https://schema.org/Person", "http://schema.org/Person", "schema:Person", "person", "PERSON"],
+)
+def test_person_por_iri_ou_prefixo_ou_caixa(tipo: str) -> None:
+    itens = read_jsonld([_bloco({"@type": tipo, "email": "fundador@empresa.example"})])
+
+    assert len(itens) == 1
+    assert itens[0].in_person is True
+
+
+@pytest.mark.parametrize("tipo", ["https://schema.org/PersonalAssistant", "Persona", "x/Person/y"])
+def test_tipo_parecido_com_person_nao_marca(tipo: str) -> None:
+    itens = read_jsonld([_bloco({"@type": tipo, "email": "fundador@empresa.example"})])
+
+    assert itens[0].in_person is False
+
+
+def test_rotulos_sem_surrogate_solto() -> None:
+    bloco = '{"@type":["Org\\ud800","X"],"contactType":"V\\udfffendas","email":"a@empresa.example"}'
+    (item,) = read_jsonld([bloco])
+
+    for campo in (item.hint, item.node_type):
+        assert campo is not None
+        campo.encode("utf-8")

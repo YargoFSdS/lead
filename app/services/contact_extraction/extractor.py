@@ -18,6 +18,7 @@ from selectolax.lexbor import LexborHTMLParser, LexborNode
 from app.core.normalize import normalize_email, normalize_phone_br, registrable_domain
 from app.domain.enums import ContactType, EvidenceSourceType, PageKind
 from app.domain.models import ExtractedContact
+from app.providers.http.html_structure import is_oversized
 from app.services.contact_extraction.emails import (
     EmailVerdict,
     clean_email,
@@ -27,6 +28,7 @@ from app.services.contact_extraction.emails import (
 from app.services.contact_extraction.evidence import ScanCache, make_excerpt, make_label
 from app.services.contact_extraction.jsonld import read_jsonld
 from app.services.contact_extraction.obfuscation import (
+    SpanIndex,
     count_unrecoverable,
     entity_encoded_emails,
     find_cf_markup,
@@ -37,8 +39,8 @@ from app.services.contact_extraction.personal import looks_personal
 from app.services.contact_extraction.phones import find_phones, parse_tel
 from app.services.contact_extraction.text import (
     BLOCK_TAGS,
+    TextIndex,
     _children,
-    block_text,
     collapse,
     parse,
     prune_hidden,
@@ -57,6 +59,8 @@ _COUNTER_KEYS = (
     "technical_emails_skipped",
     "junk_skipped",
     "contacts_truncated",
+    "extract_errors",
+    "skipped_oversized",
 )
 
 _STRENGTH = {
@@ -78,12 +82,15 @@ class SiteContact:
 class ExtractionResult:
     contacts: tuple[SiteContact, ...]
     # personal_emails_marked, personal_phones_marked, deobfuscated, obfuscated_skipped,
-    # technical_emails_skipped, junk_skipped, contacts_truncated
+    # technical_emails_skipped, junk_skipped, contacts_truncated, extract_errors (exceção engolida),
+    # skipped_oversized (página acima do teto de estrutura, R29)
     counters: Mapping[str, int]
 
 
-def _empty() -> ExtractionResult:
-    return ExtractionResult(contacts=(), counters=dict.fromkeys(_COUNTER_KEYS, 0))
+def _empty(**counted: int) -> ExtractionResult:
+    counters = dict.fromkeys(_COUNTER_KEYS, 0)
+    counters.update(counted)
+    return ExtractionResult(contacts=(), counters=counters)
 
 
 class _Skips:
@@ -110,15 +117,21 @@ def _page_url(url: str) -> str:
     return clean[:PAGE_URL_MAX_CHARS]
 
 
-def _walk(root: LexborNode) -> Iterator[tuple[int, LexborNode]]:
-    """Percurso iterativo em ordem de documento, com a posição de cada nó."""
-    stack = _children(root)[::-1]
+def _walk(root: LexborNode) -> Iterator[tuple[int, LexborNode, LexborNode]]:
+    """Percurso iterativo em ordem de documento: posição, nó e bloco mais próximo (R27).
+
+    O bloco desce junto com o percurso (sem subir ancestrais por nó): é o pai, se ele está em
+    BLOCK_TAGS, senão o bloco do pai.
+    """
+    above = _nearest_block(root)
+    stack = [(child, root if root.tag in BLOCK_TAGS else above) for child in _children(root)[::-1]]
     index = 0
     while stack:
-        node = stack.pop()
-        yield index, node
+        node, block = stack.pop()
+        yield index, node, block
         index += 1
-        stack.extend(_children(node)[::-1])
+        inner = node if node.tag in BLOCK_TAGS else block
+        stack.extend((child, inner) for child in _children(node)[::-1])
 
 
 def _nearest_block(node: LexborNode) -> LexborNode:
@@ -174,7 +187,7 @@ def _structured(tree: LexborHTMLParser, skips: _Skips, out: list[Occurrence]) ->
 def _anchors(
     index: int,
     node: LexborNode,
-    block: str,
+    block: Callable[[], str],
     skips: _Skips,
     out: list[Occurrence],
 ) -> None:
@@ -192,7 +205,7 @@ def _anchors(
                     value=value,
                     source=EvidenceSourceType.MAILTO,
                     order=base,
-                    block_text=block,
+                    block_text=block(),
                     anchor_text=anchor,
                 )
             )
@@ -204,21 +217,25 @@ def _anchors(
                 value=phone,
                 source=EvidenceSourceType.TEL,
                 order=base,
-                block_text=block,
+                block_text=block(),
                 anchor_text=anchor,
             )
         )
 
 
 def _page_text(
-    pieces: list[tuple[int, str]], block: str, skips: _Skips, out: list[Occurrence]
+    pieces: list[tuple[int, str]],
+    block: Callable[[], str],
+    skips: _Skips,
+    out: list[Occurrence],
 ) -> None:
     """Procura e-mail e telefone no texto próprio do bloco (R21 PAGE_TEXT)."""
     starts: list[int] = []
-    text = ""
+    length = 0
     for _position, piece in pieces:
-        starts.append(len(text))
-        text += piece + " "
+        starts.append(length)
+        length += len(piece) + 1
+    text = " ".join(piece for _position, piece in pieces) + " "
 
     def order_of(offset: int) -> int:
         slot = bisect.bisect_right(starts, offset) - 1
@@ -235,13 +252,15 @@ def _page_text(
                     source=EvidenceSourceType.PAGE_TEXT,
                     order=order_of(match.start),
                     deobfuscated=True,
-                    block_text=block,
+                    block_text=block(),
                     published=text[match.start : match.end],
                 )
             )
-    taken = [(m.start, m.end) for m in obfuscated]
+    taken = SpanIndex()
+    for m in obfuscated:
+        taken.add(m.start, m.end)
     for raw, start, end in find_emails(text):
-        if any(start < b and a < end for a, b in taken):
+        if taken.overlaps(start, end):
             continue
         value = skips.email(raw)
         if value is not None:
@@ -251,7 +270,7 @@ def _page_text(
                     value=value,
                     source=EvidenceSourceType.PAGE_TEXT,
                     order=order_of(start),
-                    block_text=block,
+                    block_text=block(),
                     published=raw,
                 )
             )
@@ -262,7 +281,7 @@ def _page_text(
                 value=e164,
                 source=EvidenceSourceType.PAGE_TEXT,
                 order=order_of(start),
-                block_text=block,
+                block_text=block(),
                 published=raw,
             )
         )
@@ -281,6 +300,7 @@ def _mark_entity(occ: Occurrence, entities: frozenset[str]) -> Occurrence:
 def _cloudflare(
     tree: LexborHTMLParser,
     positions: dict[LexborNode, int],
+    blocks_of: dict[LexborNode, LexborNode],
     text_of: Callable[[LexborNode], str],
     skips: _Skips,
     out: list[Occurrence],
@@ -301,7 +321,7 @@ def _cloudflare(
                 source=EvidenceSourceType.MAILTO if is_link else EvidenceSourceType.PAGE_TEXT,
                 order=positions.get(hit.node, 0) * _ORDER_STEP,
                 deobfuscated=True,
-                block_text=text_of(_nearest_block(hit.node)),
+                block_text=text_of(blocks_of.get(hit.node) or _nearest_block(hit.node)),
                 anchor_text=collapse(hit.node.text(deep=True)) if is_link else "",
             )
         )
@@ -316,27 +336,34 @@ def _occurrences(tree: LexborHTMLParser, html: str, skips: _Skips) -> list[Occur
     prune_hidden(tree)
     blocks: dict[LexborNode, list[tuple[int, str]]] = {}
     block_texts: dict[LexborNode, str] = {}
-    pending_anchors: list[tuple[int, LexborNode]] = []
+    pending_anchors: list[tuple[int, LexborNode, LexborNode]] = []
     positions: dict[LexborNode, int] = {}
-    for index, node in _walk(root):
+    blocks_of: dict[LexborNode, LexborNode] = {}
+    for index, node, block in _walk(root):
         positions[node] = index
+        blocks_of[node] = block
         if node.tag == "-text":
             piece = collapse(node.text(deep=False))
             if piece:
-                blocks.setdefault(_nearest_block(node), []).append((index, piece))
+                blocks.setdefault(block, []).append((index, piece))
         elif node.tag == "a":
-            pending_anchors.append((index, node))
+            pending_anchors.append((index, node, block))
+
+    texts = TextIndex(root)
 
     def text_of(block: LexborNode) -> str:
         if block not in block_texts:
-            block_texts[block] = block_text(block)
+            block_texts[block] = texts.text(block)
         return block_texts[block]
 
-    for index, node in pending_anchors:
-        _anchors(index, node, text_of(_nearest_block(node)), skips, out)
+    def lazy(block: LexborNode) -> Callable[[], str]:
+        return lambda: text_of(block)
+
+    for index, node, block in pending_anchors:
+        _anchors(index, node, lazy(block), skips, out)
     for block, pieces in blocks.items():
-        _page_text(pieces, text_of(block), skips, out)
-    _cloudflare(tree, positions, text_of, skips, out)
+        _page_text(pieces, lazy(block), skips, out)
+    _cloudflare(tree, positions, blocks_of, text_of, skips, out)
     skips.obfuscated += count_unrecoverable(tree)
     entities = entity_encoded_emails(html)
     return [_mark_entity(occ, entities) for occ in out]
@@ -456,7 +483,10 @@ def extract_contacts(
     captured_at: datetime,
 ) -> ExtractionResult:
     try:
+        if is_oversized(html):
+            return _empty(skipped_oversized=1)  # R29: estrutura acima do teto, antes do parse
         return _extract(html, page_url, page_kind, site_fqdn, captured_at)
     except Exception:
-        # R29: conteúdo hostil nunca levanta; o erro não é logado (poderia carregar dado da página).
-        return _empty()
+        # R29: conteúdo hostil nunca levanta; o erro não é logado (poderia carregar dado da página),
+        # mas fica contado.
+        return _empty(extract_errors=1)

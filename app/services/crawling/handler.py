@@ -149,8 +149,10 @@ class ContactsStepHandler:
             if result.status is CrawlStatus.TEMPORARY_FAILURE:
                 return result, {}, {}
             # R33: juntar -> teto -> supressão -> classificação, tudo fora de transação.
+            # R29: CPU pura sobre HTML de terceiros; fora do event loop.
             extractions = [
-                extract_contacts(
+                await asyncio.to_thread(
+                    extract_contacts,
                     p.html,
                     page_url=p.url,
                     page_kind=p.kind,
@@ -170,6 +172,10 @@ class ContactsStepHandler:
                 + sum(e.counters.get("contacts_truncated", 0) for e in extractions),
                 "obfuscated_skipped": sum(
                     e.counters.get("obfuscated_skipped", 0) for e in extractions
+                ),
+                "extract_errors": sum(e.counters.get("extract_errors", 0) for e in extractions),
+                "skipped_oversized": sum(
+                    e.counters.get("skipped_oversized", 0) for e in extractions
                 ),
             }
             counters: dict[str, int] = {}
@@ -218,6 +224,8 @@ class ContactsStepHandler:
                 "technical_discarded": extras.get("technical_discarded", 0),
                 "contacts_truncated": extras.get("contacts_truncated", 0),
                 "obfuscated_skipped": extras.get("obfuscated_skipped", 0),
+                "extract_errors": extras.get("extract_errors", 0),
+                "skipped_oversized": extras.get("skipped_oversized", 0),
                 "elapsed_ms": round(elapsed * 1000),
                 "domain_index": index,
                 "domains_eligible": total,
@@ -272,6 +280,31 @@ class ContactsStepHandler:
         contact = item.contact
         is_new = (contact.type, contact.normalized_value) not in known
         try:
+            saved = await self._try_save(session, target, item, verdict, now, is_new)
+        except ValueError as exc:  # inclui UnicodeError; só este contato é descartado (R29)
+            logger.warning(
+                "crawl.contact_discarded",
+                extra={"domain_id": str(target.domain_id), "error_type": type(exc).__name__},
+            )
+            return
+        if saved is None:
+            _add(counters, "contacts.suppressed", 1)
+            return
+        _add(counters, "contacts.found", 1)
+        _add(counters, f"contacts.department.{verdict.department.value.lower()}", 1)
+        _add(counters, "contacts.personal", int(contact.looks_personal))
+        _add(counters, "contacts.deobfuscated", int(contact.deobfuscated))
+
+    async def _try_save(
+        self,
+        session: AsyncSession,
+        target: queries.DomainTarget,
+        item: SiteContact,
+        verdict: ContactClassification,
+        now: datetime,
+        is_new: bool,
+    ) -> UUID | None:
+        try:
             if is_new:
                 async with session.begin_nested():
                     saved = await self._upsert(
@@ -282,14 +315,8 @@ class ContactsStepHandler:
             else:
                 saved = await self._upsert(session, target, item, verdict, now, with_evidence=False)
         except _Suppressed:
-            saved = None
-        if saved is None:
-            _add(counters, "contacts.suppressed", 1)
-            return
-        _add(counters, "contacts.found", 1)
-        _add(counters, f"contacts.department.{verdict.department.value.lower()}", 1)
-        _add(counters, "contacts.personal", int(contact.looks_personal))
-        _add(counters, "contacts.deobfuscated", int(contact.deobfuscated))
+            return None
+        return saved
 
     async def _upsert(
         self,

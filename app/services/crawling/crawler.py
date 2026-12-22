@@ -6,6 +6,7 @@ HTTPX: a política de robots.txt, o ritmo e o SSRF ficam no fetcher (spec 04 §1
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -145,7 +146,9 @@ class DomainCrawler:
             max_pages or self._settings.max_pages_per_domain,
             self._settings.max_pages_per_domain,
         )
-        escolhidas = select_relevant_links(
+        # R29: CPU pura sobre HTML de terceiros; fora do event loop.
+        escolhidas = await asyncio.to_thread(
+            select_relevant_links,
             home.text or "",
             base_url=home.final_url,
             site_fqdn=fqdn,

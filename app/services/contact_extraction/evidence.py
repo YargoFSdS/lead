@@ -21,7 +21,9 @@ LABEL_MAX_CHARS: Final[int] = 80
 
 _CPF_RE: Final = re.compile(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}")
 _DIGITS_RE: Final = re.compile(r"\d{7,}")
-_CONTROL_RE: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_CONTROL_RE: Final = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
+)
 _CF_PLACEHOLDER: Final = "[email protected]"
 _ARROW: Final = " → "
 
@@ -109,15 +111,12 @@ def _redact(
     chamador só usa essa vizinhança); sem valor no texto devolve ("", None).
     """
     scan = cache.scan(text) if cache is not None else _Scan(text)
+    # O valor próprio só vale onde o próprio achado delimitou: nunca por substring (R27).
     own = list(scan.own.get((occ.type, occ.value), ()))
     center: Span | None = None
-    if published:
-        pos = text.find(published)
-        if pos >= 0:
-            center = (pos, pos + len(published))
-            own.append(center)
-    if center is None and own:
-        center = min(own)
+    if own:
+        exact = [span for span in own if published and text[span[0] : span[1]] == published]
+        center = min(exact) if exact else min(own)
     lo, hi = 0, len(text)
     if windowed:
         if center is None:

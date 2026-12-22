@@ -9,8 +9,10 @@ from urllib.parse import unquote
 from app.core.normalize import normalize_email
 
 # R22: candidato em texto, aplicado ao texto sem remover caracteres invisíveis (R25).
+# As bordas recusam letra ou dígito Unicode colado (\w): nenhum recorte parcial vira endereço.
 EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9-])"
+    r"(?<![\w.%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![\w-])",
+    re.UNICODE,
 )
 
 

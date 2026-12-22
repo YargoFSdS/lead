@@ -6,13 +6,14 @@ Usa `json.loads` sobre os blocos já extraídos; nunca levanta por conteúdo.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 JSONLD_MAX_BYTES = 262_144
 JSONLD_MAX_DEPTH = 20
 JSONLD_MAX_BLOCKS = 20
-PERSON_TYPE = "Person"
+PERSON_TYPE = "person"  # comparado em minúsculas, após o último "/", "#" ou ":"
 CONTACT_KEYS = ("email", "telephone")
 SCHEME_PREFIXES = ("mailto:", "tel:")
 LABEL_MAX_CHARS = 80
@@ -77,7 +78,7 @@ def _walk(document: object) -> list[JsonLdItem] | None:
             if pending.depth > JSONLD_MAX_DEPTH:
                 return None
             type_value = node.get("@type")
-            in_person = pending.in_person or PERSON_TYPE in _type_names(type_value)
+            in_person = pending.in_person or _is_person(_type_names(type_value))
             node_type = _label(type_value)
             hint = _label(node.get("contactType")) or node_type
             entries: list[_Pending] = []
@@ -119,12 +120,24 @@ def _strip_scheme(text: str) -> str:
     return text
 
 
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_TYPE_SEPARATORS_RE = re.compile(r"[/#:]")
+
+
 def _type_names(value: object) -> list[str]:
+    """Textos de @type/contactType, sem surrogate solto (não codifica em UTF-8)."""
     if isinstance(value, str):
-        return [value.strip()]
+        return [_SURROGATE_RE.sub("\ufffd", value).strip()]
     if isinstance(value, list):
-        return [item.strip() for item in value if isinstance(item, str)]
+        return [
+            _SURROGATE_RE.sub("\ufffd", item).strip() for item in value if isinstance(item, str)
+        ]
     return []
+
+
+def _is_person(names: list[str]) -> bool:
+    """`Person`, `https://schema.org/Person` ou `schema:Person`, sem diferenciar caixa."""
+    return any(_TYPE_SEPARATORS_RE.split(name)[-1].strip().lower() == PERSON_TYPE for name in names)
 
 
 def _label(value: object) -> str | None:

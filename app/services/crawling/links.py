@@ -15,8 +15,9 @@ from selectolax.lexbor import LexborNode
 
 from app.domain.enums import PageKind
 from app.providers.http.codes import FetchCode
+from app.providers.http.html_structure import is_oversized
 from app.providers.http.url_guard import GuardedUrl, guard_url
-from app.services.contact_extraction.text import collapse, is_hidden, parse
+from app.services.contact_extraction.text import collapse, is_hidden, parse, visible_text_of
 
 # R15: comprimento máximo da URL de um link (a spec usa 300; guard_url tem o seu, de 2000).
 MAX_URL_LENGTH: Final = 300
@@ -169,33 +170,9 @@ def _has_keyword(normalized: str, kind: PageKind) -> bool:
     return any(f" {keyword} " in padded for keyword in _NORMALIZED_KEYWORDS[kind])
 
 
-def _children(node: LexborNode) -> list[LexborNode]:
-    out: list[LexborNode] = []
-    child = node.first_child
-    while child is not None:
-        out.append(child)
-        child = child.next
-    return out
-
-
-def _visible_text(node: LexborNode) -> str:
-    """Texto do elemento sem os descendentes ocultos (R26)."""
-    parts: list[str] = []
-    stack = list(reversed(_children(node)))
-    while stack:
-        child = stack.pop()
-        if is_hidden(child):
-            continue
-        if child.tag == "-text":
-            parts.append(child.text(deep=False))
-            continue
-        stack.extend(reversed(_children(child)))
-    return collapse(" ".join(parts))
-
-
 def _anchor_text(node: LexborNode) -> str:
     """Texto visível do `<a>`, ou aria-label/title quando ele é vazio (R15)."""
-    text = _visible_text(node)
+    text = visible_text_of(node)  # o `a` já passou por is_hidden; só descende (R26)
     if not text:
         attrs = node.attributes
         text = attrs.get("aria-label") or attrs.get("title") or ""
@@ -278,6 +255,8 @@ def select_relevant_links(
     kinds: Sequence[PageKind],
 ) -> tuple[SelectedLink, ...]:
     """Uma página por categoria pedida, escolhida pelos links da home (R15, R16)."""
+    if is_oversized(html):
+        return ()  # R29: estrutura acima do teto, antes do parse
     tree = parse(html)
     fqdn = site_fqdn.lower()
     site_hosts = frozenset({fqdn, f"www.{fqdn}"})

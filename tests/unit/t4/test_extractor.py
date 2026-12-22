@@ -20,6 +20,8 @@ CHAVES = {
     "technical_emails_skipped",
     "junk_skipped",
     "contacts_truncated",
+    "extract_errors",
+    "skipped_oversized",
 }
 
 
@@ -249,7 +251,12 @@ def test_excecao_no_parser_vira_resultado_vazio(monkeypatch: pytest.MonkeyPatch)
 
     assert r.contacts == ()
     assert set(r.counters) == CHAVES
-    assert all(v == 0 for v in r.counters.values())
+    assert r.counters["extract_errors"] == 1
+    assert all(v == 0 for k, v in r.counters.items() if k != "extract_errors")
+
+
+def test_pagina_sem_erro_tem_extract_errors_zero() -> None:
+    assert _run("<p>vendas@empresa.example</p>").counters["extract_errors"] == 0
 
 
 def test_html_vazio_e_lixo() -> None:
@@ -466,3 +473,16 @@ def test_ordem_legivel_vence_desofuscado_em_empate_de_forca() -> None:
     r = _run("<p>vendas [at] empresa [dot] example</p><p>Fale: vendas@empresa.example</p>")
 
     assert r.contacts[0].excerpt == "Fale: vendas@empresa.example"
+
+
+def test_surrogate_solto_no_jsonld_nao_derruba_a_extracao() -> None:
+    bloco = (
+        '<script type="application/ld+json">{"@type":"Org\\ud800","email":"vendas@empresa.example",'
+    )
+    bloco += '"contactType":"Ven\\udfffdas"}</script>'
+    r = _run("", head=bloco)
+
+    assert [c.contact.normalized_value for c in r.contacts] == ["vendas@empresa.example"]
+    for c in r.contacts:
+        for campo in (c.excerpt, c.contact.context, c.contact.structured_hint or ""):
+            campo.encode("utf-8")

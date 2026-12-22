@@ -5,6 +5,7 @@ Só reconstrói o que já está no HTML lido; nenhuma requisição. Telefone nã
 
 from __future__ import annotations
 
+import bisect
 import html as html_lib
 import re
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from typing import Final
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from app.core.normalize import normalize_email
+from app.services.contact_extraction.emails import EMAIL_RE
 from app.services.contact_extraction.text import _children, _hidden_here
 
 # R25: ZW = [\u200B\u200C\u200D\u2060\uFEFF\u00AD]
@@ -76,10 +78,7 @@ _TEXT_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...]] 
 _ENTITY_CHUNK: Final = re.compile(
     r"(?:[A-Za-z0-9._%+@-]|&#[0-9]{2,3};|&#[xX][0-9A-Fa-f]{2};|&commat;|&period;)+"
 )
-_EMAIL_CANDIDATE: Final = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
-    r"(?![A-Za-z0-9-])"
-)
+_EMAIL_CANDIDATE: Final = EMAIL_RE  # D7 procura o candidato de R22
 _ZW_RE: Final = re.compile(_ZW)
 
 
@@ -99,23 +98,36 @@ def strip_invisible(text: str) -> str:
     return _ZW_RE.sub("", text)
 
 
-def _overlaps(spans: list[tuple[int, int]], start: int, end: int) -> bool:
-    return any(start < e and s < end for s, e in spans)
+class SpanIndex:
+    """Intervalos disjuntos ordenados; `overlaps` em O(log n) (R29)."""
+
+    def __init__(self) -> None:
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+
+    def overlaps(self, start: int, end: int) -> bool:
+        i = bisect.bisect_left(self._starts, end)
+        return i > 0 and self._ends[i - 1] > start
+
+    def add(self, start: int, end: int) -> None:
+        i = bisect.bisect_left(self._starts, start)
+        self._starts.insert(i, start)
+        self._ends.insert(i, end)
 
 
 def find_obfuscated(text: str) -> list[TextMatch]:
     """D1-D4 sobre o texto como publicado; devolve o candidato reconstruído, sem filtro R22."""
-    taken: list[tuple[int, int]] = []
+    taken = SpanIndex()
     found: list[TextMatch] = []
     for code, pattern, splitter in _TEXT_PATTERNS:
         for m in pattern.finditer(text):
             start, end = m.span()
-            if _overlaps(taken, start, end):
+            if taken.overlaps(start, end):
                 continue
             labels = splitter.split(m.group("domain")) if code != "D4" else None
             domain = ".".join(labels) if labels is not None else m.group("domain")
             candidate = f"{m.group('local')}@{domain}".lower()
-            taken.append((start, end))
+            taken.add(start, end)
             found.append(TextMatch(candidate=candidate, start=start, end=end, code=code))
     found.sort(key=lambda x: x.start)
     return found
