@@ -289,3 +289,22 @@ def test_rotulo_d1_ate_o_texto_publicado() -> None:
     occ = _email(f"Comercial: {publicado} fim", published=publicado, deobfuscated=True)
 
     assert make_label(occ) == "Comercial:"
+
+
+def test_structured_data_redige_e_mail_e_telefone_vizinhos_no_tipo_e_no_hint() -> None:
+    occ = Occurrence(
+        type=ContactType.EMAIL,
+        value="vendas@empresa.example",
+        source=EvidenceSourceType.STRUCTURED_DATA,
+        order=0,
+        structured_type="Organization",
+        structured_hint="fale com ana@outra.example ou 11 98765-4321 cpf 123.456.789-00",
+    )
+
+    trecho = make_excerpt(occ)
+
+    assert "ana@outra.example" not in trecho
+    assert "98765" not in trecho
+    assert "123.456.789" not in trecho
+    assert REDACTED in trecho
+    assert trecho.endswith(": vendas@empresa.example")

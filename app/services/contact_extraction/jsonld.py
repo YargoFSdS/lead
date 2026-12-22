@@ -15,6 +15,7 @@ JSONLD_MAX_BLOCKS = 20
 PERSON_TYPE = "Person"
 CONTACT_KEYS = ("email", "telephone")
 SCHEME_PREFIXES = ("mailto:", "tel:")
+LABEL_MAX_CHARS = 80
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,4 +130,4 @@ def _type_names(value: object) -> list[str]:
 def _label(value: object) -> str | None:
     """Rótulo de `@type` ou `contactType`: texto, ou lista de textos unidos por ", "."""
     names = [name for name in _type_names(value) if name]
-    return ", ".join(names) or None
+    return ", ".join(names)[:LABEL_MAX_CHARS] or None

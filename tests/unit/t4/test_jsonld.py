@@ -294,3 +294,14 @@ def test_invalid_block_does_not_stop_next_block() -> None:
 
 def test_no_blocks_returns_empty() -> None:
     assert read_jsonld([]) == []
+
+
+def test_type_e_contact_type_gigantes_sao_truncados() -> None:
+    bloco = _bloco(
+        {"@type": "T" * 100_000, "contactType": "C" * 100_000, "email": "a@empresa.example"}
+    )
+
+    itens = read_jsonld([bloco])
+
+    assert itens
+    assert all(len(i.hint or "") <= 80 and len(i.node_type or "") <= 80 for i in itens)

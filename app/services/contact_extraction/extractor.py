@@ -24,7 +24,7 @@ from app.services.contact_extraction.emails import (
     find_emails,
     parse_mailto,
 )
-from app.services.contact_extraction.evidence import make_excerpt, make_label
+from app.services.contact_extraction.evidence import ScanCache, make_excerpt, make_label
 from app.services.contact_extraction.jsonld import read_jsonld
 from app.services.contact_extraction.obfuscation import (
     count_unrecoverable,
@@ -378,6 +378,7 @@ def _build(
     page_kind: PageKind,
     domain: str | None,
     captured_at: datetime,
+    cache: ScanCache,
 ) -> SiteContact:
     occ = merged.winner
     contact = ExtractedContact(
@@ -386,13 +387,13 @@ def _build(
         page_url=page_url,
         page_kind=page_kind,
         source_type=occ.source,
-        context=make_label(occ),
+        context=make_label(occ, cache),
         structured_hint=occ.structured_hint,
         site_registrable_domain=domain,
         looks_personal=merged.personal,
         deobfuscated=merged.all_deobfuscated,
     )
-    return SiteContact(contact=contact, captured_at=captured_at, excerpt=make_excerpt(occ))
+    return SiteContact(contact=contact, captured_at=captured_at, excerpt=make_excerpt(occ, cache))
 
 
 def _extract(
@@ -415,8 +416,16 @@ def _extract(
         kept.append(item)
     url = _page_url(page_url)
     domain = registrable_domain(site_fqdn)
+    cache = ScanCache()
     contacts = tuple(
-        _build(m, page_url=url, page_kind=page_kind, domain=domain, captured_at=captured_at)
+        _build(
+            m,
+            page_url=url,
+            page_kind=page_kind,
+            domain=domain,
+            captured_at=captured_at,
+            cache=cache,
+        )
         for m in kept
     )
     counters = dict.fromkeys(_COUNTER_KEYS, 0)

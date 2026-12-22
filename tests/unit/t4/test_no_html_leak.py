@@ -92,6 +92,19 @@ def test_nenhum_campo_do_resultado_tem_marcador_de_tag_nem_passa_de_320() -> Non
             assert "</" not in texto
 
 
+def test_campos_string_do_contato_ficam_em_320_mesmo_com_json_ld_gigante() -> None:
+    bloco = json.dumps(
+        {"@type": "T" * 100_000, "contactType": "C" * 100_000, "email": "vendas@empresa.example"}
+    )
+    resultado = _extrai(f'<script type="application/ld+json">{bloco}</script>')
+
+    assert resultado.contacts
+    for item in resultado.contacts:
+        for campo in (item.contact, item):
+            for texto in _textos(campo):
+                assert len(texto) <= 320
+
+
 def test_decode_body_de_bytes_invalidos_equivale_a_utf8_replace() -> None:
     dados = (FIXTURES / "malicioso" / "bytes_invalidos.html").read_bytes()
 
