@@ -1,6 +1,6 @@
 """Resolvedor DNS real sobre dnspython (spec 06 §5.1, R1 a R6). T6-02: endereços do host.
 
-As consultas e a classificação chegam nas tarefas T6-02 (endereços) e T6-03 (MX).
+Endereços (T6-02) e MX com fallback implícito e Null MX (T6-03).
 """
 
 from __future__ import annotations
@@ -11,10 +11,11 @@ from typing import Any, Literal
 
 import dns.asyncresolver
 import dns.exception
+import dns.name
 import dns.resolver
 
-from app.domain.enums import DnsStatus
-from app.domain.models import HostResolution, MxResolution
+from app.domain.enums import DnsStatus, MxStatus
+from app.domain.models import HostResolution, MxHost, MxResolution
 
 _LABEL = re.compile(r"[a-z0-9-]{1,63}")
 _MAX_NAME = 253
@@ -80,6 +81,9 @@ class DnspythonResolver:
         name = normalize_dns_name(fqdn)
         if name is None:
             return HostResolution(fqdn=fqdn.strip(), status=DnsStatus.NXDOMAIN)
+        return await self._resolve_addresses(name)
+
+    async def _resolve_addresses(self, name: str) -> HostResolution:
         outcomes = [await self._query(name, "A"), await self._query(name, "AAAA")]
         addresses: list[str] = []
         for kind, rdatas in outcomes:
@@ -100,4 +104,37 @@ class DnspythonResolver:
         return HostResolution(fqdn=name, status=status)
 
     async def resolve_mx(self, fqdn: str) -> MxResolution:
-        raise NotImplementedError("T6: DnspythonResolver.resolve_mx")
+        name = normalize_dns_name(fqdn)
+        if name is None:
+            return MxResolution(fqdn=fqdn.strip(), status=MxStatus.NO_MX)
+        kind, rdatas = await self._query(name, "MX")
+        if kind == "nxdomain":
+            return MxResolution(fqdn=name, status=MxStatus.NO_MX)
+        if kind == "temporary":
+            return MxResolution(fqdn=name, status=MxStatus.TEMPORARY_ERROR)
+        if kind == "records":
+            null_mx = False
+            hosts: set[tuple[int, str]] = set()
+            for rdata in rdatas:
+                if rdata.exchange == dns.name.root:
+                    null_mx = True
+                else:
+                    hosts.add(
+                        (int(rdata.preference), rdata.exchange.to_text(omit_final_dot=True).lower())
+                    )
+            if hosts:
+                ordered = tuple(MxHost(priority=p, exchange=e) for p, e in sorted(hosts))
+                return MxResolution(fqdn=name, status=MxStatus.HAS_MX, hosts=ordered)
+            if null_mx:
+                return MxResolution(fqdn=name, status=MxStatus.NULL_MX)
+        # R3: sem MX útil, o próprio nome vale como MX implícito se tiver endereço.
+        host = await self._resolve_addresses(name)
+        if host.status is DnsStatus.RESOLVES:
+            return MxResolution(
+                fqdn=name,
+                status=MxStatus.IMPLICIT_MX,
+                hosts=(MxHost(priority=0, exchange=name),),
+            )
+        if host.status is DnsStatus.TEMPORARY_ERROR:
+            return MxResolution(fqdn=name, status=MxStatus.TEMPORARY_ERROR)
+        return MxResolution(fqdn=name, status=MxStatus.NO_MX)

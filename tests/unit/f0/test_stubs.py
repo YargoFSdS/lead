@@ -160,7 +160,6 @@ def test_handler_registry_tem_etapa_registry() -> None:
 
 P_FABRICAS = [
     ("app.providers.http.factory", "build_page_fetcher", FakePageFetcher),
-    ("app.providers.dns.factory", "build_dns_resolver", FakeDnsResolver),
     ("app.services.classification.classifier", "build_contact_classifier", FakeContactClassifier),
     (
         "app.services.compliance.suppression",
