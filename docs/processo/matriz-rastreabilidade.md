@@ -18,7 +18,7 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
 | AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | especificado |
 | AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | parcial: importação provada na T1; exportação pendente T8 |
-| AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | especificado |
+| AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | parcial: departamento provado pela T5 (2026-12-22); exibição pendente T8 |
 | AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature` | especificado |
 | AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | especificado |
 | AC14 | Precisão de domínio ≥ 95% na amostra rotulada | `@AC14` | T3 `avaliacao.feature` | especificado |
@@ -47,6 +47,17 @@ Entrega em `docs/entregas/t1.md` (rascunho). `make lint type test`: 1577 passam,
 | `importacao_radarlead.feature` | 18 | 17 | 1 vermelho (`@R16`, T1-20) |
 | `decisoes_revisao.feature` | 12 | 11 | 1 pendente (`@pendente`, T8) |
 | `privacidade_importacao.feature` | 8 | 8 | verde |
+
+## Estado da T5 (2026-12-22)
+
+Entrega em `docs/entregas/t5.md`. `make lint type`: verdes. `tests/unit` + `tests/acceptance` com banco: 4366 passam, 1 pulado. Cobertura da trilha: 100% de linhas em `app/services/classification` e `app/services/scoring`; 100% de ramos em `score.py`.
+
+| Arquivo | Cenários | Verdes | Estado |
+|---|---|---|---|
+| `classificacao_contatos.feature` | 8 (107 casos) | 8 | verde |
+| `score_contato.feature` | 9 (68 casos) | 9 | verde |
+
+Regras R1 a R21: 21 de 21 citadas em testes da trilha. AC11 parcial: departamento provado pela T5; a exibição (origem, departamento, status e data) fica com a T8.
 
 ## Inventário de cenários por trilha
 
