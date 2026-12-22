@@ -320,7 +320,7 @@ def dado_dominio_herdado_para_empresa(
 def dado_contato_de_site_sem_evidencia(
     t8: T8State, run: Any, clock: Any, settings: Any, valor: str, fqdn: str
 ) -> None:
-    t8.last_contact, t8.last_evidence_id = site_contact(
+    _, t8.last_evidence_id = site_contact(
         run,
         t8.session_factory,
         now=clock.now(),
@@ -329,6 +329,7 @@ def dado_contato_de_site_sem_evidencia(
         pepper=t8_pepper(t8, settings),
         with_evidence=False,
     )
+    t8.last_contact = valor
 
 
 @given(
@@ -341,9 +342,10 @@ def dado_contato_de_site_com_verificacao(
     t8: T8State, run: Any, clock: Any, settings: Any, valor: str, fqdn: str, status: str
 ) -> None:
     pepper = t8_pepper(t8, settings)
-    t8.last_contact, t8.last_evidence_id = site_contact(
+    _, t8.last_evidence_id = site_contact(
         run, t8.session_factory, now=clock.now(), valor=valor, fqdn=fqdn, pepper=pepper
     )
+    t8.last_contact = valor
     contact_check(
         run, t8.session_factory, now=clock.now(), valor=valor, status=status, pepper=pepper
     )
@@ -366,9 +368,10 @@ def dado_contato_de_site_com_verificacao_e_linha(
     linha: str,
 ) -> None:
     pepper = t8_pepper(t8, settings)
-    t8.last_contact, t8.last_evidence_id = site_contact(
+    _, t8.last_evidence_id = site_contact(
         run, t8.session_factory, now=clock.now(), valor=valor, fqdn=fqdn, pepper=pepper
     )
+    t8.last_contact = valor
     contact_check(
         run,
         t8.session_factory,
@@ -396,7 +399,7 @@ def dado_contato_de_site_com_departamento(
     departamento: str,
     confianca: str,
 ) -> None:
-    t8.last_contact, t8.last_evidence_id = site_contact(
+    _, t8.last_evidence_id = site_contact(
         run,
         t8.session_factory,
         now=clock.now(),
@@ -406,6 +409,7 @@ def dado_contato_de_site_com_departamento(
         department=Department(departamento),
         confidence=float(confianca),
     )
+    t8.last_contact = valor
 
 
 @given(

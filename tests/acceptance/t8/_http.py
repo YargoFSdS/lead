@@ -39,14 +39,24 @@ def call(
     """Chama a aplicação em processo (ASGI, sem socket).
 
     `key`: `None` = sem cabeçalho `X-API-Key`; `""` = cabeçalho vazio; outro valor = a chave.
-    Exceção que escapa da aplicação sai para quem chama (o step decide o que fazer com ela).
+    Exceção da aplicação vira a resposta 500 (`raise_app_exceptions=False`), como no servidor
+    real; só `NotImplementedError` (stub de outra tarefa) sai para quem chama.
     """
     cabecalhos = dict(headers or {})
     if key is not None:
         cabecalhos[CABECALHO_CHAVE] = key
 
+    escapou: list[BaseException] = []
+
+    async def _observada(scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await app(scope, receive, send)
+        except BaseException as exc:
+            escapou.append(exc)
+            raise
+
     async def _envia() -> httpx.Response:
-        transporte = httpx.ASGITransport(app=app)
+        transporte = httpx.ASGITransport(app=_observada, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transporte, base_url=BASE_URL) as cliente:
             return await cliente.request(
                 method,
@@ -59,6 +69,9 @@ def call(
             )
 
     resposta: httpx.Response = run(_envia())
+    for exc in escapou:
+        if isinstance(exc, NotImplementedError):
+            raise exc
     return resposta
 
 
