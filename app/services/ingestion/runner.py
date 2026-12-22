@@ -2,6 +2,7 @@
 
 T1-15: registro da importação, idempotência (R13) e defeito de cabeçalho (R15).
 T1-16: laço de lotes (R14), empresas, conclusão, log e defeito no meio do arquivo (R15).
+T1-17: contatos, supressão e vínculos (R7 a R10).
 Nunca se loga valor de célula; o log do defeito leva só o código (via `exc_info`).
 """
 
@@ -17,14 +18,21 @@ from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.normalize import is_free_email_domain
 from app.domain.deps import Deps
-from app.domain.enums import ImportKind, ImportStatus
+from app.domain.enums import ContactType, ImportKind, ImportStatus
 from app.domain.models import ImportSummary
 from app.repositories.companies import bulk_upsert_companies
+from app.repositories.company_domains import propose_link
+from app.repositories.contacts import upsert_contact
+from app.repositories.domains import get_or_create_domain
 from app.repositories.imports import create_import, finish_import, get_import, reopen_import
-from app.repositories.types import CompanyUpsert
-from app.services.ingestion.companies import BatchPlan, plan_batch
+from app.repositories.models import CompanyRow
+from app.repositories.types import CompanyUpsert, ContactUpsert, LinkProposal
+from app.services.ingestion.companies import BatchPlan, drop_suppressed, plan_batch
 from app.services.ingestion.errors import ImportFileError
 from app.services.ingestion.reader import CsvSource, iter_batches, open_companies_csv
 from app.services.ingestion.report import ImportReport, file_error
@@ -116,6 +124,7 @@ def _absorb(report: ImportReport, plan: BatchPlan) -> None:
     for code, n in plan.warnings.items():
         report.warn(code, n)
     report.count("import.cpf_removed", plan.cpf_removed)
+    report.count("import.contacts_suppressed", plan.contacts_suppressed)
 
 
 async def _store_batch(deps: Deps, import_id: UUID, plan: BatchPlan, report: ImportReport) -> None:
@@ -135,8 +144,53 @@ async def _store_batch(deps: Deps, import_id: UUID, plan: BatchPlan, report: Imp
     ]
     async with deps.session_factory() as session, session.begin():
         result = await bulk_upsert_companies(session, rows, now=deps.clock.now())
+        await _store_contacts(deps, session, plan, report)
     report.count("import.companies_created", result.created)
     report.count("import.companies_updated", result.updated)
+
+
+async def _store_contacts(
+    deps: Deps, session: AsyncSession, plan: BatchPlan, report: ImportReport
+) -> None:
+    """R8 a R10: contatos e vínculos do lote, na mesma transação das empresas."""
+    if not plan.contacts and not plan.links:
+        return
+    cnpjs = {c.cnpj for c in plan.contacts} | {link.cnpj for link in plan.links}
+    found = await session.execute(
+        select(CompanyRow.cnpj, CompanyRow.id).where(CompanyRow.cnpj.in_(cnpjs))
+    )
+    ids = {row[0]: row[1] for row in found}
+    now = deps.clock.now()
+    refused: set[tuple[str, ContactType, str]] = set()
+    for contact in plan.contacts:
+        saved = await upsert_contact(
+            session,
+            ContactUpsert(
+                type=contact.type,
+                normalized_value=contact.value,
+                origin=contact.origin,
+                company_id=ids[contact.cnpj],
+            ),
+            pepper=deps.settings.pepper,
+            now=now,
+        )
+        if saved is None:
+            refused.add((contact.cnpj, contact.type, contact.value))
+            report.count("import.contacts_suppressed")
+        else:
+            report.count("import.contacts_created")
+    for link in plan.links:
+        if link.from_contact is not None and (link.cnpj, *link.from_contact) in refused:
+            continue
+        domain = await get_or_create_domain(session, link.fqdn)
+        await propose_link(
+            session,
+            LinkProposal(
+                company_id=ids[link.cnpj], domain_id=domain.id, kind=link.kind, source=link.source
+            ),
+            now=now,
+        )
+        report.count("import.domain_links_proposed")
 
 
 async def _process(
@@ -154,6 +208,11 @@ async def _process(
         while (batch := await asyncio.to_thread(next, batches, None)) is not None:
             batch_no += 1
             plan = plan_batch(batch, seen_cnpjs=seen, is_free_domain=is_free_domain)
+            if plan.contacts:
+                suppressed = await deps.suppression.filter_suppressed(
+                    [(c.type, c.value) for c in plan.contacts]
+                )
+                plan = drop_suppressed(plan, suppressed)
             _absorb(report, plan)
             await _store_batch(deps, import_id, plan, report)
             report.count(_ACCEPTED, len(plan.companies))

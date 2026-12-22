@@ -16,9 +16,22 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.deps import Deps
-from app.domain.enums import ImportKind, ImportStatus
+from app.domain.enums import (
+    ContactOrigin,
+    ContactType,
+    DecidedBy,
+    DomainLinkKind,
+    DomainLinkStatus,
+    DomainSource,
+    ImportKind,
+    ImportStatus,
+    SuppressionReason,
+)
 from app.domain.models import ImportSummary
-from app.repositories.models import CompanyRow, ImportRow
+from app.repositories.company_domains import decide_link
+from app.repositories.models import CompanyDomainRow, CompanyRow, ContactRow, ImportRow
+from app.repositories.suppression import add_suppression
+from app.repositories.types import LinkDecision
 from app.services.ingestion import errors, runner
 from app.services.ingestion.errors import ImportFileError
 from app.services.ingestion.runner import run_companies_import
@@ -322,3 +335,233 @@ def test_defeito_no_meio_do_arquivo_grava_failed_com_contagens_parciais(
     assert (linha.row_count, linha.accepted_count, linha.rejected_count) == (2, 1, 1)
     assert linha.rejected_report == [{"line": 0, "reason": errors.IMPORT_CSV_PARSE_ERROR}]
     assert list(tmpdir_vazio.iterdir()) == []
+
+
+# ---- T1-17: contatos, supressão e vínculos (R7 a R10, R12) ----
+
+EMAIL = "contato@empresa-ficticia.example"
+FONE = "(11) 99999-0001"
+FONE_E164 = "+5511999990001"
+LISTA_CONTATOS = (
+    f"cnpj;razao_social;email;telefone\n{CNPJ_A};Empresa Ficticia Alfa;{EMAIL};{FONE}\n"
+)
+
+
+class _Contador:
+    """Envolve o verificador de supressão e guarda cada lista recebida."""
+
+    def __init__(self, inner: Any, erro: Exception | None = None) -> None:
+        self.inner = inner
+        self.erro = erro
+        self.chamadas: list[list[tuple[Any, str]]] = []
+
+    async def is_suppressed(self, contact_type: Any, normalized_value: str) -> bool:
+        return cast(bool, await self.inner.is_suppressed(contact_type, normalized_value))
+
+    async def filter_suppressed(self, items: Any) -> set[tuple[Any, str]]:
+        self.chamadas.append(list(items))
+        if self.erro is not None:
+            raise self.erro
+        return cast(set[tuple[Any, str]], await self.inner.filter_suppressed(items))
+
+
+def _com_verificador(deps: Deps, verificador: Any) -> Deps:
+    from dataclasses import replace
+
+    return replace(deps, suppression=verificador)
+
+
+def _contatos(run: Callable[..., Any], session: AsyncSession) -> list[ContactRow]:
+    async def q() -> list[ContactRow]:
+        rows = await session.execute(select(ContactRow).execution_options(populate_existing=True))
+        return list(rows.scalars())
+
+    return run(q())
+
+
+def _vinculos(run: Callable[..., Any], session: AsyncSession) -> list[CompanyDomainRow]:
+    async def q() -> list[CompanyDomainRow]:
+        rows = await session.execute(
+            select(CompanyDomainRow).execution_options(populate_existing=True)
+        )
+        return list(rows.scalars())
+
+    return run(q())
+
+
+def _empresas(run: Callable[..., Any], session: AsyncSession) -> list[CompanyRow]:
+    async def q() -> list[CompanyRow]:
+        rows = await session.execute(select(CompanyRow).execution_options(populate_existing=True))
+        return list(rows.scalars())
+
+    return run(q())
+
+
+def test_filter_suppressed_uma_vez_por_lote_com_todos_os_pares(
+    run: Callable[..., Any],
+    deps: Deps,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    fakes: Any,
+) -> None:
+    contador = _Contador(fakes.suppression)
+    arq = tmp_path / "c.csv"
+    arq.write_text(LISTA_CONTATOS)
+    _importar_resumo(run, _com_verificador(deps, contador), arq, "c.csv")
+    assert len(contador.chamadas) == 1
+    assert set(contador.chamadas[0]) == {(ContactType.EMAIL, EMAIL), (ContactType.PHONE, FONE_E164)}
+
+
+def test_lote_sem_contato_nao_chama_o_verificador(
+    run: Callable[..., Any],
+    deps: Deps,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    fakes: Any,
+) -> None:
+    contador = _Contador(fakes.suppression)
+    arq = tmp_path / "ok.csv"
+    arq.write_bytes(GOOD)
+    _importar_resumo(run, _com_verificador(deps, contador), arq)
+    assert contador.chamadas == []
+
+
+def test_erro_do_verificador_propaga_e_nada_do_lote_e_gravado(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    fakes: Any,
+) -> None:
+    contador = _Contador(fakes.suppression, erro=RuntimeError("fora do ar"))
+    arq = tmp_path / "c.csv"
+    arq.write_text(LISTA_CONTATOS)
+    with pytest.raises(RuntimeError):
+        _importar_resumo(run, _com_verificador(deps, contador), arq, "c.csv")
+    assert _empresas(run, db_session) == []
+    assert _contatos(run, db_session) == []
+    (linha,) = _linhas(run, db_session)
+    assert linha.status == ImportStatus.PROCESSING
+
+
+def test_contato_e_vinculo_gravados_e_contados(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    log_lines: list[str],
+) -> None:
+    arq = tmp_path / "c.csv"
+    arq.write_text(LISTA_CONTATOS)
+    _importar_resumo(run, deps, arq, "c.csv")
+    contatos = _contatos(run, db_session)
+    assert {(c.type, c.normalized_value, c.origin) for c in contatos} == {
+        (ContactType.EMAIL, EMAIL, ContactOrigin.IMPORT),
+        (ContactType.PHONE, FONE_E164, ContactOrigin.IMPORT),
+    }
+    (vinculo,) = _vinculos(run, db_session)
+    assert vinculo.kind == DomainLinkKind.EMAIL
+    assert vinculo.source == DomainSource.IMPORT_EMAIL
+    assert vinculo.status == DomainLinkStatus.CANDIDATE
+    c = _completed(log_lines)["counters"]
+    assert c["import.contacts_created"] == 2
+    assert c["import.domain_links_proposed"] == 1
+    assert "import.contacts_suppressed" not in c
+    for texto in log_lines:
+        for proibido in (EMAIL, FONE, FONE_E164, "empresa-ficticia.example"):
+            assert proibido not in texto
+
+
+def test_supressao_registrada_sem_avisar_o_verificador_barra_no_upsert(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    log_lines: list[str],
+    clock: Any,
+) -> None:
+    async def suprimir() -> None:
+        await add_suppression(
+            db_session,
+            contact_type=ContactType.EMAIL,
+            normalized_value=EMAIL,
+            reason=SuppressionReason.OPPOSITION,
+            pepper=deps.settings.pepper,
+            now=clock.now(),
+        )
+
+    run(suprimir())
+    arq = tmp_path / "c.csv"
+    arq.write_text(LISTA_CONTATOS)
+    _importar_resumo(run, deps, arq, "c.csv")
+    assert [c.type for c in _contatos(run, db_session)] == [ContactType.PHONE]
+    assert _vinculos(run, db_session) == []
+    assert len(_empresas(run, db_session)) == 1
+    c = _completed(log_lines)["counters"]
+    assert c["import.contacts_suppressed"] == 1
+    assert c["import.contacts_created"] == 1
+    assert "import.domain_links_proposed" not in c
+
+
+def test_vinculo_confirmado_continua_confirmado_ao_reimportar(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    clock: Any,
+) -> None:
+    arq = tmp_path / "c.csv"
+    arq.write_text(LISTA_CONTATOS)
+    _importar_resumo(run, deps, arq, "c.csv")
+    (vinculo,) = _vinculos(run, db_session)
+
+    async def confirmar() -> None:
+        await decide_link(
+            db_session,
+            LinkDecision(
+                company_id=vinculo.company_id,
+                domain_id=vinculo.domain_id,
+                kind=DomainLinkKind.EMAIL,
+                source=DomainSource.IMPORT_EMAIL,
+                status=DomainLinkStatus.CONFIRMED,
+                decided_by=DecidedBy.RULE,
+            ),
+            now=clock.now(),
+        )
+
+    run(confirmar())
+    outro = tmp_path / "c2.csv"
+    outro.write_text(
+        f"telefone;email;razao_social;cnpj\n{FONE};{EMAIL};Empresa Ficticia Alfa;{CNPJ_A}\n"
+    )
+    _importar_resumo(run, deps, outro, "c2.csv")
+    (depois,) = _vinculos(run, db_session)
+    assert depois.status == DomainLinkStatus.CONFIRMED
+
+
+def test_reimportar_contato_mantem_uma_linha_e_avanca_last_seen(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+    clock: Any,
+) -> None:
+    arq = tmp_path / "c.csv"
+    arq.write_text(LISTA_CONTATOS)
+    _importar_resumo(run, deps, arq, "c.csv")
+    antes = {c.type: c.last_seen_at for c in _contatos(run, db_session)}
+    clock.advance(3600)
+    outro = tmp_path / "c2.csv"
+    outro.write_text(
+        f"telefone;email;razao_social;cnpj\n{FONE};{EMAIL};Empresa Ficticia Alfa;{CNPJ_A}\n"
+    )
+    _importar_resumo(run, deps, outro, "c2.csv")
+    depois = _contatos(run, db_session)
+    assert len(depois) == 2
+    for c in depois:
+        assert c.last_seen_at > antes[c.type]
