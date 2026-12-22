@@ -1,4 +1,4 @@
-"""Fixture `handlers` dos cenários da Fase 0 (pedido t6-002, D1).
+"""Fixture `handlers` dos cenários da Fase 0 (pedidos t6-002, D1, e t4-002).
 
 Os cenários "com stubs" da Fase 0 afirmam que toda etapa sem contato termina `DONE`.
 Quando uma trilha entrega o handler real de uma etapa, `build_handler` deixa de ser
@@ -17,7 +17,7 @@ from app.services._stub import PassThroughHandler
 from app.wiring import build_handlers
 
 # Etapas cujo handler real já foi entregue pela trilha dona.
-ETAPAS_COM_HANDLER_REAL: tuple[Step, ...] = (Step.VALIDATE_FREE, Step.VALIDATE_PAID)
+ETAPAS_COM_HANDLER_REAL: tuple[Step, ...] = (Step.CONTACTS, Step.VALIDATE_FREE, Step.VALIDATE_PAID)
 
 
 @pytest.fixture

@@ -13,3 +13,4 @@ tests/golden/
 /data/
 *.csv.gz
 data/
+!app/services/contact_extraction/data/

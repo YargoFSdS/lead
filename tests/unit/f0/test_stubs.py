@@ -121,7 +121,6 @@ def test_stub_nao_implementado_levanta_com_prefixo_da_trilha(
 PASSAGEM: list[tuple[str, Step]] = [
     ("app.services.domain_discovery.free_handler", Step.DOMAIN_FREE),
     ("app.services.domain_discovery.paid_handler", Step.DOMAIN_PAID),
-    ("app.services.crawling.handler", Step.CONTACTS),
 ]
 
 
@@ -140,22 +139,6 @@ def test_handler_registry_tem_etapa_registry() -> None:
     # O efeito ELIGIBLE é conferido com banco em F0-42/F0-43; aqui só a etapa.
     handler = _modulo("app.services.registry.handler").build_handler(_deps())
     assert handler.step is Step.REGISTRY
-
-
-P_FABRICAS = [
-    ("app.providers.http.factory", "build_page_fetcher", FakePageFetcher),
-]
-
-
-@pytest.mark.parametrize(("caminho", "nome", "tipo"), P_FABRICAS)
-def test_fabrica_de_passagem_devolve_o_fake(caminho: str, nome: str, tipo: type) -> None:
-    deps = _deps()
-    funcao = getattr(_modulo(caminho), nome)
-    if nome == "build_page_fetcher":
-        fake = funcao(deps.settings, dns=deps.dns, rate_limits=deps.rate_limits, clock=deps.clock)
-    else:
-        fake = funcao(deps.settings)
-    assert isinstance(fake, tipo)
 
 
 # (módulo, símbolo, é async, assinatura: nomes na ordem; "*" marca o início dos keyword-only)
