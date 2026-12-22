@@ -8,9 +8,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from app.core.hashing import value_hash
+from app.core.logging import get_logger
+from app.domain.deps import Deps
 from app.domain.enums import ContactType, EmailCheckStatus, MxStatus
+from app.repositories.domains import (
+    get_domain_by_fqdn,
+    get_or_create_domain,
+    set_catch_all,
+    set_dns_result,
+)
 from app.repositories.models import ContactCheckRow, ContactRow
 from app.services.email_validation.syntax import EmailSyntax, check_syntax
+
+_log = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,3 +127,44 @@ def is_paid_eligible(check: ContactCheckRow | None, now: datetime) -> bool:
     if check.status == EmailCheckStatus.TEMPORARY_ERROR:
         return stage == "provider"
     return False
+
+
+async def resolve_domain_mx(deps: Deps, ascii_domain: str, memo: dict[str, MxStatus]) -> MxStatus:
+    """R10: estado de MX do domínio, consultando o DNS no máximo uma vez por domínio.
+
+    Três passos: memo da execução; estado aproveitável no banco (transação curta); senão,
+    fora de transação, `exclusive` por domínio, releitura, consulta e gravação (transação curta).
+    `TEMPORARY_ERROR` não é gravado; entra só no memo (P7).
+    """
+    if ascii_domain in memo:
+        return memo[ascii_domain]
+    now = deps.clock.now()
+    ttl_days = deps.settings.domain_ttl_days
+    try:
+        async with deps.session_factory() as session, session.begin():
+            domain = await get_or_create_domain(session, ascii_domain)
+            if is_mx_state_usable(domain.mx_status, domain.checked_at, now, ttl_days):
+                memo[ascii_domain] = domain.mx_status
+                return domain.mx_status
+            domain_id = domain.id
+    except ValueError:  # nome recusado por normalize_fqdn: não há o que consultar
+        return MxStatus.NO_MX
+
+    async with deps.rate_limits.exclusive(f"dns:{domain_id}"):
+        async with deps.session_factory() as session:
+            reread = await get_domain_by_fqdn(session, ascii_domain)
+        if reread is not None and is_mx_state_usable(
+            reread.mx_status, reread.checked_at, now, ttl_days
+        ):
+            memo[ascii_domain] = reread.mx_status
+            return reread.mx_status
+
+        resolution = await deps.dns.resolve_mx(ascii_domain)
+        status = resolution.status
+        _log.info("t6.mx.lookup", extra={"domain": ascii_domain, "mx_status": status.value})
+        memo[ascii_domain] = status
+        if status != MxStatus.TEMPORARY_ERROR:
+            async with deps.session_factory() as session, session.begin():
+                await set_dns_result(session, domain_id, mx_status=status, now=now)
+                await set_catch_all(session, domain_id, None)
+        return status
