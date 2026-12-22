@@ -11,7 +11,6 @@ import importlib
 import inspect
 from collections.abc import Callable
 from datetime import UTC, datetime
-from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -105,12 +104,6 @@ N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] =
     ),
     ("app.providers.search.factory", "build_search_provider", "T3", lambda f, d: f(d.settings)),
     ("app.providers.llm.factory", "build_company_matcher", "T3", lambda f, d: f(d.settings)),
-    (
-        "app.worker.estimate",
-        "estimate_job",
-        "T7",
-        lambda f, d: f(d, import_id=uuid4(), max_companies=None, options=JobOptions()),
-    ),
 ]
 
 
@@ -151,7 +144,6 @@ def test_handler_registry_tem_etapa_registry() -> None:
 
 P_FABRICAS = [
     ("app.providers.http.factory", "build_page_fetcher", FakePageFetcher),
-    ("app.worker.limits", "build_rate_limits", FakeRateLimits),
 ]
 
 
@@ -161,24 +153,9 @@ def test_fabrica_de_passagem_devolve_o_fake(caminho: str, nome: str, tipo: type)
     funcao = getattr(_modulo(caminho), nome)
     if nome == "build_page_fetcher":
         fake = funcao(deps.settings, dns=deps.dns, rate_limits=deps.rate_limits, clock=deps.clock)
-    elif nome == "build_rate_limits":
-        fake = funcao(deps.settings, clock=deps.clock)
     else:
         fake = funcao(deps.settings)
     assert isinstance(fake, tipo)
-
-
-def test_build_budget_gate_recusa_toda_cobranca_com_custo() -> None:
-    deps = _deps()
-    funcao = _modulo("app.worker.budget").build_budget_gate
-    gate = funcao(
-        deps.settings,
-        session_factory=deps.session_factory,
-        tariffs=deps.tariffs,
-        clock=deps.clock,
-    )
-    assert isinstance(gate, FakeBudgetGate)
-    assert asyncio.run(gate.remaining(uuid4())) == Decimal("0")
 
 
 # (módulo, símbolo, é async, assinatura: nomes na ordem; "*" marca o início dos keyword-only)
@@ -259,17 +236,6 @@ def test_passagem_sem_deps_nao_toca_banco() -> None:
     assert handler.step is Step.REGISTRY
     resultado = asyncio.run(handler.handle(_ctx(Step.REGISTRY)))
     assert resultado.next_step is DEFAULT_NEXT[Step.REGISTRY]
-
-
-def test_run_worker_com_stop_acionado_retorna_sem_dormir() -> None:
-    from app.worker.runner import run_worker
-
-    deps = _deps()
-    stop = asyncio.Event()
-    stop.set()
-    asyncio.run(run_worker(deps, {}, stop=stop))
-    assert isinstance(deps.clock, FrozenClock)
-    assert deps.clock.slept == []
 
 
 @pytest.mark.parametrize(

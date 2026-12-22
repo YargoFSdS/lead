@@ -11,10 +11,10 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC01 | Importar e reimportar 1.000 empresas sem duplicação | `@AC01` | T1 `importacao_empresas.feature` ("importar e reimportar 1.000 empresas sem duplicação", "reimportação não apaga campos"); T1 `importacao_radarlead.feature` ("reexportar o mesmo nicho") | provado (T1, 2026-12-22) |
 | AC02 | Entradas inválidas sem derrubar o lote | `@AC02` | T1 `importacao_empresas.feature` ("entradas inválidas são relatadas sem derrubar o lote"); T1 `importacao_radarlead.feature` ("lead sem CNPJ é rejeitado sem derrubar o lote") | provado (T1, 2026-12-22) |
 | AC03 | Empresas não ativas encerradas sem chamada paga | `@AC03` | T2 `etapa_registry.feature` | especificado |
-| AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | verde (parte T8, 2026-12-22; estimativa real depende da T7) |
-| AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature`, T8 `api_jobs.feature` | verde (parte T8, 2026-12-22; custo real depende da T7) |
-| AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | especificado |
-| AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | especificado |
+| AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | provado (estimativa T7, API T8, 2026-12-22) |
+| AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature` (contadores e custo por job), T8 `api_jobs.feature` | provado (contadores e custo T7, API T8, 2026-12-22) |
+| AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | provado (T7, 2026-12-22) |
+| AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | provado (T7, 2026-12-22) |
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
 | AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | parcial: verificação por e-mail provada pela T6 (2026-12-22); crawl por domínio pendente T4 |
 | AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | provado (importação T1; exportação e supressão T8, 2026-12-22; R20 corrigida no commit 871f8fe) — ver `docs/entregas/t8.md` |
@@ -69,6 +69,10 @@ Entrega em `docs/entregas/t5.md`. `make lint type`: verdes. `tests/unit` + `test
 | `score_contato.feature` | 9 (68 casos) | 9 | verde |
 
 Regras R1 a R21: 21 de 21 citadas em testes da trilha. AC11 parcial: departamento provado pela T5; a exibição (origem, departamento, status e data) fica com a T8.
+
+## Estado da T7 (2026-12-22)
+
+Entrega em `docs/entregas/t7.md`. Os oito `.feature` de `tests/acceptance/t7/` (107 cenários) estão ativos e verdes; `tests/unit/t7` e `tests/acceptance/t7`: 444 passam; cobertura de `app/worker`: 97%. AC06 e AC07 provados; AC04 (estimativa) e AC05 (contadores e custo) provados no worker, com a parte da API pendente na T8. A T7 também cobre R1 a R26 da spec 07 (cada regra citada em ao menos um teste) e, indiretamente, a parte de execução de AC03 e AC09 (ritmo, posse e retry usados pelas etapas das outras trilhas).
 
 ## Inventário de cenários por trilha
 

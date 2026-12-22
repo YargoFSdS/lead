@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
+from collections.abc import Callable
 
 from app.core.errors import AppError
 from app.core.logging import configure_logging, get_logger
@@ -15,15 +16,36 @@ from app.worker.runner import run_worker
 logger = get_logger(__name__)
 
 
+def make_signal_handler(stop: asyncio.Event, task: asyncio.Task[None]) -> Callable[[], None]:
+    """Primeiro sinal: desligamento gracioso. Segundo: cancela `run_worker` (parada imediata)."""
+    count = 0
+
+    def on_signal() -> None:
+        nonlocal count
+        count += 1
+        if count == 1:
+            stop.set()
+        else:
+            task.cancel()
+
+    return on_signal
+
+
 async def _main() -> None:
     deps = build_deps()
     handlers = build_handlers(deps)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+    task = asyncio.create_task(run_worker(deps, handlers, stop=stop))
+    on_signal = make_signal_handler(stop, task)
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, on_signal)
     logger.info("worker.started")
-    await run_worker(deps, handlers, stop=stop)
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise  # o cancelamento é do próprio `_main`, não do segundo sinal
     logger.info("worker.stopped")
 
 
