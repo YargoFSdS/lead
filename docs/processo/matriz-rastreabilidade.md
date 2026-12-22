@@ -8,8 +8,8 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 
 | # | Critério (README §17) | Integração (F2) | Trilhas que provam | Estado |
 |---|---|---|---|---|
-| AC01 | Importar e reimportar 1.000 empresas sem duplicação | `@AC01` | T1 `importacao_empresas.feature` | especificado |
-| AC02 | Entradas inválidas sem derrubar o lote | `@AC02` | T1 `importacao_empresas.feature` | especificado |
+| AC01 | Importar e reimportar 1.000 empresas sem duplicação | `@AC01` | T1 `importacao_empresas.feature` ("importar e reimportar 1.000 empresas sem duplicação", "reimportação não apaga campos"); T1 `importacao_radarlead.feature` ("reexportar o mesmo nicho") | provado (T1, 2026-12-22) |
+| AC02 | Entradas inválidas sem derrubar o lote | `@AC02` | T1 `importacao_empresas.feature` ("entradas inválidas são relatadas sem derrubar o lote"); T1 `importacao_radarlead.feature` ("lead sem CNPJ é rejeitado sem derrubar o lote") | provado (T1, 2026-12-22) |
 | AC03 | Empresas não ativas encerradas sem chamada paga | `@AC03` | T2 `etapa_registry.feature` | especificado |
 | AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | especificado |
 | AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature`, T8 `api_jobs.feature` | especificado |
@@ -17,7 +17,7 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | especificado |
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
 | AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | especificado |
-| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature` | especificado |
+| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | parcial: importação provada na T1; exportação pendente T8 |
 | AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | especificado |
 | AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature` | especificado |
 | AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | especificado |
@@ -33,9 +33,20 @@ Entrega em `docs/entregas/f0.md`. `make lint type test`: 1074 testes verdes (rev
 | Trilha | Cenários | Estado |
 |---|---|---|
 | f0 (7 arquivos, 107 cenários) | `tests/acceptance/f0/` | verde |
-| t1 a t8, integração | `tests/acceptance/t*/`, `tests/integration/` | especificado (steps das trilhas ainda não ativos; a F0 entrega os steps compartilhados e os stubs) |
+| t2 a t8, integração | `tests/acceptance/t*/`, `tests/integration/` | especificado (steps das trilhas ainda não ativos; a F0 entrega os steps compartilhados e os stubs). T1: ver "Estado da T1" abaixo |
 
-Os AC01 a AC15 seguem "especificado": nenhum é provado antes das trilhas T1 a T8.
+AC01 e AC02 provados pela T1 (2026-12-22). AC10 com a parte de importação provada. Os demais seguem "especificado" até as trilhas T2 a T8.
+
+## Estado da T1 (2026-12-22)
+
+Entrega em `docs/entregas/t1.md` (rascunho). `make lint type test`: 1577 passam, 3 falham (`@R16`, T1-20, bloqueada pelo pedido `t1-001`), 1 pulado (`@pendente`, T8). Cenários de `tests/acceptance/t1/`: 57 de 61 verdes.
+
+| Arquivo | Cenários | Verdes | Estado |
+|---|---|---|---|
+| `importacao_empresas.feature` | 23 | 21 | 2 vermelhos (`@R16`, T1-20) |
+| `importacao_radarlead.feature` | 18 | 17 | 1 vermelho (`@R16`, T1-20) |
+| `decisoes_revisao.feature` | 12 | 11 | 1 pendente (`@pendente`, T8) |
+| `privacidade_importacao.feature` | 8 | 8 | verde |
 
 ## Inventário de cenários por trilha
 
@@ -52,6 +63,7 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | f0 | `tests/acceptance/f0/steps_compartilhados.feature` | 5 |
 | t1 | `tests/acceptance/t1/decisoes_revisao.feature` | 12 |
 | t1 | `tests/acceptance/t1/importacao_empresas.feature` | 23 |
+| t1 | `tests/acceptance/t1/importacao_radarlead.feature` | 18 |
 | t1 | `tests/acceptance/t1/privacidade_importacao.feature` | 8 |
 | t2 | `tests/acceptance/t2/carga_receita.feature` | 15 |
 | t2 | `tests/acceptance/t2/contatos_cadastro.feature` | 13 |
@@ -91,7 +103,7 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | features | `tests/integration/features/metricas_piloto.feature` | 5 |
 | features | `tests/integration/features/provedores_pagos.feature` | 6 |
 
-**Total:** 721 cenários (706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo).
+**Total:** 739 cenários (721 da tabela antes desta atualização + 18 de `importacao_radarlead.feature`, que faltava na tabela; os 721 são 706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo).
 
 ### Cenários do ADR-0007 (`repositorios.feature`, novos em 2026-12-21, aguardando aprovação do dono)
 
