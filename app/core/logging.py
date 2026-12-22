@@ -10,11 +10,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.errors import AppError
+from app.core.normalize import CPF_EXTRA as _CPF_EXTRA
+from app.core.normalize import CPF_SEP as _SEP
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _CPF_FORMATTED = re.compile(r"(?<![0-9A-Za-z])\d{3}\.\d{3}\.\d{3}-\d{2}(?![0-9A-Za-z])")
-_ELEVEN_DIGITS = re.compile(r"(?<![0-9A-Za-z])\d{11}(?![0-9A-Za-z])")
-_SEP = r"[\s./\u2013-]"
+_ELEVEN_DIGITS = re.compile(r"(?<![0-9])\d{11}(?![0-9])")
 _PHONE_PATTERNS = (
     re.compile(
         r"(?<![0-9A-Za-z-])(?:\+?55[\s.-]?)?(?:\(\d{2}\)|\d{2})[\s.-]?9?\d{4}[\s.-]?\d{4}"
@@ -35,10 +36,6 @@ _PHONE_EXTRA = (
         rf"(?:\(\d{{2}}\)|\d{{2}}){_SEP}{{0,2}}9?{_SEP}{{0,2}}\d{{4}}{_SEP}{{0,2}}\d{{4}}"
         r"(?![0-9A-Za-z./\u2013-])"
     ),
-)
-_CPF_EXTRA = re.compile(
-    rf"(?<![0-9A-Za-z./\u2013-])\d{{3}}{_SEP}?\d{{3}}{_SEP}?\d{{3}}{_SEP}?\d{{2}}"
-    r"(?![0-9A-Za-z./\u2013-])"
 )
 _EMAIL_ENCODED = re.compile(r"[A-Za-z0-9._%+\-]+%40[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE)
 
