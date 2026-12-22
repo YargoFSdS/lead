@@ -16,7 +16,7 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | especificado |
 | AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | especificado |
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
-| AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature`, T6 `verificacao_email_paga.feature` | especificado |
+| AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature` (o crawl por domínio, `@AC09`), T6 `verificacao_email_paga.feature` | crawl por domínio provado pela T4 (2026-12-22, T4-43 aberta até o merge); verificação por e-mail: T6 pendente |
 | AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | parcial: importação provada na T1; exportação pendente T8 |
 | AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | especificado |
 | AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature` | especificado |
