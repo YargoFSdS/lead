@@ -168,4 +168,4 @@ Continua valendo o desenho da seção 3. Exige ADR próprio, porque toca arquivo
 6. Demais trilhas na ordem do README §16.
 7. **Piloto pela Opção B** com um nicho já publicado: `radarlead exportar` → `import-companies` → `registry load` → job gratuito → estimativa → job pago → `POST /exports` → `externo-importar` no RadarLead. Medir: leads sem CNPJ, contatos por empresa, quantos vêm da Receita, custo da passada paga.
 8. **Opção A** depois do piloto, com ADR próprio e o Pedro acrescentando o filtro e a coluna na interface do RadarLead.
-9. **Campanhas** (ADR-0009, proposta de 2026-12-22): o Pedro autorizou mudanças no repositório do RadarLead, entregues em ramo para ele revisar. Uma campanha escolhe CNAEs e regiões, e o RadarLead entrega o CSV numa pasta que o nosso trabalhador importa sozinho.
+9. **Campanhas** (ADR-0009, aceito em 2026-12-22): o Pedro autorizou mudanças no repositório do RadarLead, entregues em ramo para ele revisar. Uma campanha escolhe CNAEs e regiões, e o RadarLead entrega o CSV numa pasta que o nosso trabalhador importa sozinho.

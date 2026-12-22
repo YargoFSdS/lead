@@ -187,9 +187,16 @@ def normalize_phone_br(raw: str) -> str | None:
 # CPF em texto (R6, spec 00, §5.1.6). Padrões normativos, aplicados nesta ordem.
 _CPF_FORMATTED = re.compile(r"(?<![0-9A-Za-z])\d{3}\.\d{3}\.\d{3}-\d{2}(?![0-9A-Za-z])")
 _CPF_MASKED = re.compile(r"\*{3}\.?\d{3}\.?\d{3}-?\*{2}")
-_CPF_ELEVEN = re.compile(r"(?<![0-9A-Za-z])\d{11}(?![0-9A-Za-z])")
+# Onze dígitos seguidos: letra colada ao número também conta (conservador, spec 01 R5).
+_CPF_ELEVEN = re.compile(r"(?<![0-9])\d{11}(?![0-9])")
+# Separadores entre os grupos 3-3-3-2; também usado por `mask_text` (logging).
+CPF_SEP = r"[\s./\u2013-]"
+CPF_EXTRA = re.compile(
+    rf"(?<![0-9A-Za-z./\u2013-])\d{{3}}{CPF_SEP}?\d{{3}}{CPF_SEP}?\d{{3}}{CPF_SEP}?\d{{2}}"
+    r"(?![0-9A-Za-z./\u2013-])"
+)
 _CPF_LABEL = re.compile(r"(?<![0-9A-Za-z])CPF[\s:.\-]*(?=\x00)", re.IGNORECASE)
-_CPF_PATTERNS = (_CPF_FORMATTED, _CPF_MASKED, _CPF_ELEVEN)
+_CPF_PATTERNS = (_CPF_FORMATTED, _CPF_MASKED, _CPF_ELEVEN, CPF_EXTRA)
 
 
 def contains_cpf(text: str) -> bool:

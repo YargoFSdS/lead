@@ -1,6 +1,7 @@
 # ADR-0009 — Campanhas no RadarLead com entrega automática para a validação
 
-> Status: **proposta** (rascunho para o dono e o Pedro) · Data: 2026-12-22
+> Status: **aceita** (dono, 2026-12-22; C1 a C5 como propostas) · Data: 2026-12-22
+> Perguntas para o Pedro seguem abertas e não bloqueiam o passo 1.
 > Base: ideia do dono (2026-12-22); leitura do RadarLead no commit `10021ab` (`motor/__main__.py`, `nichos/_modelo.py`, `nichos/barbearias.py`). Nada foi alterado no RadarLead.
 
 ## Contexto
