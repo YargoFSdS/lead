@@ -4,7 +4,9 @@
 > Alinhada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21: a exportação inclui contatos de origem `REGISTRY`, com `looks_personal` e com `deobfuscated`; colunas `origin`, `looks_personal`, `deobfuscated`; filtros `origins` e `include_personal` (R13, R14, R16, R17). Onde um texto anterior desta spec disser o contrário, vale o ADR-0005.
 > Alinhada ao ADR-0007 (vínculos: concorrência e autoridade; resolução de P1 a P9) em 2026-12-21: `reasons` de `HUMAN` com formato próprio (até 10 itens, 500 caracteres, sem controle); a T8 monta `manual_review` e `manual_note` conforme R22 e sanitiza `motivos` por item (R18, R20). Todo trecho alterado leva a marca `(ADR-0007)`.
 > Dono: T8. Lê: README §2, §4, §5, §9 (Qualidade), §10, §11 (estados de job), §14; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`.
-> Status: rascunho
+> Status: aprovada (dono, 2026-12-22) — com as decisões da auditoria docs/auditorias/2026-12-22-specs-05-07-08.md
+> Alinhada aos ADR-0006/0007/0008/0009 (2026-12-22). Onde um texto anterior desta spec disser "gravado pela T2" ou "cadastro da Receita" para contato `REGISTRY`, leia-se "gravado pela T1 na importação da lista do RadarLead" (ADR-0008). Ver "Correções do auditor e decisões (2026-12-22)" no fim.
+> Depende do pedido `docs/pedidos/f0-002-api-key-minimo.md` (P8-1, aprovado em 2026-12-22, em implementação por outro agente): tamanho mínimo de `API_KEY` em produção (R10).
 >
 > Trilha sensível (README §18, item 9): passa pelo `revisor-seguranca`, que não escreveu o código.
 > Todo nome de módulo, tipo, função, enum e código de erro compartilhado é o da spec 00 (literal). Onde a spec 00 e esta divergirem, vale a spec 00.
@@ -170,9 +172,18 @@ Base de todos os modelos:
 class ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 
-Money = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
+Money = Annotated[Decimal, Field(ge=0, le=Decimal("999999.99"), decimal_places=2)]
 # Entrada: só texto JSON ("20.00"); número JSON é recusado (validador mode="before" que exige str).
+# Teto 999999.99 (D8-3): jobs.budget_usd é Numeric(12,6), só 6 dígitos inteiros; acima do teto => 422, nunca 500.
 # Saída: texto com exatamente duas casas ("20.00"), via serializador.
+# Usado em: budget_usd (entrada e saída) e nas parcelas da estimativa (a T7 já arredonda a 2 casas).
+
+UsdAmount = Annotated[Decimal, Field(ge=0)]
+# Só saída (D8-3): valores lidos de colunas Numeric(12,6) — jobs.reserved_usd, jobs.spent_usd e as somas de provider_usage.
+# Serializador: texto, sem notação científica, com NO MÍNIMO 2 e NO MÁXIMO 6 casas: quantiza em 0.000001 e
+# remove zeros à direita enquanto sobrarem mais de 2 casas. Nunca arredonda para menos de 6 casas.
+#   Decimal("0.500000") -> "0.50"     Decimal("1.25") -> "1.25"       Decimal("0") -> "0.00"
+#   Decimal("0.003900") -> "0.0039"   Decimal("0.005") -> "0.005"     Decimal("12.345678") -> "12.345678"
 ```
 
 Datas em ISO 8601 UTC com sufixo `Z`. UUIDs em minúsculas. Enums pelo valor textual.
@@ -180,7 +191,7 @@ Datas em ISO 8601 UTC com sufixo `Z`. UUIDs em minúsculas. Enums pelo valor tex
 | # | Método e rota | Autenticação | Requisição | Sucesso | Erros (código do problema) |
 |---|---|---|---|---|---|
 | 1 | `GET /api/v1/health` | Não | — | 200 `HealthResponse`; 503 `HealthResponse` | — |
-| 2 | `POST /api/v1/imports` | Sim | `multipart/form-data`: `file`, `kind` | 201 `ImportResponse` (também no reenvio de arquivo já importado, com `already_imported=true`) | 401, 413 `API_PAYLOAD_TOO_LARGE`, 415 `API_UNSUPPORTED_MEDIA_TYPE`, 422 `API_VALIDATION_ERROR`, 422 com o código `IMPORT_*` da T1 |
+| 2 | `POST /api/v1/imports` | Sim | `multipart/form-data`: `file`, `kind` | 201 `ImportResponse` (também no reenvio de arquivo `COMPANIES` já importado, com `already_imported=true`; `REVIEW_DECISIONS` é sempre reprocessado e devolve `already_imported=false`) | 401, 413 `API_PAYLOAD_TOO_LARGE`, 415 `API_UNSUPPORTED_MEDIA_TYPE`, 422 `API_VALIDATION_ERROR`, 422 com o código `IMPORT_*` da T1 |
 | 3 | `POST /api/v1/jobs` | Sim | JSON `JobCreateRequest`; cabeçalho `Idempotency-Key` | 202 `JobAcceptedResponse` (+ `Location`); 200 `JobEstimateResponse` se `estimate_only` | 400 `API_IDEMPOTENCY_KEY_REQUIRED`, 400 `API_IDEMPOTENCY_KEY_INVALID`, 401, 404 `API_IMPORT_NOT_FOUND`, 409 `API_IMPORT_NOT_READY`, 409 `API_IDEMPOTENCY_KEY_CONFLICT`, 413, 422, 503 `API_ESTIMATE_UNAVAILABLE` |
 | 4 | `GET /api/v1/jobs/{job_id}` | Sim | — | 200 `JobStatusResponse` | 401, 404 `API_JOB_NOT_FOUND`, 422 |
 | 5 | `POST /api/v1/jobs/{job_id}/cancel` | Sim | sem corpo | 200 `JobCancelResponse` | 401, 404 `API_JOB_NOT_FOUND`, 409 `API_JOB_NOT_CANCELLABLE`, 422 |
@@ -207,12 +218,12 @@ class ImportResponse(ApiModel):
     import_id: UUID                # de ImportSummary
     kind: ImportKind               # daqui para baixo, o que não é contagem vem da linha de imports
     status: ImportStatus
-    filename: str                  # nome-base sanitizado
+    filename: str                  # imports.filename: nome-base mascarado e reduzido (R4 item 3, D8-5)
     sha256: str
     row_count: int                 # de ImportSummary
     accepted_count: int            # de ImportSummary
     rejected_count: int            # de ImportSummary
-    already_imported: bool         # de ImportSummary
+    already_imported: bool         # de ImportSummary; só pode ser true em kind=COMPANIES
     rejected_report: list[RejectedRowOut]      # no máximo 1000 itens
     rejected_report_truncated: bool
     created_at: datetime
@@ -256,8 +267,8 @@ class ProviderCost(ApiModel):
     provider: str
     operation: str
     units: int
-    estimated_cost_usd: Decimal                 # texto, sem arredondar (até 6 casas)
-    actual_cost_usd: Decimal | None
+    estimated_cost_usd: UsdAmount               # texto, sem arredondar (2 a 6 casas)
+    actual_cost_usd: UsdAmount | None
 
 class JobStatusResponse(ApiModel):
     job_id: UUID
@@ -266,8 +277,8 @@ class JobStatusResponse(ApiModel):
     options: JobOptionsIn
     max_companies: int | None
     budget_usd: Money
-    reserved_usd: Money
-    spent_usd: Money
+    reserved_usd: UsdAmount                          # D8-3: 2 a 6 casas ("0.50", "0.0039"); Money falharia ou arredondaria
+    spent_usd: UsdAmount
     progress: dict[Step, dict[JobItemStatus, int]]   # as 6 etapas, todos os status, zeros incluídos
     counters: dict[str, int]                         # jobs.counters, como está
     cost_by_provider: list[ProviderCost]             # provider_usage agrupado; ordenado por provider, operation
@@ -392,7 +403,7 @@ async def apply_review_decisions(session: AsyncSession, rows: Sequence[ReviewDec
                                  now: datetime) -> ReviewDecisionReport: ...
 ```
 
-`ReviewDecisionRow`, `ReviewRowOutcome` e `ReviewDecisionReport` são tipos da Fase 0 (`app.domain.models`, spec 00 §5.4.1); a T8 não os redefine. `ReviewDecisionRow` traz o número da linha e os textos crus de `company_domain_id`, `decisao` e `motivo_decisao` (use os nomes de campo da spec 00). `ReviewDecisionReport` traz as contagens `applied`, `unchanged`, `skipped`, `rejected` e um `ReviewRowOutcome(line, result, reason)` por linha recebida, na mesma ordem; `reason` só existe quando `result = "rejected"` e é um dos códigos `REVIEW_*` de R21. A função **não** abre transação nem confirma: usa a `session` recebida (a transação é de quem chamou, a T1). A T1 só extrai as colunas; a validação de conteúdo é da T8 (R21).
+`ReviewDecisionRow`, `ReviewRowOutcome` e `ReviewDecisionReport` são tipos da Fase 0 (`app.domain.models`, spec 00 §5.4.1); a T8 não os redefine. Campos reais de `ReviewDecisionRow` (`app/domain/models.py`): `line: int` (`ge=2`; a linha 1 é o cabeçalho), `company_domain_id: str` (texto cru, já aparado), `decision_raw: str` (texto cru da coluna `decisao`, aparado; pode ser vazio) e `note: str | None` (coluna `motivo_decisao` já **sem** o apóstrofo inicial; `None` quando vazia). A T1 corta `note` em 1.000 caracteres ao ler; a T8 recusa acima de 500 (R21). `ReviewDecisionReport` traz as contagens `applied`, `unchanged`, `skipped`, `rejected` e um `ReviewRowOutcome(line, result, reason)` por linha recebida, na mesma ordem; `reason` só existe quando `result = "rejected"` e é um dos códigos `REVIEW_*` de R21. A função **não** abre transação nem confirma: usa a `session` recebida (a transação é de quem chamou, a T1). A T1 só extrai as colunas; a validação de conteúdo é da T8 (R21).
 
 ### 5.4 Supressão
 
@@ -427,8 +438,7 @@ Quem usa o `SuppressionChecker`:
 
 | Consumidor | Momento | Efeito quando suprimido |
 |---|---|---|
-| T1 (importação) | Antes de gravar contato importado | Não grava; conta no log da importação (spec 01) |
-| T2 (cadastro da Receita) | Antes de gravar contato de origem `REGISTRY` (ADR-0005) | Não grava (spec 02) |
+| T1 (importação da lista do RadarLead) | Antes de gravar contato da lista, de origem `REGISTRY` (e-mail, telefone, telefone 2) ou `IMPORT` (WhatsApp) — ADR-0008 | Não grava; conta no log da importação (spec 01) |
 | T4 (crawl e extração) | Antes de gravar contato de site | Não grava; soma o contador `contacts.suppressed`; não guarda evidência do contato |
 | T6 (validação) | Antes da verificação paga | Não chama o provedor; não grava `contact_checks` |
 | T8 (exportação) | Por página, antes de emitir linhas | Linha omitida; conta `excluded["suppressed"]` |
@@ -447,9 +457,10 @@ Quem usa o `SuppressionChecker`:
 
 1. Se `Content-Length` existe e passa de `MAX_UPLOAD_BYTES` + 4096 (folga do envelope multipart), responder 413 sem ler o corpo.
 2. Ler o arquivo em blocos de 64 KiB contando bytes; ao passar de `MAX_UPLOAD_BYTES`, parar e responder 413. O importador não é chamado.
-3. O nome do arquivo é reduzido ao nome-base, com caracteres fora de `[A-Za-z0-9._-]` trocados por `_` e truncado em 100 caracteres. Nome vazio vira `upload.csv`.
+3. O nome do arquivo é tratado nesta ordem, **antes** de ser passado ao importador (D8-5): (a) reduzido ao nome-base (corta tudo até a última `/` ou `\`); (b) **mascarado** com `mask_text` de `app.core.logging` (padrões de e-mail, telefone e CPF; a T8 não escreve regex própria); (c) caracteres fora de `[A-Za-z0-9._-]` trocados por `_` (inclusive os `*` e `@` que a máscara deixa); (d) truncado em 100 caracteres; (e) nome vazio vira `upload.csv`. O resultado é o `filename` passado à T1, gravado em `imports.filename` e devolvido em `ImportResponse`; o nome original **nunca** é gravado nem logado. O nome de campanha do ADR-0009 (`campanha-<slug>-<UF>-<AAAAMMDD>.csv`) tem de passar **intacto** pelos cinco passos (caso de teste obrigatório, seção 8); se `mask_text` alterar esse nome, pare e abra pedido, não contorne. Limitação registrada: o caminho da CLI não passa pela T8 e só recebe o `_safe_filename` da T1 (255 caracteres, espaços aceitos, sem máscara).
 4. A T8 não interpreta o conteúdo. Conforme o `kind`, chama `services.import_companies(deps, stream=..., filename=...)` (`COMPANIES`) ou `services.import_review_decisions(deps, stream=..., filename=...)` (`REVIEW_DECISIONS`) e recebe um `ImportSummary` (`import_id`, `row_count`, `accepted_count`, `rejected_count`, `already_imported`). Os demais campos de `ImportResponse` (`kind`, `status`, `filename`, `sha256`, `rejected_report`, `created_at`) são lidos da linha de `imports` com `get_import(session, summary.import_id)`. Resposta 201.
-5. Defeito do arquivo inteiro: a T1 levanta `AppError` com código de prefixo `IMPORT_` (por exemplo `IMPORT_ENCODING_INVALID`, `IMPORT_MISSING_REQUIRED_COLUMN`, `IMPORT_TOO_MANY_ROWS`; lista na spec 01 R15). A rota devolve 422 com `code` igual a esse código, `title` "Arquivo CSV ilegível" e sem `detail`. Qualquer outro `AppError` vindo do importador segue R2 (500).
+5. Defeito do arquivo inteiro: a T1 levanta `AppError` com código de prefixo `IMPORT_` (por exemplo `IMPORT_ENCODING_INVALID`, `IMPORT_MISSING_REQUIRED_COLUMN`, `IMPORT_TOO_MANY_ROWS`; lista na spec 01 R15). A rota devolve 422 com `code` igual a esse código, `title` "Arquivo CSV ilegível" e sem `detail`. Qualquer outro `AppError` vindo do importador segue R2 (500). Com a **T1 real**, o defeito de arquivo **cria (ou mantém) uma linha em `imports` com `status = FAILED`**, confirmada em transação própria antes de a exceção subir (`app/services/ingestion/runner.py`); a T8 não a apaga nem a devolve. O passo "nenhuma linha foi criada na tabela imports" dos cenários `@R4` vale só porque eles usam o **importador fake** (que levanta sem gravar) ou porque o importador nem é chamado (413/415/422 de formulário); não escreva teste que espere isso com o importador real.
+   `already_imported=true` só existe para `kind=COMPANIES` (reenvio do mesmo arquivo, pelo SHA-256). A importação de `REVIEW_DECISIONS` sempre reabre o registro e reaplica as decisões (`reprocess=True` na T1): devolve `already_imported=false`, e a idempotência vem das linhas `unchanged` (R22).
 6. `rejected_report` leva só `line` e `reason` (os códigos gravados pela T1; `line = 0` é erro do arquivo inteiro numa importação `FAILED`); a resposta corta em 1000 itens e marca `rejected_report_truncated` (também verdadeiro quando `rejected_count` é maior que o número de itens gravados, pois `imports` guarda no máximo `REJECTED_REPORT_MAX_ENTRIES`).
 7. O arquivo bruto não é guardado: o temporário do upload é fechado e apagado ao fim da requisição, inclusive em erro.
 
@@ -457,7 +468,7 @@ O processamento do upload é síncrono (o limite de tamanho mantém a requisiç�
 
 **R5 — Criação de job.** `POST /jobs` com `estimate_only=false`:
 
-1. Valida o corpo (`JobCreateRequest`, sem campos extras, booleanos estritos, dinheiro como texto com até 2 casas).
+1. Valida o corpo (`JobCreateRequest`, sem campos extras, booleanos estritos, dinheiro como texto com até 2 casas e no máximo `"999999.99"`; `budget_usd` acima do teto → 422 `API_VALIDATION_ERROR` com `loc = ["body","budget_usd"]`, nunca erro 500 do banco — D8-3).
 2. `import_id` inexistente: 404 `API_IMPORT_NOT_FOUND`. Importação que não é `kind=COMPANIES` ou não está concluída: 409 `API_IMPORT_NOT_READY`.
 3. `budget_usd` ausente vira `JOB_DEFAULT_BUDGET_USD`. `max_companies` ausente significa o lote inteiro.
 4. Grava o job em `QUEUED` com `create_job(session, JobCreate(import_id=..., options=JobOptions(...), budget_usd=..., max_companies=..., idempotency_key=...), now=deps.clock.now())`, que devolve `(job_id, criado)` (R6), e responde **202** com `JobAcceptedResponse` e `Location: /api/v1/jobs/{job_id}`.
@@ -477,7 +488,7 @@ A rota **não** consulta a chave antes: chama `create_job` direto. Com `criado =
 
 **R7 — Estimativa.** Com `estimate_only=true`: valida como em R5 (itens 1 a 3), chama `services.estimate_job(deps, import_id=..., max_companies=..., options=JobOptions(...))` da T7 e responde **200** com `JobEstimateResponse`. Não exige nem lê `Idempotency-Key`. Não grava `jobs`, `job_items` nem `provider_usage`, e não chama provedor. Custos saem como texto com duas casas; `total` é a soma das três parcelas. `TariffNotFoundError` (`app.core.errors`) vira 503 `API_ESTIMATE_UNAVAILABLE` (configuração de tarifas incompleta), sem detalhe.
 
-**R8 — Progresso.** `GET /jobs/{id}` devolve `JobStatusResponse`. `progress` tem sempre as 6 etapas (`REGISTRY`, `DOMAIN_FREE`, `DOMAIN_PAID`, `CONTACTS`, `VALIDATE_FREE`, `VALIDATE_PAID`) e, em cada uma, todos os valores de `JobItemStatus` (zero quando não há item), inclusive `WAITING_BUDGET` (item pago sem saldo; ADR-0003, D04), a partir de `SELECT step, status, count(*) FROM job_items WHERE job_id = :id GROUP BY 1, 2`. `cost_by_provider` vem de `provider_usage` agrupado por `provider, operation`. `counters` é `jobs.counters` sem transformação. Job inexistente: 404 `API_JOB_NOT_FOUND`. São no máximo 3 consultas de leitura, sem bloqueio.
+**R8 — Progresso.** `GET /jobs/{id}` devolve `JobStatusResponse`. `progress` tem sempre as 6 etapas (`REGISTRY`, `DOMAIN_FREE`, `DOMAIN_PAID`, `CONTACTS`, `VALIDATE_FREE`, `VALIDATE_PAID`) e, em cada uma, todos os valores de `JobItemStatus` (zero quando não há item), inclusive `WAITING_BUDGET` (item pago sem saldo; ADR-0003, D04), a partir de `job_items.count_items_by_step_status(session, job_id) -> dict[tuple[Step, JobItemStatus], int]` do repositório da Fase 0 (a T8 **não** escreve SQL próprio para essa contagem; só preenche com zero os pares ausentes). `cost_by_provider` vem de `provider_usage` agrupado por `provider, operation`. `reserved_usd`, `spent_usd` e os custos de `cost_by_provider` saem como `UsdAmount` (2 a 6 casas, sem arredondar: `"0.50"`, `"0.0039"`); `budget_usd` sai com 2 casas (D8-3). `counters` é `jobs.counters` sem transformação. Job inexistente: 404 `API_JOB_NOT_FOUND`. São no máximo 3 consultas de leitura, sem bloqueio.
 
 **R9 — Cancelamento.** `POST /jobs/{id}/cancel`:
 
@@ -490,7 +501,7 @@ A rota **não** consulta a chave antes: chama `create_job` direto. Com `criado =
 
 A rota chama `services.cancel_job(deps, job_id)`; se devolver `False`, lê o job com `get_job` para escolher entre 404 (não existe), 200 (já `CANCELLED`) e 409 (encerrado de outra forma). A T8 não escreve em `jobs.status`. O 200 para job já `CANCELLED` (cancelamento idempotente) é decisão do dono (ADR-0004, V05) e é também o texto da spec 00 §5.9; 409 vale só para os demais estados terminais.
 
-**R10 — OpenAPI e segredos em produção (regra da Fase 0; a T8 só confere).** Quem desliga a documentação é `create_app` (spec 00 §5.10): com `app_env = "production"`, `docs_url` e `openapi_url` são `None`; `redoc_url` é `None` sempre. Quem recusa segredo ausente é o validador de `Settings` (spec 00 §5.1.1): em produção, `api_key` ou `suppression_pepper` vazios levantam `ConfigError` com `CONFIG_MISSING_SECRET`, sem conter valor. A T8 não tem código para isso; os dois cenários `@R10` são testes de integração da trilha contra `create_app` e `Settings`. A exigência de tamanho mínimo (32 caracteres) que esta spec tinha não existe na spec 00 e virou pedido (seção 12).
+**R10 — OpenAPI e segredos em produção (regra da Fase 0; a T8 só confere).** Quem desliga a documentação é `create_app` (spec 00 §5.10): com `app_env = "production"`, `docs_url` e `openapi_url` são `None`; `redoc_url` é `None` sempre. Quem recusa segredo ausente é o validador de `Settings` (spec 00 §5.1.1): em produção, `api_key`, `suppression_pepper` ou `crawler_user_agent` vazios levantam `ConfigError` com `CONFIG_MISSING_SECRET`, sem conter valor. **Já existe no código congelado** (`app/core/settings.py`; ADR-0006, P6): pepper com menos de 32 bytes (`MIN_PEPPER_BYTES`) ou igual ao de desenvolvimento → `CONFIG_WEAK_SECRET`; `CRAWLER_USER_AGENT` obrigatório em produção. **Falta só** o tamanho mínimo de `API_KEY` em produção: pedido `docs/pedidos/f0-002-api-key-minimo.md` (P8-1, aprovado em 2026-12-22, em implementação por outro agente): `API_KEY` com menos de 32 bytes em produção → `CONFIG_WEAK_SECRET`. A T8 não tem código para nada disso; os dois cenários `@R10` são testes de integração da trilha contra `create_app` e `Settings`. Os passos `@R10` precisam montar uma configuração de produção **válida** no que o cenário não está testando: `API_KEY` e `SUPPRESSION_PEPPER` com 32 bytes ou mais (os valores do cenário, `chave-de-teste-0123456789abcdef0123` e `pepper-de-teste-0123456789abcdef0123`, têm 35 e 36), pepper diferente do de desenvolvimento, e `CRAWLER_USER_AGENT` preenchido (por exemplo `LeadBR-teste/1.0 (+https://empresa.example/bot)`); sem isso a aplicação de produção do cenário de OpenAPI nem sobe.
 
 **R11 — Limites e cabeçalhos.** Corpo JSON acima de `MAX_JSON_BODY_BYTES` (65.536): 413 antes de interpretar. `X-Request-ID` recebido é aceito só se casar com `^[A-Za-z0-9-]{8,64}$`; senão o servidor gera um UUID4. O valor volta no cabeçalho `X-Request-ID` e em `Problem.request_id`. Toda resposta leva `Cache-Control: no-store` e `X-Content-Type-Options: nosniff`.
 
@@ -500,7 +511,7 @@ A rota chama `services.cancel_job(deps, job_id)`; se devolver `False`, lê o job
 
 **R13 — Quais contatos saem.** Uma linha por par (empresa, contato). Para cada empresa com `eligibility = ELIGIBLE` (e, se informado, do `import_id`):
 
-- contatos **da empresa** (`contacts.company_id = empresa`): origem `IMPORT` (arquivo do operador) e origem `REGISTRY` (e-mail e telefones 1 e 2 do cadastro da Receita, gravados pela T2; ADR-0005);
+- contatos **da empresa** (`contacts.company_id = empresa`), todos gravados pela T1 na importação (`app/services/ingestion/companies.py`): origem `REGISTRY` (e-mail, telefone e telefone 2 da lista do RadarLead; ADR-0008) e origem `IMPORT` (WhatsApp da lista do RadarLead, e o e-mail e o telefone do arquivo no formato próprio do README §6.1). Nenhum é gravado pela T2;
 - contatos **dos domínios** com `company_domains.status = CONFIRMED` para a empresa (`contacts.domain_id`, origem `SITE`), desde que `domains.is_shared` seja falso.
 
 As três origens saem por padrão, inclusive os contatos com `looks_personal = true` e com `deobfuscated = true` (ADR-0005). Quem restringe é o operador, com dois filtros opcionais de `ExportRequest`:
@@ -520,7 +531,7 @@ Regras complementares:
 | Empresa `INELIGIBLE` (não ativa), `NOT_IN_REGISTRY` (ausente do cadastro carregado; ADR-0003, D02) ou `PENDING` (ainda não cruzada com a Receita) | Não sai | (fora da consulta) |
 | Domínio compartilhado com vínculo `CONFIRMED` (defesa em profundidade) | Não sai | `shared_domain` |
 | Mesmo `(tipo, valor)` como contato da empresa (`IMPORT` ou `REGISTRY`) e como `SITE` para a mesma empresa | Uma linha, a de `SITE` (é a que tem evidência de página) | `duplicate` |
-| Mesmo `(tipo, valor)` no arquivo importado e no cadastro da Receita, para a mesma empresa | Não chega duplicado: `contacts` tem uma linha por `(company_id, type, normalized_value)` (índice único da spec 00 §5.6); a origem exportada é a gravada nessa linha | — |
+| Mesmo `(tipo, valor)` chegando duas vezes para a mesma empresa (por exemplo, o mesmo número como telefone e como WhatsApp na lista) | Não chega duplicado: `contacts` tem uma linha por `(company_id, type, normalized_value)` (índice único da spec 00 §5.6). No conflito, `upsert_contact` **não troca `origin`**: vale a da primeira gravação (`app/repositories/contacts.py`), e é ela que sai na coluna `origin` | — |
 | Mesmo `(tipo, valor)` em dois domínios confirmados da mesma empresa | Uma linha, a do domínio de menor `fqdn` | `duplicate` |
 | Mesmo contato de domínio para N empresas com vínculo confirmado | N linhas, uma por empresa | — |
 
@@ -528,7 +539,10 @@ Regras complementares:
 
 - Contato sem registro em `contacts`: a exportação não gera, completa nem deriva endereços (nenhum `rh@`, `ti@`, `contato@` construído; o domínio do e-mail do cadastro, sozinho, não vira endereço).
 - Contato de origem `SITE` sem `evidence_id`, ou cuja evidência não tem `source_url`: é hipótese, excluído, motivo `missing_evidence`.
-- Contatos de origem `IMPORT` e `REGISTRY` não têm evidência de página e **saem sem ela** (colunas 11 a 15 vazias): a origem deles é o arquivo do operador ou o cadastro da Receita, e é isso que a coluna `origin` diz.
+- **Evidência suprimida por causa de outro contato (D8-4).** Depois de uma supressão, a evidência que este contato compartilha com o contato suprimido pode ficar com `source_url = "about:suprimido"` e `excerpt = "[suprimido]"` (constantes `REDACTED_URL` e `REDACTED` de `app.repositories.suppression`; importe-as, não repita os literais). Isso **conta como evidência existente**: o contato **não** é hipótese, **não** é excluído por `missing_evidence`, continua na exportação e `has_evidence` continua verdadeiro (R17). Só o que foi suprimido não é emitido: `url_evidencia` (coluna 14) sai **vazia** quando `source_url == REDACTED_URL`; `evidencia_em` e as demais colunas saem normalmente. A exportação de contatos nunca emite o texto `about:suprimido` nem `[suprimido]`.
+- Contatos de origem `IMPORT` e `REGISTRY` não têm evidência de página e **saem sem ela** (colunas 11 a 15 vazias): a origem deles é a lista importada (ADR-0008), e é isso que a coluna `origin` diz.
+
+**Dependência da etapa `REGISTRY` (D8-6).** Só exporta empresa `ELIGIBLE` (R13), e quem marca `ELIGIBLE` é a etapa `REGISTRY` de um job. A T2 reduzida ainda não existe (ADR-0008, D8, aguarda resposta externa); no piloto quem marca é o stub da Fase 0 (`PassThroughHandler` de `REGISTRY`). Consequência aceita pelo dono: **nada é exportado de um lote antes de um job passar pela etapa `REGISTRY`**; a T8 não exporta empresa `PENDING` e não tem código para contornar isso.
 
 Retirado pelo ADR-0005 (não implemente): a lista de permissão de origens `{IMPORT, SITE}`, o motivo de exclusão `origin_not_allowed` e a proibição de exportar dado do cadastro da Receita. Todo valor de `ContactOrigin` (`IMPORT`, `SITE`, `REGISTRY`) é exportável. A exportação continua lendo contatos **só** da tabela `contacts`: quem transforma dado da Receita em contato é a T2, na carga; a T8 não lê `registry_records`.
 
@@ -556,7 +570,7 @@ Retirado pelo ADR-0005 (não implemente): a lista de permissão de origens `{IMP
 | 11 | `dominio` | `domains.fqdn` do contato | vazio para `IMPORT` e `REGISTRY` |
 | 12 | `vinculo_origem` | `company_domains.source` | vazio para `IMPORT` e `REGISTRY` |
 | 13 | `vinculo_herdado` | `company_domains.inherited` | `true`, `false`; vazio para `IMPORT` e `REGISTRY` |
-| 14 | `url_evidencia` | `evidence.source_url` | vazio para `IMPORT` e `REGISTRY` |
+| 14 | `url_evidencia` | `evidence.source_url` | vazio para `IMPORT` e `REGISTRY`; vazio também quando o valor é `about:suprimido` (D8-4, R14) |
 | 15 | `evidencia_em` | `evidence.captured_at` | ISO 8601 UTC; vazio para `IMPORT` e `REGISTRY` |
 | 16 | `status_validacao` | `contact_checks.status` | estado do README §6.7 ou §6.8 |
 | 17 | `tipo_linha` | `contact_checks.line_type` | só telefone; senão vazio |
@@ -577,20 +591,21 @@ Não existe coluna que afirme linha ativa, titularidade, WhatsApp, consentimento
 |---|---|
 | `contact_type` | `contacts.type` |
 | `origin` | `contacts.origin` |
-| `has_evidence` | `contacts.evidence_id` não nulo |
+| `has_evidence` | `contacts.evidence_id` não nulo (verdadeiro também quando a evidência foi redigida para `about:suprimido`; D8-4) |
 | `suppressed` | `False` (linha suprimida já saiu em R15 e não chega ao score) |
 | `identity_basis` | tabela abaixo |
 | `published_on_company_domain` | origem `SITE` **e** (telefone, **ou** e-mail cujo `registrable_domain(email_domain(valor))` é igual ao `domains.registrable_domain` do domínio dono do contato); `False` para origem `IMPORT` e para origem `REGISTRY` |
 | `check_status`, `check_expires_at` | `contact_checks.status` e `expires_at` (nulos se não há linha) |
 | `now` | `deps.clock.now()`, o mesmo valor para toda a exportação |
 | `department`, `department_confidence` | de `contacts`; confiança nula vira `0.0` |
+| `looks_personal`, `deobfuscated` | `contacts.looks_personal` e `contacts.deobfuscated`, sem transformação (os campos **existem** em `ContactScoreInput`, `app/domain/models.py`; a T8 sempre os passa) |
 
 `identity_basis` (enum `IdentityBasis`) segue a tabela da spec 00 §5.4.11, primeira linha que casar. "Vínculo" é o `company_domains` `CONFIRMED` entre a empresa da linha e o domínio dono do contato; "evidências do vínculo" são as ligadas por `company_domain_evidence`. Havendo dois vínculos `CONFIRMED` para o mesmo domínio (tipos `WEBSITE` e `EMAIL`), vale o de base mais forte (ordem dos membros do enum).
 
 | # | Condição | `identity_basis` |
 |---|---|---|
 | 1 | `contacts.origin = IMPORT` | `IMPORTED` |
-| 1b | `contacts.origin = REGISTRY` (contato da empresa, sem vínculo de domínio; ADR-0005) | `IMPORTED`, salvo se a spec 00 §5.4.11 trouxer linha própria para `REGISTRY`: aí vale a dela (seção 12, pedido 6) |
+| 1b | `contacts.origin = REGISTRY` (contato da empresa, sem vínculo de domínio; ADR-0005) | `IMPORTED` (é a linha 1a da spec 00 §5.4.11; provisório) |
 | 2 | vínculo com `decided_by = HUMAN` | `HUMAN_REVIEW` |
 | 3 | vínculo com `inherited = true`, ou evidência do vínculo de tipo `CNPJ_SAME_ROOT` e nenhuma `CNPJ_EXACT` | `CNPJ_ROOT` |
 | 4 | evidência do vínculo de tipo `CNPJ_EXACT` | `CNPJ_EXACT` |
@@ -598,7 +613,7 @@ Não existe coluna que afirme linha ativa, titularidade, WhatsApp, consentimento
 | 6 | vínculo com `decided_by = RULE` (sem evidência de CNPJ) | `TWO_SIGNALS` |
 | 7 | nenhum vínculo `CONFIRMED` (não deveria chegar aqui) | `NONE` |
 
-Quem diferencia `REGISTRY` de `IMPORT` no score é o campo `origin` do `ContactScoreInput` (o score pontua por origem, spec 05; ADR-0005), não o `identity_basis`. Se a spec 00 acrescentar a `ContactScoreInput` os campos `looks_personal` e `deobfuscated`, a T8 os preenche com os valores de `contacts`, sem transformação; se não acrescentar, a T8 não os passa.
+Quem diferencia `REGISTRY` de `IMPORT` no score é o campo `origin` do `ContactScoreInput` (o score pontua por origem, spec 05; ADR-0005), não o `identity_basis`. `ContactScoreInput` já tem `looks_personal` e `deobfuscated`: a T8 os preenche com os valores de `contacts` (tabela acima).
 
 Os tipos de evidência do vínculo entram na consulta da página (uma agregação por `company_domain_id`), não em consulta por linha. A T8 não reimplementa pesos nem ajusta o resultado. `min_score` filtra depois do cálculo (motivo `below_min_score`). O score não reverte nenhuma exclusão de R13 a R15: a ordem é elegibilidade, supressão, validade, score.
 
@@ -634,8 +649,8 @@ Exceção única: a coluna `valor` quando `tipo_contato = PHONE` e o texto casa 
 | 10 | `decidido_por` | `company_domains.decided_by` |
 | 11 | `confianca` | `company_domains.confidence` (`0.00` a `1.00` ou vazio) |
 | 12 | `motivos` | `company_domains.reasons`, unidos por `; ` (ADR-0007: cada item passa por `sanitize_cell` **antes** da junção e a célula inteira passa de novo por ela; o item `manual_note: …` é texto livre de um revisor, tratado como entrada não confiável) |
-| 13 | `urls_evidencia` | até 3 `evidence.source_url` do vínculo, mais recentes primeiro, unidas por ` \| ` |
-| 14 | `trecho_evidencia` | `excerpt` da evidência mais recente, cortado em 200 caracteres |
+| 13 | `urls_evidencia` | até 3 `evidence.source_url` do vínculo, mais recentes primeiro, unidas por ` \| `. URL igual a `about:suprimido` (`REDACTED_URL`) **não entra** na lista nem conta para o limite de 3 (D8-4) |
+| 14 | `trecho_evidencia` | `excerpt` da evidência mais recente, cortado em 200 caracteres. Trecho igual a `[suprimido]` (`REDACTED`) sai **vazio** (D8-4) |
 | 15 | `dominio_compartilhado` | `domains.is_shared` (`true`, `false`) |
 | 16 | `versao_regra` | `company_domains.rule_version` |
 | 17 | `verificado_em` | `company_domains.checked_at` |
@@ -656,7 +671,7 @@ Validação de cada linha (T8):
 | `decisao` vazia depois de aparar espaços | `skipped` | — |
 | `company_domain_id` não é UUID | `rejected` | `REVIEW_INVALID_ID` |
 | `decisao` fora de `CONFIRMAR`/`CONFIRMED` e `REJEITAR`/`REJECTED` (sem diferenciar maiúsculas, espaços aparados) | `rejected` | `REVIEW_INVALID_DECISION` |
-| `motivo_decisao` com mais de 500 caracteres | `rejected` | `REVIEW_NOTE_TOO_LONG` |
+| `motivo_decisao` (`row.note`) com mais de 500 caracteres. A T1 já entrega `note` cortado em 1.000, então o que a T8 vê tem entre 501 e 1.000 | `rejected` | `REVIEW_NOTE_TOO_LONG` |
 | Mesmo `company_domain_id` em duas linhas com decisões diferentes | todas `rejected` | `REVIEW_CONFLICTING_DECISIONS` |
 | Mesmo `company_domain_id` em duas linhas com a mesma decisão | primeira segue; demais `unchanged` | — |
 | Vínculo inexistente | `rejected` | `REVIEW_LINK_NOT_FOUND` |
@@ -668,7 +683,9 @@ Validação de cada linha (T8):
 
 O `reason` é sempre um código fixo (`error_code` com prefixo `REVIEW_`); nunca contém dados da linha. A T1 o grava como está em `imports.rejected_report`.
 
-**R22 — Efeito de uma decisão aplicada.** Na `session` recebida (transação de quem chamou), com o vínculo lido e travado por `get_link_by_id(session, id, for_update=True)`:
+**R22 — Efeito de uma decisão aplicada.** Na `session` recebida (transação de quem chamou). **Ordem de travas (D8-2):** a T8 lê o vínculo **sem trava**, com `get_link_by_id(session, id)` (`for_update=False`, o padrão), valida a linha pela tabela de R21 sobre essa leitura e só então chama `decide_link`, que trava na ordem certa — empresa → domínio → vínculo (ADR-0007, D1). A T8 **nunca** chama `get_link_by_id(..., for_update=True)`: travar o vínculo antes da empresa inverte a ordem e, com a T3 decidindo o mesmo vínculo, o Postgres abortaria por impasse a transação da revisão, que é a importação inteira (até `REVIEW_MAX_ROWS` linhas). Entre a leitura e a escrita o vínculo pode mudar; a autoridade `HUMAN` prevalece dentro de `decide_link` (nenhum outro autor tem autoridade maior), então a decisão humana é gravada mesmo assim.
+
+Ordem de processamento, para duas importações de revisão simultâneas não se travarem em ordem cruzada: (1) todas as linhas são validadas na ordem do arquivo, só com leituras; (2) as decisões que resultaram `applied` são **gravadas em ordem crescente de `(company_id, domain_id, company_domain_id)`** (comparação dos UUID como texto minúsculo), uma por vez, cada uma com seu `decide_link` seguido de `recompute_company_domain_state`; (3) o `ReviewDecisionReport` devolve um `ReviewRowOutcome` por linha recebida, **na ordem do arquivo** (a ordem de gravação não aparece para quem chama). Se `decide_link` devolver `False` para uma decisão `HUMAN` (não deveria acontecer), a linha vira `rejected` com `REVIEW_NOT_IN_REVIEW` e `recompute_company_domain_state` não é chamado para ela.
 
 - A escrita é `decide_link(session, LinkDecision(company_id=..., domain_id=..., kind=..., source=..., inherited=..., confidence=..., status=<novo>, decided_by=DecidedBy.HUMAN, rule_version="manual-v1", reasons=<motivos atuais + novos>), now=now)`, preservando `kind`, `source`, `inherited` e `confidence` do vínculo lido. Motivo acrescentado: `manual_review` (e `manual_note: <texto>` cortado em 200 caracteres, se houver).
 - (ADR-0007, P1) **Formato de `reasons` desta escrita.** `decided_by = HUMAN` é o único autor que a spec 00 (§5.7, `decide_link`, passo 1) deixa gravar texto livre: até 10 itens, cada um de 1 a 500 caracteres e sem caractere de controle (categoria `Cc`); fora disso `decide_link` levanta `ValueError` e a decisão inteira falharia. Por isso a T8 monta a lista assim, nesta ordem: (1) parte dos `reasons` atuais do vínculo lido, **sem** os itens `manual_review` e `manual_note: …` de decisões humanas anteriores (a correção da própria decisão humana substitui a nota, não a empilha); (2) acrescenta `manual_review`; (3) se `motivo_decisao` não está vazio, acrescenta `manual_note: <texto>`, onde `<texto>` é o conteúdo da célula depois de remover os caracteres de controle (a quebra de linha e a tabulação viram um espaço), aparado e cortado em 200 caracteres; texto que fica vazio depois disso não acrescenta item; (4) se a lista passou de 10 itens, descarta os **mais antigos** dos `reasons` atuais até sobrar 10 (os dois itens novos nunca saem). `DOMAIN_SHARED` não precisa ser preservado aqui: `decide_link` o reacrescenta sozinho em domínio compartilhado (spec 00 §5.7, passo 7), mas a T8 nem chega a esse caso, porque recusa `REVIEW_SHARED_DOMAIN` (R21).
@@ -690,13 +707,18 @@ O `reason` é sempre um código fixo (`error_code` com prefixo `REVIEW_`); nunca
 
 ### Supressão
 
-**R23 — Registro.** `POST /privacy/suppressions` chama `suppress_contact`, que: (1) normaliza o valor com o normalizador compartilhado do tipo (`normalize_email` para `EMAIL`; `normalize_phone_br` para `PHONE`); `None` → `InvalidContactValue`; (2) numa transação curta, chama `add_suppression(session, contact_type=..., normalized_value=..., reason=..., pepper=deps.settings.pepper, now=deps.clock.now())`. É `add_suppression` (Fase 0) que calcula `value_hash = HMAC-SHA256(pepper, valor normalizado)` e grava `(type, value_hash, reason, created_at)` em `suppression_list`. O valor em claro não é gravado em nenhuma tabela, não é logado (nem mascarado) e não volta na resposta. Valor não normalizável: 422 `API_VALIDATION_ERROR` com `loc = ["body","value"]`, sem eco. O pepper nunca é vazio (`Settings.pepper` devolve `DEV_PEPPER` fora de produção e a subida é recusada em produção sem ele), por isso não existe o caso "supressão indisponível". Não há endpoint para remover ou listar supressões.
+**R23 — Registro.** `POST /privacy/suppressions` chama `suppress_contact`, que: (1) normaliza o valor com o normalizador compartilhado do tipo (`normalize_email` para `EMAIL`; `normalize_phone_br` para `PHONE`); `None` → `InvalidContactValue`; (2) numa transação curta, chama `add_suppression(session, contact_type=..., normalized_value=..., reason=..., pepper=deps.settings.pepper, now=deps.clock.now())`. É `add_suppression` (Fase 0) que calcula `value_hash = HMAC-SHA256(pepper, valor normalizado)` e grava `(type, value_hash, reason, created_at)` em `suppression_list`. O valor em claro não é gravado em nenhuma tabela, não é logado (nem mascarado) e não volta na resposta. Valor não normalizável: 422 `API_VALIDATION_ERROR` com `loc = ["body","value"]`, sem eco. `add_suppression` levanta `ValueError` (mensagem fixa, sem o valor) quando o valor recebido não é a forma normalizada ou quando o telefone tem menos de 10 dígitos (`_validate_value`, `app/repositories/suppression.py`). Por isso a T8 **normaliza antes** de chamar e trata os dois casos como valor inválido: `normalize_*` devolveu `None`, ou telefone normalizado com menos de 10 dígitos → `InvalidContactValue` sem chamar o repositório; e, como segunda barreira, um `ValueError` vindo de `add_suppression` também é traduzido para `InvalidContactValue` (422), nunca para 500. O pepper nunca é vazio (`Settings.pepper` devolve `DEV_PEPPER` fora de produção e a subida é recusada em produção sem ele), por isso não existe o caso "supressão indisponível". Não há endpoint para remover ou listar supressões.
 
 **R24 — Exclusão do armazenado.** É feita por inteiro por `add_suppression`, na **mesma transação** do registro (spec 00 §5.7); a T8 não tem SQL de exclusão. O que a função garante e os cenários desta trilha conferem:
 
 1. Apaga todos os `contacts` com `(type, value_hash)`, sejam de empresa ou de domínio.
 2. Apaga a linha de `contact_checks` com `(type, value_hash)`.
-3. Para cada `evidence_id` dos contatos apagados: se nenhuma outra linha de `contacts` nem de `company_domain_evidence` a referencia, apaga a evidência; senão, substitui no `excerpt` toda ocorrência do valor (sem diferenciar maiúsculas; para telefone, comparando só dígitos) por `[suprimido]` e mantém a evidência.
+3. Evidências (D8-1: **vale o código congelado**, `redact_excerpt` e `scrub_evidence` em `app/repositories/suppression.py`; ADR-0007, D9). Para cada `evidence_id` dos contatos apagados: se nenhuma outra linha de `contacts` nem de `company_domain_evidence` a referencia, a evidência é apagada. Senão ela é mantida e **redigida por inteiro**:
+   - o `excerpt` **inteiro** vira o texto fixo `[suprimido]` (constante `REDACTED`). Não há troca parcial: nenhum pedaço do trecho original sobra, nem o que não era dado pessoal (`"CNPJ da Alfa. Fale conosco: contato@…"` → `"[suprimido]"`). Para a evidência ligada ao contato apagado a troca acontece mesmo que o valor não seja encontrado no trecho (falha fechada);
+   - se o valor aparece na `source_url`, ela vira `about:suprimido` (constante `REDACTED_URL`);
+   - a função varre também evidências **não ligadas** ao contato, da mesma empresa ou do mesmo domínio, e redige as que contêm o valor (literal ou disfarçado);
+   - o `content_hash` é recalculado; se a evidência redigida ficar igual a outra do mesmo escopo, as duas são **fundidas** (ligações e contatos passam para a existente e a redigida é apagada). A fundida conta em `evidence_deleted`; a só redigida, em `evidence_redacted`.
+   Efeito na exportação: R14 e R20 (D8-4).
 4. Qualquer falha desfaz tudo, inclusive o registro em `suppression_list` (a transação é a de `suppress_contact`); a resposta é 500.
 
 Vínculos empresa–domínio, domínios e empresas não são alterados.
@@ -1865,7 +1887,7 @@ Funcionalidade: Supressão de contatos
     E a mesma evidência sustenta o vínculo da empresa "Alfa" com o domínio "empresa-alfa.example"
     Quando o cliente autenticado suprime o "EMAIL" "contato@empresa-alfa.example" com motivo "OPPOSITION"
     Então a evidência continua existindo e ligada ao vínculo
-    E o trecho da evidência é "CNPJ da Alfa. Fale conosco: [suprimido]"
+    E o trecho da evidência é "[suprimido]"
     E o vínculo da empresa "Alfa" com o domínio "empresa-alfa.example" continua CONFIRMED
 
   @R24
@@ -2002,7 +2024,9 @@ Propriedade (hypothesis): para todo texto, a saída não contém CR, LF nem tabu
 ### `test_schemas.py` (R5, R7, R12, R23)
 
 - `JobCreateRequest`: padrões; `budget_usd` aceita `"0"`, `"0.5"`, `"20.00"`; recusa número JSON, negativo, 3 casas, `"NaN"`, `"1e3"`; `max_companies` recusa 0, negativo, booleano e texto; campo extra recusado; booleano como texto recusado.
-- Serialização de dinheiro: `Decimal("9.2")` sai `"9.20"`.
+- Serialização de dinheiro (`Money`): `Decimal("9.2")` sai `"9.20"`.
+- Teto de entrada (D8-3): `budget_usd` `"999999.99"` aceito; `"1000000.00"`, `"1000000"` e `"9999999999.99"` recusados (erro de validação em `budget_usd`, sem eco do valor).
+- Serialização de `UsdAmount` (D8-3), uma linha por caso: `Decimal("0.500000")` → `"0.50"`; `Decimal("1.25")` → `"1.25"`; `Decimal("0")` e `Decimal("0E-6")` → `"0.00"`; `Decimal("0.003900")` → `"0.0039"`; `Decimal("0.005")` → `"0.005"`; `Decimal("12.345678")` → `"12.345678"`; `Decimal("0.0000001")` → `"0.00"` (quantiza em 6 casas); nenhuma saída em notação científica. `JobStatusResponse` com `reserved_usd=Decimal("0.003900")` e `spent_usd=Decimal("0.011700")` valida e serializa `"0.0039"` e `"0.0117"`.
 - `ExportRequest`: `REVIEW_QUEUE` com `types`, `departments`, `min_score` diferente de 0 ou `include_invalid=true` é recusado; lista vazia em `types` é recusada.
 - `ExportRequest` (ADR-0005): padrões `origins is None` e `include_personal is True`; `origins=["SITE","REGISTRY"]` aceito; `origins=[]` recusado; `origins=["RECEITA"]` recusado; `include_personal="nao"` e `include_personal=0` recusados (booleano estrito); `REVIEW_QUEUE` com `origins` preenchido ou com `include_personal=false` é recusado.
 - `SuppressionRequest`: `value` com 2 e com 321 caracteres recusado; `reason` fora do enum recusado.
@@ -2019,6 +2043,7 @@ Propriedade (hypothesis): para todo texto, a saída não contém CR, LF nem tabu
 - Fluxo sem `Content-Length`: lê blocos e para no primeiro que ultrapassa; nunca acumula mais que limite mais um bloco.
 - Exatamente no limite: aceito.
 - Sanitização do nome: `"../../etc/base de clientes.csv"` vira `"base_de_clientes.csv"`; `"C:\\tmp\\a.csv"` vira `"a.csv"`; vazio vira `"upload.csv"`; nome de 300 caracteres é cortado em 100.
+- Máscara do nome (D8-5), função pura `safe_upload_filename(raw: str) -> str`: `"campanha-restaurantes-RJ-20261222.csv"` → **igual** (nome de campanha do ADR-0009 preservado); `"lista joao.silva@empresa.example.csv"` → o resultado não contém `joao.silva` nem `@`; `"clientes 21 98888-7777.csv"` → o resultado não contém `98888` nem `7777`; `"cpf 123.456.789-01.csv"` → o resultado não contém `123`, `456` nem `789`; em todos os casos o resultado casa `^[A-Za-z0-9._-]{1,100}$`. O nome original não aparece em `log_lines`.
 
 ### `test_contact_row.py` — montagem da linha (R13 a R17)
 
@@ -2030,6 +2055,8 @@ Propriedade (hypothesis): para todo texto, a saída não contém CR, LF nem tabu
 - Motivos de exclusão: `missing_evidence`, `shared_domain`, `duplicate`, `suppressed`, `invalid`, `below_min_score`, contados em `ExportStats`. O motivo `origin_not_allowed` não existe (ADR-0005): nenhum valor de `ContactOrigin` é excluído pela origem.
 - Filtros (função pura que monta as condições da consulta a partir de `ContactExportFilters`): `origins=None` → sem condição de origem; `origins={REGISTRY}` → só `REGISTRY`; `include_personal=True` → sem condição; `include_personal=False` → condição `looks_personal IS FALSE`. Contato fora do filtro não soma em `ExportStats.excluded`.
 - `identity_basis` para `origin = REGISTRY` → `IMPORTED` (linha 1b de R17); `published_on_company_domain` falso para `REGISTRY`.
+- Evidência redigida por supressão de outro contato (D8-4): contato `SITE` cuja evidência tem `source_url == REDACTED_URL` (`"about:suprimido"`) e `excerpt == REDACTED` (`"[suprimido]"`) → a linha **sai**, não soma `missing_evidence`, `url_evidencia` é `""`, `evidencia_em` preenchida, e o `ContactScoreInput` vai com `has_evidence=True`; nenhuma célula da linha contém `about:suprimido` nem `[suprimido]`. Fila de revisão: vínculo com URLs `["about:suprimido", "https://alfa.example/sobre"]` → `urls_evidencia == "https://alfa.example/sobre"`; evidência mais recente com trecho `"[suprimido]"` → `trecho_evidencia == ""`.
+- `ContactScoreInput` recebe `looks_personal` e `deobfuscated` iguais aos de `contacts` (as quatro combinações).
 - Ordem das exclusões: contato suprimido com score 100 é excluído como `suppressed` e o scorer não é chamado para ele.
 - `confianca_departamento` formatada com 2 casas; datas com sufixo `Z`.
 - `identity_basis` (função pura sobre origem, `decided_by`, `inherited` e conjunto de tipos de evidência do vínculo): as 7 linhas da tabela de R17, uma por caso, mais: `inherited=true` com evidência `CNPJ_EXACT` → `CNPJ_ROOT` (linha 3 vem antes da 4); `RULE` com `CNPJ_SAME_ROOT` e `CNPJ_EXACT` juntas → `CNPJ_EXACT`; dois vínculos (um `LLM`, um `RULE` com `CNPJ_EXACT`) → `CNPJ_EXACT`.
@@ -2041,6 +2068,9 @@ Propriedade (hypothesis): para todo texto, a saída não contém CR, LF nem tabu
 - Tabela de validação de R21 inteira, uma linha por caso (parametrizado), com as funções de repositório trocadas por dublês em memória (`monkeypatch` de `get_link_by_id`, `decide_link`, `recompute_company_domain_state`); correção da própria decisão humana nos dois sentidos.
 - `decide_link` recebe `decided_by=HUMAN`, `rule_version="manual-v1"` e preserva `kind`, `source`, `inherited` e `confidence`; `recompute_company_domain_state` é chamado com `force=True` uma vez por decisão aplicada e nenhuma vez para `unchanged`, `skipped` e `rejected`.
 - A função não chama `commit`, `rollback` nem `begin` na sessão recebida.
+- Ordem de travas (D8-2): `get_link_by_id` é sempre chamado **sem** `for_update=True` (o dublê falha o teste se receber `for_update=True`); com três linhas `applied` cujos vínculos têm `company_id` em ordem decrescente no arquivo, `decide_link` é chamado em ordem **crescente** de `(company_id, domain_id, company_domain_id)` e `report.outcomes` continua na ordem do arquivo (linhas 2, 3, 4).
+- `decide_link` devolvendo `False` (dublê) → a linha sai `rejected` com `REVIEW_NOT_IN_REVIEW` e `recompute_company_domain_state` não é chamado para ela.
+- Entrada montada com os campos reais de `ReviewDecisionRow`: `ReviewDecisionRow(line=2, company_domain_id="…", decision_raw="CONFIRMAR", note=None)`; `note` de 501 caracteres → `REVIEW_NOTE_TOO_LONG`; de 500 → segue.
 - Reaplicação: `unchanged` e nenhuma escrita.
 - `manual_note` cortado em 200 caracteres; nota vazia não acrescenta motivo.
 - (ADR-0007, P1) Montagem de `reasons` (R22): nota com `\n`, `\t` ou `\x00` entra com espaço no lugar (ou sem o caractere) e `decide_link` nunca recebe caractere de controle; motivos atuais com `manual_review` e `manual_note: antiga` saem e entram os novos (sem empilhar); vínculo com 10 motivos atuais mais os dois novos fica com 10, perdendo os mais antigos; nota composta só de controles não acrescenta item. Com `decide_link` real (banco), a escrita com a lista montada **não** levanta `ValueError`.
@@ -2055,8 +2085,10 @@ Com `add_suppression` trocado por dublê que registra os argumentos:
 - Valor inválido (`normalize_*` devolve `None`): `InvalidContactValue`; `add_suppression` não é chamado; a mensagem da exceção não contém o valor.
 - `SuppressionOutcome(created=False, ...)` → resposta com `already_suppressed=True` e status 200; `created=True` → 201; os quatro contadores são copiados.
 - Exceção no repositório propaga e a transação não é confirmada.
+- `add_suppression` (dublê) levantando `ValueError("valor de supressão inválido")` → `InvalidContactValue` (a rota responde 422, não 500); a transação não é confirmada.
+- Telefone que normaliza para menos de 10 dígitos → `InvalidContactValue` sem chamar `add_suppression`.
 
-(Hash, exclusão de contato e verificação, e redação de evidência são testados pela Fase 0 em `add_suppression`; os cenários R23 a R25 conferem o resultado de ponta a ponta.)
+(Hash, exclusão de contato e verificação, e redação de evidência — o trecho inteiro vira `[suprimido]`, D8-1 — são testados pela Fase 0 em `add_suppression`; os cenários R23 a R25 conferem o resultado de ponta a ponta.)
 
 ### `test_suppression_checker.py` (R26)
 
@@ -2125,6 +2157,9 @@ Todos são `error_code` no formato da spec 00 §5.1.3 (maiúsculas, prefixo `API
 | Itens em `rejected_report` gravados | 10.000 | `REJECTED_REPORT_MAX_ENTRIES` (Fase 0) |
 | Empresas por página de exportação | 500 | `EXPORT_PAGE_SIZE` (`app.domain.constants`) |
 | `Idempotency-Key` | 128 caracteres | constante |
+| `budget_usd` de entrada | 2 casas, máximo `999999.99` | `Money` (D8-3) |
+| Valores de reservado, gasto e custo por provedor na saída | 2 a 6 casas | `UsdAmount` (D8-3) |
+| Nome de arquivo do upload | 100 caracteres, `[A-Za-z0-9._-]`, mascarado | R4 item 3 (D8-5) |
 | `motivo_decisao` | 500 caracteres (200 gravados) | constante |
 | Timeout do `SELECT 1` de `/health` | 2 s | constante |
 
@@ -2177,11 +2212,15 @@ Itens que o `revisor-seguranca` confere além dos testes: nenhuma rota fora das 
 Os 18 pedidos originais foram atendidos pela spec 00 com os nomes dela (adotados acima) ou negados com alternativa: constantes `MAX_UPLOAD_BYTES`, `MAX_JSON_BODY_BYTES`, `EXPORT_PAGE_SIZE`; segredos em `SecretStr` e validados em `Settings`; `build_router(deps)` no lugar de `setup.py`; `SuppressionChecker` por valor normalizado, com `filter_suppressed`; `import_companies`/`import_review_decisions` → `ImportSummary` no lugar de `CsvImporter`; `estimate_job(deps, ...)`, `cancel_job(deps, job_id)`, `create_job -> (id, criado)`; tipos de revisão e caminho fixo `apply_review_decisions` (`deps.review_applier`); `score_contact` e a tabela de `identity_basis`; `add_suppression` fazendo a exclusão completa (contato, verificação, evidência ou redação); `upsert_contact` atômico; `get_link_by_id(for_update=True)`, `decide_link`, `recompute_company_domain_state(force=True)`; enums únicos; `FakeCsvImporter` e `FakeJobEstimator` negados (dublês locais em `ApiServices`). Continua pendente:
 
 1. **Cancelar job já `CANCELLED`. — Atendido (ADR-0004, V05; 2026-12-21).** O dono decidiu: HTTP **200** quando o job já está `CANCELLED` (idempotente) e 409 só para `COMPLETED`, `COMPLETED_WITH_ERRORS` e `FAILED`. A spec 00 §5.9 adota o texto de R9. Nada pendente; o número do item fica para não renumerar os seguintes.
-2. **Tamanho mínimo dos segredos.** Esta spec exigia 32 caracteres para `API_KEY` e `SUPPRESSION_PEPPER` em produção; a spec 00 só recusa vazio (`CONFIG_MISSING_SECRET`). Pedido: acrescentar o mínimo ao validador de `Settings` (ver Questões ao dono, 2). Sem isso, um segredo de 5 caracteres sobe em produção.
+2. **Tamanho mínimo dos segredos. — Atendido em parte pelo código; o resto aprovado (2026-12-22).** O pepper fraco (menos de 32 bytes ou igual ao de desenvolvimento → `CONFIG_WEAK_SECRET`) e o `CRAWLER_USER_AGENT` obrigatório em produção **já existem** em `app/core/settings.py` (ADR-0006, P6). Sobra só o tamanho mínimo de `API_KEY` em produção: pedido `docs/pedidos/f0-002-api-key-minimo.md` (P8-1), **aprovado pelo dono em 2026-12-22 e em implementação por outro agente**. A T8 não edita `app/core/settings.py`.
 3. **Conferência da tabela de `identity_basis`.** A spec 00 §5.4.11 pede conferência das specs 05 e 08: pela 08 está conferida e reproduzida em R17 sem mudança. Depende de a T3 ligar ao vínculo, com `attach_evidence`, as evidências `CNPJ_EXACT` e `CNPJ_SAME_ROOT` (sem isso, todo vínculo por regra vira `TWO_SIGNALS`).
-4. **Nomes de campo de `ReviewDecisionRow` e classes de `app.repositories.models`.** Esta spec cita os tipos sem repetir os campos; se a spec 00 mudar um nome, nada aqui muda. Nenhuma ação pedida; registrado para o revisor.
+4. **Nomes de campo de `ReviewDecisionRow` e classes de `app.repositories.models`.** Os campos reais de `ReviewDecisionRow` estão agora em 5.3 (`line`, `company_domain_id`, `decision_raw`, `note`). Nenhuma ação pedida.
 5. **Steps compartilhados.** `a empresa "…" ativa no cadastro` (um passo só, cria e marca) é da T8; a spec 00 §9.2 tem a forma em dois passos (`a empresa "{nome}" com um CNPJ válido` + `a empresa "{nome}" está ativa no cadastro`). Nenhum step novo é pedido.
-6. **Contratos do ADR-0005 (em edição na spec 00, 2026-12-21).** Esta spec usa, com estes nomes: `ContactOrigin.REGISTRY`; as colunas `contacts.looks_personal` e `contacts.deobfuscated` (booleanas, não nulas, padrão falso) e os campos de mesmo nome na entrada de `upsert_contact`; a restrição `origin_owner` de `contacts` aceitando `REGISTRY` com `company_id` preenchido. Falta a spec 00 dizer: (a) o `identity_basis` de um contato `REGISTRY` na tabela do §5.4.11 (esta spec usa `IMPORTED`, R17 linha 1b); (b) se `ContactScoreInput` ganha `looks_personal` e `deobfuscated` (R17); (c) qual origem fica gravada quando o mesmo valor chega para a mesma empresa pelo arquivo importado e pelo cadastro da Receita (R13). Nenhuma tarefa da T8 depende de (c).
+6. **Contratos do ADR-0005 (em edição na spec 00, 2026-12-21).** Esta spec usa, com estes nomes: `ContactOrigin.REGISTRY`; as colunas `contacts.looks_personal` e `contacts.deobfuscated` (booleanas, não nulas, padrão falso) e os campos de mesmo nome na entrada de `upsert_contact`; a restrição `origin_owner` de `contacts` aceitando `REGISTRY` com `company_id` preenchido. **Respondido (2026-12-22, M8-3); nada pendente:** (a) a spec 00 §5.4.11, linha 1a, fixa `IMPORTED` para contato `REGISTRY` (provisório) — é a linha 1b de R17; (b) `ContactScoreInput` **já tem** `looks_personal` e `deobfuscated` (`app/domain/models.py`) e R17 os passa; (c) a unicidade é `(company_id, type, normalized_value)` e `upsert_contact` **não troca `origin`** no conflito: vale a primeira gravação (`app/repositories/contacts.py`; R13).
+
+Pedidos condicionais que **não** foram abertos, porque o dono ficou com a proposta recomendada: P8-2 (auxiliar em `app/repositories/company_domains.py` que travasse a empresa primeiro — desnecessário com D8-2) e a troca parcial do trecho em `app/repositories/suppression.py` (desnecessária com D8-1).
+
+Terceiros a validar antes de codar (auditoria, seção "Terceiros"): a forma de sobrescrever `APIRoute.get_route_handler`, o limite de tamanho do corpo e o upload multipart em fluxo, na versão fixada de FastAPI/Starlette, ainda **não** foram conferidos na documentação oficial. A primeira tarefa da T8 confere no Context7 e registra em `docs/provider-contracts.md` (seção FastAPI/Starlette, que ainda não existe).
 
 ## 13. Critério de pronto
 
@@ -2208,9 +2247,9 @@ Os 18 pedidos originais foram atendidos pela spec 00 com os nomes dela (adotados
 Resolvidas pelo ADR-0003 e retiradas daqui: quem aplica a decisão de revisão (D08: a T1 lê o arquivo, a T8 valida e aplica); elegibilidade de empresa ausente do cadastro (D02, D03: `NOT_IN_REGISTRY`, que não é exportada); item pago sem saldo aparece como `WAITING_BUDGET` no progresso (D04); formato de `rejected_report` (D12); restrição de rede fora do código (D14). As demais continuam abertas (auditoria §6.2), com a resposta provisória desta spec:
 
 1. **`/health` sem chave.** O README diz que a autenticação é por `X-API-Key` e não abre exceção. A spec deixa `/health` aberto para o healthcheck do Compose, devolvendo só dois campos fixos. Confirmar, ou exigir chave também nele.
-2. **Tamanho mínimo dos segredos em produção (nova, do alinhamento).** A spec 00 recusa `API_KEY` e `SUPPRESSION_PEPPER` vazios em produção, mas aceita qualquer tamanho. Proposta: exigir 32 caracteres no validador de `Settings` (Pedido 2). Até a decisão, vale a spec 00.
+2. **Tamanho mínimo dos segredos em produção. — Decidida (2026-12-22).** O pepper já tem mínimo de 32 bytes no código; para `API_KEY` o dono aprovou o pedido `docs/pedidos/f0-002-api-key-minimo.md` (P8-1): mínimo de 32 bytes em produção (R10).
 3. **Domínio compartilhado na revisão.** O README diz que domínio compartilhado "nunca confirma automaticamente". A spec também impede a confirmação **manual** (`REVIEW_SHARED_DOMAIN`) e não exporta seus contatos, para não entregar o contato de uma contabilidade como se fosse da empresa. Um grupo legítimo com mais de `SHARED_DOMAIN_ROOT_THRESHOLD` raízes fica sem saída. Liberar confirmação manual nesses casos?
-4. **Empresa ainda não cruzada com a Receita.** A spec só exporta empresas `ELIGIBLE`. Empresas importadas cujo job ainda não rodou a etapa `REGISTRY` (`PENDING`) ficam fora, mesmo com contato importado. Confirmar.
+4. **Empresa ainda não cruzada com a Receita.** A spec só exporta empresas `ELIGIBLE`. Empresas importadas cujo job ainda não rodou a etapa `REGISTRY` (`PENDING`) ficam fora, mesmo com contato importado. **Decidida (2026-12-22, D8-6): mantida.** Enquanto a T2 reduzida não existe, o stub da `REGISTRY` marca `ELIGIBLE` no piloto; nada exporta sem job (R14, "Dependência da etapa `REGISTRY`").
 5. **Contatos tecnicamente inválidos.** O README não diz se `UNDELIVERABLE`, `DOMAIN_INVALID`, `SYNTAX_INVALID` e telefone `INVALID` são exportados. A spec os exclui por padrão e oferece `include_invalid`. Confirmar.
 6. **Formato para planilha.** A spec usa vírgula e UTF-8 sem BOM (RFC 4180). O Excel em português espera ponto e vírgula e costuma precisar de BOM para acentos. A leitura das decisões já tolera os dois; a exportação deve mudar?
 7. **Apóstrofo nas células.** A sanitização altera o dado (`'=…`). Quem consome o CSV em outro sistema precisa saber. Telefone em E.164 estrito fica sem apóstrofo por decisão da spec; o Excel o mostrará como número. Aceitável?
@@ -2222,4 +2261,36 @@ Resolvidas pelo ADR-0003 e retiradas daqui: quem aplica a decisão de revisão (
 13. **Nome da coluna de origem (nova, ADR-0005).** O ADR-0005 nomeia as colunas `origin`, `looks_personal` e `deobfuscated`; o CSV tinha `origem`. Resposta adotada: a coluna 10 passa a se chamar `origin` (não existem as duas) e as outras duas entram no fim, como colunas 22 e 23. Quem já consome o CSV pelo nome `origem` precisa ajustar. Alternativa: manter `origem`, `cara_pessoa_fisica` e `desofuscado`, em português como o resto do cabeçalho.
 14. **Precedência entre origens na deduplicação (nova, ADR-0005).** O mesmo valor como contato da Receita e como contato de site da mesma empresa sai uma vez, pela linha `SITE` (tem URL de evidência). Confirmar, ou preferir uma linha por origem.
 15. **Filtros da exportação (nova, ADR-0005).** Padrão = tudo sai. Filtros oferecidos: `origins` e `include_personal`. Não há `include_deobfuscated` (a coluna basta para filtrar na planilha). Os filtros valem antes da deduplicação. Confirmar.
-16. **`identity_basis` do contato `REGISTRY` (nova, ADR-0005).** Proposta: `IMPORTED`, com a diferença de pontuação vindo do campo `origin` (spec 05). Depende da spec 00 §5.4.11 (seção 12, pedido 6).
+16. **`identity_basis` do contato `REGISTRY` (nova, ADR-0005). — Respondida (M8-3):** `IMPORTED`, pela spec 00 §5.4.11 linha 1a (provisório); a diferença de pontuação vem do campo `origin` (spec 05).
+
+As questões 1, 3, 5 a 15 continuam com o dono, com a resposta provisória acima, que a spec já segue; nenhuma impede o planejamento.
+
+## Correções do auditor e decisões (2026-12-22)
+
+Fonte: `docs/auditorias/2026-12-22-specs-05-07-08.md`. O dono adotou a proposta recomendada em todas as decisões. Cada correção mecânica foi conferida no código congelado citado antes de entrar aqui.
+
+| Id | O que mudou nesta spec | Onde |
+|---|---|---|
+| M8-1 | Pepper fraco e `CRAWLER_USER_AGENT` obrigatório já existem no código; resta só o mínimo de `API_KEY` (P8-1). Os passos `@R10` montam configuração de produção válida | R10, §12 item 2, questão 2 |
+| M8-2 | Contato `REGISTRY` é gravado pela T1 na importação da lista do RadarLead (ADR-0008), não pela T2 | Cabeçalho, §5.4 (consumidores), R13, R14 |
+| M8-3 | Pedido 6 (a)(b)(c) respondido: `IMPORTED`; `ContactScoreInput` tem `looks_personal`/`deobfuscated` e R17 os passa; o upsert não troca `origin` | R13, R17, §8, §12 item 6, questão 16 |
+| M8-4 | Com a T1 real, defeito de arquivo deixa linha `FAILED` em `imports`; `already_imported` só em `COMPANIES` | §5.2 (tabela e `ImportResponse`), R4 item 5 |
+| M8-5 | Campos reais de `ReviewDecisionRow`: `line (ge=2)`, `company_domain_id`, `decision_raw`, `note`; a T1 corta a nota em 1.000, a T8 recusa acima de 500 | §5.3, R21, §8, §12 item 4 |
+| M8-6 | Contagem por etapa via `count_items_by_step_status` do repositório, sem SQL próprio | R8 |
+| M8-7 | `add_suppression` levanta `ValueError` para valor não normalizado ou telefone com menos de 10 dígitos; a T8 normaliza antes e traduz para 422 | R23, §8 |
+| M8-8 / D8-1 | **Vale o código:** a supressão troca o trecho **inteiro** por `[suprimido]`; `source_url` pode virar `about:suprimido`; evidências não ligadas também são varridas; evidências podem ser fundidas. R24 item 3 reescrito. O cenário aprovado "evidência compartilhada é mantida com o valor removido do trecho" teve **só o valor esperado** mudado para `"[suprimido]"` (em `tests/acceptance/t8/supressao.feature` e na cópia da seção 7.6); o título do cenário ficou como estava | R24, §7.6, §8 |
+| M8-9 | Cabeçalho cita ADR-0006/0007/0008/0009 | Cabeçalho |
+| D8-2 | Revisão lê o vínculo **sem trava** e deixa `decide_link` travar na ordem certa; decisões gravadas em ordem crescente de `(company_id, domain_id, company_domain_id)`; relatório na ordem do arquivo. P8-2 não foi aberto | R22, §8 |
+| D8-3 | Saída de reservado, gasto e custo por provedor com 2 a 6 casas (`UsdAmount`); `budget_usd` de entrada com 2 casas e teto `999999.99` | §5.2, R5, R8, §8, §10 |
+| D8-4 | Evidência redigida (`about:suprimido`) conta como evidência existente: o contato continua exportado, com `url_evidencia` vazia; na fila de revisão a URL suprimida não entra e o trecho `[suprimido]` sai vazio | R14, R16, R17, R20, §8 |
+| D8-5 | Nome do arquivo do upload: nome-base, mascarado com `mask_text`, reduzido a `[A-Za-z0-9._-]`, 100 caracteres; nunca em log; o nome de campanha do ADR-0009 passa intacto | §5.2, R4 item 3, §8, §10 |
+| D8-6 | Mantido "só exporta `ELIGIBLE`"; dependência do stub da `REGISTRY` registrada | R14, questão 4 |
+| P8-1 | Dependência registrada: `docs/pedidos/f0-002-api-key-minimo.md` (aprovado; em implementação) | Cabeçalho, R10, §12, questão 2 |
+
+Esclarecimento de D8-3 feito na aplicação: "até 6 casas" foi escrito como **no mínimo 2 e no máximo 6**, sem zeros à direita além da segunda casa, porque o cenário aprovado `@R8` "progresso por etapa, custo e contadores" espera `"reserved_usd" "0.50"` e `"spent_usd" "1.25"`. Assim nenhum cenário de `api_jobs.feature` muda.
+
+Notas do auditor mantidas como registro: `decide_link` permite que `HUMAN` confirme domínio compartilhado e R21 recusa com `REVIEW_SHARED_DOMAIN` — é política da T8 (questão 3), não divergência de contrato. `companies.import_id` aponta para a importação mais recente: exportar ou estimar por um `import_id` antigo perde as empresas reimportadas (afeta o relatório por campanha do ADR-0009). Avisos do ADR-0006 para o relatório de entrega da T8: e-mail começando por `-` e telefone E.164 em relação à neutralização de fórmula (R18 isenta o E.164 estrito, questão 7); `+tag` e caracteres de largura total escapam do hash de supressão.
+
+Não aplicado, por estar fora do que foi autorizado mexer em feature aprovada: o exemplo "a gravação dos contatos do cadastro da Receita (T2)" do esquema `@pendente` de `supressao.feature` (M8-2 o citava) continua com o texto antigo, no arquivo e na cópia da seção 7.6. Pelo ADR-0008 quem grava é a T1; a troca do texto desse exemplo fica para aprovação do dono.
+
+Sem cenário BDD próprio (só teste unitário da seção 8), a aprovar se o dono quiser cenário: D8-3 (teto e casas), D8-4 (exportação com evidência suprimida), D8-5 (máscara do nome do arquivo) e a ordem de gravação de D8-2.

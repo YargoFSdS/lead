@@ -80,7 +80,7 @@ Funcionalidade: Supressão de contatos
     E a mesma evidência sustenta o vínculo da empresa "Alfa" com o domínio "empresa-alfa.example"
     Quando o cliente autenticado suprime o "EMAIL" "contato@empresa-alfa.example" com motivo "OPPOSITION"
     Então a evidência continua existindo e ligada ao vínculo
-    E o trecho da evidência é "CNPJ da Alfa. Fale conosco: [suprimido]"
+    E o trecho da evidência é "[suprimido]"
     E o vínculo da empresa "Alfa" com o domínio "empresa-alfa.example" continua CONFIRMED
 
   @R24

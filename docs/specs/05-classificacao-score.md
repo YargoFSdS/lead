@@ -1,7 +1,8 @@
 # 05 — Classificação e score (T5)
 
 > Dono: T5. Lê: README §2, §4, §5, §6.6, §6.7, §6.8 e §9 (Qualidade); `00-fase0-contratos.md`.
-> Status: rascunho
+> Status: aprovada (dono, 2026-12-22) — com as decisões da auditoria docs/auditorias/2026-12-22-specs-05-07-08.md
+> Alinhada ao ADR-0008 (2026-12-22): contato `REGISTRY` é o contato da lista do RadarLead gravado pela T1, não um cadastro da Receita gravado pela T2. Ver "Correções do auditor e decisões (2026-12-22)" no fim.
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21
 > Alinhada ao ADR-0005 em 2026-12-21: a parcela de publicação do score passa a pontuar por origem (R14); contatos `REGISTRY`, com `looks_personal` ou `deobfuscated` são classificados normalmente (R6).
 
@@ -25,7 +26,7 @@ Entregar duas peças puras: o `ContactClassifier` por regras, que a etapa `CONTA
 - Decidir se um e-mail é de pessoa física: é da T4 (ADR-0003, D06); `ContactClassification` não tem `looks_personal`. Desde o ADR-0005 o classificador **recebe** esses e-mails (com `ExtractedContact.looks_personal = True`) e os classifica como qualquer outro; não usa a marca, não a altera e não a devolve.
 - Filtrar, descartar ou rebaixar a classificação de um contato por causa de `looks_personal`, `deobfuscated` ou da origem.
 - Extrair contatos ou contexto (T4), validar e-mail ou telefone (T6), consultar supressão (T8), ler ou gravar no banco.
-- Classificar contatos importados: no MVP eles ficam `UNKNOWN` (a T1 não chama o classificador; auditoria D42, em aberto).
+- Chamar o classificador para os contatos da lista do RadarLead (origens `REGISTRY` e `IMPORT`): hoje a T1 não chama e eles ficam `UNKNOWN`. Decisão D5-1 (2026-12-22): depois da T5 pronta, uma tarefa pequena **na T1** passa a chamar `deps.classifier.classify` para esses contatos. Não é tarefa da T5 e não muda o código da T5.
 - Persistir o score: ele é calculado na exportação e não tem coluna (README §9).
 - Apresentar o score como probabilidade, percentual de entregabilidade ou "chance de resposta".
 - Acrescentar valores ao enum `Department` (por exemplo, `MARKETING`).
@@ -59,7 +60,7 @@ Todos os nomes abaixo são os da spec 00 (com os acréscimos do ADR-0003, D06 e 
 |---|---|---|
 | `Department` | `from app.domain.enums import Department` | Os 12 valores do README §6.6 |
 | `ContactType` | `from app.domain.enums import ContactType` | `EMAIL`, `PHONE` |
-| `ContactOrigin` | `from app.domain.enums import ContactOrigin` | `IMPORT`, `SITE`, `REGISTRY` (ADR-0005: contato do cadastro da Receita) |
+| `ContactOrigin` | `from app.domain.enums import ContactOrigin` | `IMPORT`, `SITE`, `REGISTRY`. `REGISTRY` = e-mail, telefone e telefone 2 da lista do RadarLead, gravados pela T1 (ADR-0008); o WhatsApp da mesma lista entra como `IMPORT`, assim como o e-mail e o telefone do arquivo no formato próprio do README §6.1 |
 | `EmailCheckStatus`, `PhoneCheckStatus` | `from app.domain.enums import EmailCheckStatus, PhoneCheckStatus` | Estados do README §6.7 e §6.8 |
 | `PageKind` | `from app.domain.enums import PageKind` | `HOME`, `CONTACT`, `ABOUT`, `CAREERS`, `SUPPORT`, `PRIVACY`, `OTHER` |
 | `EvidenceSourceType` | `from app.domain.enums import EvidenceSourceType` | `PAGE_TEXT`, `MAILTO`, `TEL`, `STRUCTURED_DATA`; é o tipo de `ExtractedContact.source_type` (o classificador não decide por ele) |
@@ -100,7 +101,7 @@ class ContactScoreInput(ValueModel):
     check_expires_at: datetime | None                # contact_checks.expires_at; None = não vence
     now: datetime                                    # instante da exportação, dado por quem chama (Clock da T8)
     department: Department
-    department_confidence: float
+    department_confidence: float = Field(ge=0.0, le=1.0)   # o modelo recusa valor fora da faixa e NaN (ValidationError)
     looks_personal: bool = False                     # ADR-0005: contacts.looks_personal; usado em R14
     deobfuscated: bool = False                       # ADR-0005: contacts.deobfuscated; NÃO entra no score
 ```
@@ -207,7 +208,7 @@ Ou seja: parte local específica vence qualquer contexto; um e-mail geral (`cont
 
 `source_type` (`PAGE_TEXT`, `MAILTO`, `TEL`, `STRUCTURED_DATA`) e `page_url` **não** entram em nenhuma regra: o classificador os ignora.
 
-**Marcas e origem não mudam a classificação (ADR-0005).** `looks_personal` e `deobfuscated` também não entram em nenhuma regra: para qualquer entrada, trocar o valor de uma dessas marcas dá exatamente a mesma `ContactClassification`. Um e-mail com cara de pessoa física é classificado pelo que a parte local e o contexto dizem (`joao.vendas@` → `SALES` por `local-token`; `joao.silva@` sem contexto → `UNKNOWN`). `ExtractedContact` não tem campo de origem: um contato do cadastro da Receita (`REGISTRY`), quando quem o grava chamar o classificador, chega com `page_kind=None`, `context=""`, `structured_hint=None` e `site_registrable_domain=None`, e por isso só as regras de parte local (R2–R4) podem decidir; telefone do cadastro sai `UNKNOWN`. Quem chama o classificador para contatos `REGISTRY`, e com que `page_url` e `source_type`, é assunto das specs 00 e 02 (seção 12).
+**Marcas e origem não mudam a classificação (ADR-0005).** `looks_personal` e `deobfuscated` também não entram em nenhuma regra: para qualquer entrada, trocar o valor de uma dessas marcas dá exatamente a mesma `ContactClassification`. Um e-mail com cara de pessoa física é classificado pelo que a parte local e o contexto dizem (`joao.vendas@` → `SALES` por `local-token`; `joao.silva@` sem contexto → `UNKNOWN`). `ExtractedContact` não tem campo de origem: um contato da lista do RadarLead (`REGISTRY`, gravado pela T1; ADR-0008), quando a T1 chamar o classificador (D5-1), chega com `page_kind=None`, `context=""`, `structured_hint=None` e `site_registrable_domain=None`, e por isso só as regras de parte local (R2–R4) podem decidir; telefone da lista sai `UNKNOWN`. Com que `page_url` e `source_type` a T1 monta esse `ExtractedContact` é assunto da tarefa da T1 (seção 12), não da T5. Os cenários e steps que dizem "do cadastro da Receita" guardam o nome antigo e exercitam exatamente essa entrada.
 
 **R7 — `local-brand`.** E-mail cuja parte local não casou R2–R4, com `site_registrable_domain` informado: seja `label_site` o primeiro rótulo do domínio registrável, sem hífens. Se `len(label_site) ≥ 5` e `label_site` está contido em `compact` → `GENERAL`, 0.60 (`empresaexemplo@mailgratis.example` publicado em `empresaexemplo.example`).
 
@@ -276,7 +277,7 @@ Nomes: `score_breakdown(data)` devolve o `ContactScore` com as parcelas descrita
 |---|---|---|
 | `CNPJ_EXACT` | 30 | Contato de site cujo vínculo empresa–domínio foi confirmado por CNPJ exato |
 | `HUMAN_REVIEW` | 30 | Vínculo confirmado na revisão manual reimportada |
-| `IMPORTED` | 30 | Contato de origem `IMPORT`: veio na linha daquele CNPJ. Também contato de origem `REGISTRY`: está no registro daquele CNPJ no cadastro da Receita (spec 00 §5.4.11, linha 1a; provisório) |
+| `IMPORTED` | 30 | Contato de origem `IMPORT`: veio na linha daquele CNPJ. Também contato de origem `REGISTRY`: veio na linha daquele CNPJ na lista do RadarLead, gravado pela T1 (ADR-0008; spec 00 §5.4.11, linha 1a; provisório) |
 | `CNPJ_ROOT` | 25 | Confirmado por CNPJ de outro estabelecimento da raiz, ou vínculo herdado (`inherited`) |
 | `TWO_SIGNALS` | 20 | Origem informada ou de e-mail + nome compatível, sem CNPJ |
 | `LLM_CORROBORATED` | 15 | Confirmado pelo matcher com corroboração determinística |
@@ -289,7 +290,7 @@ Nomes: `score_breakdown(data)` devolve o `ContactScore` com as parcelas descrita
 | `origin = SITE`, `has_evidence`, `published_on_company_domain = True` | 30 | A empresa publicou o canal no domínio que controla; há URL e trecho |
 | `origin = SITE`, `has_evidence`, `published_on_company_domain = False` | 20 | Publicado no site, mas em domínio de terceiro |
 | `origin = IMPORT` | 20 | Fornecido por quem importou a lista para aquele CNPJ; sem prova pública |
-| `origin = REGISTRY` | 15 | Declarado no cadastro da Receita: é oficial, mas costuma ser o contato do contador ou estar desatualizado |
+| `origin = REGISTRY` | 15 | E-mail ou telefone que veio na lista do RadarLead, gravado pela T1 (ADR-0008): a origem primeira do dado é desconhecida e ele pode estar desatualizado. O número é o do README §9 e fica como está no piloto (D5-2) |
 
 Ajuste por `looks_personal`: quando `looks_personal = True`, a parcela é `max(0, base − 10)` para **qualquer** origem (30 → 20, 20 → 10, 15 → 5). Motivo: endereço com cara de pessoa física é evidência mais fraca de canal da empresa; ele continua exportado e pontuando (ADR-0005), só fica abaixo do canal institucional de mesma origem. `deobfuscated` **não** altera o score: o endereço é o mesmo que o visitante lê. `published_on_company_domain` só é lido quando `origin = SITE`; em `IMPORT` e `REGISTRY` é ignorado. `has_evidence` não é exigido de `IMPORT` nem de `REGISTRY` (R18).
 
@@ -321,11 +322,11 @@ Ajuste por `looks_personal`: quando `looks_personal = True`, a parcela é `max(0
 
 **R17 — Suprimido nunca pontua.** `suppressed = True` → `total = 0`, as quatro parcelas em 0, `zero_reason = SUPPRESSED`. Prevalece sobre tudo, inclusive sobre R18. Vale para qualquer origem (`SITE`, `IMPORT`, `REGISTRY`) e qualquer marca: a regra **não mudou** com o ADR-0005.
 
-**R18 — Sem origem nunca pontua.** `origin is None`, **ou** `origin = SITE` sem `has_evidence` → `total = 0`, as quatro parcelas em 0, `zero_reason = NO_ORIGIN`. É a tradução de "score alto não supera ausência de origem" (README §9): contato de site sem URL e trecho de evidência não tem origem demonstrável. `IMPORT` e `REGISTRY` têm origem pela própria linha (a planilha e o cadastro) e pontuam sem `has_evidence`.
+**R18 — Sem origem nunca pontua.** `origin is None`, **ou** `origin = SITE` sem `has_evidence` → `total = 0`, as quatro parcelas em 0, `zero_reason = NO_ORIGIN`. É a tradução de "score alto não supera ausência de origem" (README §9): contato de site sem URL e trecho de evidência não tem origem demonstrável. `IMPORT` e `REGISTRY` têm origem pela própria linha da lista importada e pontuam sem `has_evidence`.
 
 **R19 — Teto por resultado inválido.** Verificação válida (R12) com estado `UNDELIVERABLE`, `SYNTAX_INVALID`, `DOMAIN_INVALID` (e-mail) ou `INVALID` (telefone) → `total = min(soma, 25)` e `cap = INVALID_CHECK`. As parcelas continuam informadas como calculadas (a soma delas pode exceder o total; é o único caso). Motivo: um endereço bem identificado, publicado e classificado, mas que não recebe, não pode aparecer acima de um contato não verificado.
 
-**R20 — Pureza e limites.** `score_contact` e `score_breakdown` não leem banco, rede, relógio, ambiente nem estado global (o `now` vem na entrada); não levanta exceção para nenhuma combinação de valores válidos dos enums; `department_confidence` fora de `[0, 1]` ou `NaN` é tratado como 0.0. Para toda entrada: `0 ≤ total ≤ 100`; sem `zero_reason` e sem `cap`, `total` é exatamente a soma das parcelas.
+**R20 — Pureza e limites.** `score_contact` e `score_breakdown` não leem banco, rede, relógio, ambiente nem estado global (o `now` vem na entrada); não levanta exceção para nenhuma combinação de valores válidos dos enums. `department_confidence` fora de `[0, 1]` ou `NaN` não chega pela construção normal: `ContactScoreInput` tem `Field(ge=0.0, le=1.0)` e levanta `ValidationError` antes (`app/domain/models.py`). Como defesa em profundidade, a função trata esses valores como 0.0 quando o modelo é montado sem validação (`ContactScoreInput.model_construct(...)`), em vez de levantar ou pontuar. Para toda entrada: `0 ≤ total ≤ 100`; sem `zero_reason` e sem `cap`, `total` é exatamente a soma das parcelas.
 
 **R21 — Sem valor de contato.** `ContactScoreInput` e `ContactScore` não têm campo de e-mail, telefone, domínio ou nome. A função não loga.
 
@@ -983,7 +984,8 @@ Texto de contexto: `"  Departamento  FINANCEIRO: "` → comparação com `depart
 **`test_score.py` (R12–R21)**
 
 - Cada linha das tabelas de R13, R14, R15 e R16, isolada.
-- Fronteiras de R16: confiança `0.70` → 15; `0.6999` → 8; `1.0` → 15; `-1`, `2`, `NaN` → tratadas como 0.0 (departamento específico → 8).
+- Fronteiras de R16: confiança `0.70` → 15; `0.6999` → 8; `1.0` → 15; `0.0` com departamento específico → 8.
+- R20, faixa da confiança (dois testes distintos): (a) `ContactScoreInput(..., department_confidence=v)` com `v` em `-1`, `2`, `float("nan")` → `pydantic.ValidationError` (o modelo recusa; nada chega ao score); (b) defesa em profundidade: a mesma entrada montada com `ContactScoreInput.model_construct(...)` (sem validação) e `v` em `-1`, `2`, `float("nan")`, departamento `SALES` → `score_breakdown(...).department == 8` (tratada como 0.0), sem exceção.
 - R15: verificação vencida zera qualquer estado **e não aplica o teto** (`UNDELIVERABLE` vencido → soma normal, `cap is None`); `check_expires_at == now` conta como vencida; `check_expires_at=None` com estado presente conta como válida; estado de telefone em contato de e-mail e vice-versa → 0, sem teto.
 - R14 (ADR-0005): as quatro linhas da tabela × `looks_personal` falso e verdadeiro (30/20, 20/10, 20/10, 15/5); a parcela nunca fica negativa; `published_on_company_domain=True` com `origin` `IMPORT` ou `REGISTRY` não muda os pontos (20 e 15); trocar `deobfuscated` não muda nenhum campo do `ContactScore`.
 - R17 e R18: cada um com todas as demais entradas no máximo; os dois juntos → `SUPPRESSED`; `origin=IMPORT` e `origin=REGISTRY` sem evidência **pontuam** (não exigem evidência de site); suprimido com `origin=REGISTRY` e suprimido com `looks_personal=True` → 0 e `SUPPRESSED`.
@@ -1048,7 +1050,7 @@ Resolvidos pela spec 00 e pelo ADR-0003 (não são mais pedido; ficam aqui só c
 
 | Tabela de derivação de `identity_basis`, `has_evidence` e `published_on_company_domain` | Escrita na spec 00 §5.4.11 (quem monta `ContactScoreInput` é a T8). **Conferida com R13 desta spec em 2026-12-21: coincide.** Ordem de avaliação de lá: `IMPORTED`, `HUMAN_REVIEW`, `CNPJ_ROOT` (herdado, ou só `CNPJ_SAME_ROOT`), `CNPJ_EXACT`, `LLM_CORROBORATED` (`decided_by = LLM`), `TWO_SIGNALS` (`decided_by = RULE` sem evidência de CNPJ), `NONE` |
 
-ADR-0005, já na spec 00: `ContactOrigin.REGISTRY`; `looks_personal` e `deobfuscated` em `ExtractedContact` e em `ContactScoreInput` (opcionais, padrão `False`); §5.4.11 linha 1a: origem `REGISTRY` → `identity_basis = IMPORTED` (provisório). Em aberto, fora da T5: quem chama o classificador para contatos `REGISTRY` e o que passa em `page_url` e `source_type`, que são obrigatórios em `ExtractedContact` (specs 00 e 02); enquanto ninguém chamar, eles ficam `UNKNOWN` como os importados.
+ADR-0005, já na spec 00: `ContactOrigin.REGISTRY`; `looks_personal` e `deobfuscated` em `ExtractedContact` e em `ContactScoreInput` (opcionais, padrão `False`); §5.4.11 linha 1a: origem `REGISTRY` → `identity_basis = IMPORTED` (provisório). Decidido em 2026-12-22 (D5-1), fora da T5: quem chama o classificador para os contatos da lista do RadarLead (`REGISTRY` e `IMPORT`) é a **T1**, numa tarefa pequena a abrir depois da T5 pronta; essa tarefa define o que passa em `page_url` e `source_type`, que são obrigatórios em `ExtractedContact`. Enquanto ela não existir, esses contatos ficam `UNKNOWN`.
 
 Nada pendente para a Fase 0. Depende de outra trilha: a tabela da spec 00 §5.4.11 só funciona se a T3 ligar ao vínculo, com `attach_evidence`, toda evidência que sustentou a decisão (em especial `CNPJ_EXACT` e `CNPJ_SAME_ROOT`); a spec 03 traz essa obrigação.
 
@@ -1076,14 +1078,36 @@ Nada pendente para a Fase 0. Depende de outra trilha: a tabela da spec 00 §5.4.
 
 1. **Pesos internos das parcelas.** O README §9 dá só os tetos (30/30/25/15). Esta spec fixou os degraus: identidade 30/25/20/15/0; publicação 30/20/0; entregabilidade 25/10/5/0 para e-mail e 15/5/0 para telefone; departamento 15/8/0. São escolhas defensáveis, não medidas. Confirmar ou ajustar antes de a T8 publicar o score.
 2. **Teto de 25 para resultado inválido (R19).** O README só exige zero para suprimido e sem origem. Sem o teto, um e-mail `UNDELIVERABLE` bem identificado chegaria a 75. Confirmar o teto, ou preferir zero, ou preferir nenhum teto.
-3. **Tabela de pontos por origem (ADR-0005).** O ADR manda pontuar por origem e não dá números. Proposta desta spec (R14): `SITE` no domínio da empresa 30, `SITE` em outro domínio 20, `IMPORT` 20 (antes 0; máximo do importado sobe de 70 para 90), `REGISTRY` 15. Confirmar ou ajustar. O README §9 ainda chama a parcela de "publicação institucional"; o nome do campo (`publication`) foi mantido.
-10. **`looks_personal` tira 10 pontos (ADR-0005).** Proposta desta spec: −10 na parcela de publicação, qualquer origem; `deobfuscated` não altera nada. Alternativa: não reduzir e deixar só a coluna para o operador filtrar.
-11. **Identidade de contato `REGISTRY`.** A spec 00 fixou `IMPORTED` (30 pontos) como provisório. Confirmar, ou criar um valor próprio em `IdentityBasis`.
 4. **Telefone nunca passa de 90.** Decorre de "formato válido não confirma linha ativa". Se o dono quiser escalas comparáveis entre e-mail e telefone, a parcela precisa de outra definição.
 5. **`GENERAL` vale 8 de 15.** "Departamento evidenciado" foi lido como "sabemos a que área pertence"; `contato@` é evidência de canal geral, não de área. Confirmar.
 6. **Departamentos que faltam.** `marketing@`, `imprensa@`, `comunicacao@`, `qualidade@`, `logistica@` e `engenharia@` são comuns e não têm valor no enum do README §6.6; saem `UNKNOWN` e inflam a métrica que decide sobre LLM. Opções: aceitar; mapear para `GENERAL`; ou criar departamentos (muda o README).
 7. **`suporte` é `TECHNOLOGY`.** Segue o README ("Tecnologia / suporte"), mas em muitas empresas `suporte@` é atendimento ao cliente. Idem `admin@` (`ADMIN` aqui; em muitas empresas é a caixa de TI). Confirmar.
 8. **Quem é dono da etapa `CONTACTS`.** O README §6 diz "T4 e T5". As specs 00, 04 e 05 decidem: o `StepHandler` é da T4 e a T5 só fornece o classificador. Falta só a confirmação do dono (auditoria D15).
-9. **Contatos importados são classificados?** No MVP ficam `UNKNOWN`: a T1 não chama o classificador, e `ExtractedContact` exige `page_url` e `source_type`, que um contato importado não tem. Efeito: 0 na parcela de departamento do score. A auditoria (D42) recomenda descontar da `unknown_rate` os contatos de origem `IMPORT`; como eles não entram em `contacts.department.*`, isso já acontece. Confirmar, ou pedir à Fase 0 um caminho de classificação para importados.
+
+As questões 1, 2 e 4–8 continuam com o dono; todas têm a proposta acima, que a spec já segue, e nenhuma impede o planejamento.
 
 Resolvidas pelo ADR-0003 e retiradas desta lista: quem decide "cara de pessoa física" (D06: T4); campos de `ContactScoreInput` e nome da função de score (D07: campos desta spec, `score_contact -> int`).
+
+Resolvidas em 2026-12-22 (auditoria `docs/auditorias/2026-12-22-specs-05-07-08.md`, M5-2 e D5-1) e retiradas da lista de abertas:
+
+- **3. Tabela de pontos por origem.** Fixada pelo README §9: "publicação por origem até 30 (site no domínio da empresa 30, outro site ou importação 20, cadastro da Receita 15; −10 se `looks_personal`)". É a tabela de R14. Onde o README diz "cadastro da Receita", leia-se origem `REGISTRY` (hoje, a lista do RadarLead; D5-2).
+- **10. `looks_personal` tira 10 pontos.** Fixado pelo README §9 (mesma frase); `deobfuscated` não altera nada.
+- **11. Identidade de contato `REGISTRY`.** Respondida, em caráter provisório, pela spec 00 §5.4.11 linha 1a: `IMPORTED` (30 pontos).
+- **9. Contatos da lista são classificados?** D5-1: sim, por uma tarefa da T1 aberta depois da T5 pronta (só as regras de parte local se aplicam). Até lá ficam `UNKNOWN`, com 0 na parcela de departamento e fora dos contadores `contacts.department.*`.
+
+## Correções do auditor e decisões (2026-12-22)
+
+Fonte: `docs/auditorias/2026-12-22-specs-05-07-08.md`. O dono adotou a proposta recomendada em todas as decisões.
+
+| Id | O que mudou nesta spec | Onde |
+|---|---|---|
+| M5-1 | `department_confidence` é `float = Field(ge=0.0, le=1.0)` (conferido em `app/domain/models.py:189`). Valor fora da faixa ou `NaN` levanta `ValidationError` na construção; o tratamento "como 0.0" é defesa em profundidade, testada com `model_construct` | §4, R20, §8 (`test_score.py`) |
+| M5-2 | Questões 3, 10 e 11 saíram de "abertas" (README §9; spec 00 §5.4.11 linha 1a). Removida a frase sobre "publicação institucional" | Questões ao dono |
+| M5-3 | Contato `REGISTRY` é gravado pela **T1** a partir da lista do RadarLead (e-mail, telefone, telefone 2); o WhatsApp da lista entra como `IMPORT` (ADR-0008; `app/services/ingestion/companies.py`). Saiu a justificativa "costuma ser do contador" | §4, R6, R13, R14, R18, §12 |
+| M5-4 | Cabeçalho cita o ADR-0008 | Cabeçalho |
+| D5-1 | Contatos da lista passam a ser classificados por uma tarefa pequena **na T1**, depois da T5 pronta, chamando `deps.classifier.classify`. Não muda o código nem o plano da T5 | §2 (Fora), R6, §12, questão 9 |
+| D5-2 | Os 15 pontos de `REGISTRY` e os 20 de `IMPORT` ficam como no README §9 durante o piloto; mede-se a taxa de entrega por origem antes de mexer. Nenhuma constante muda | R14 |
+
+Não alterado de propósito: os dois `.feature` da T5 e as cópias deles na seção 7. Os nomes de cenário e de step com "cadastro da Receita" são contrato aprovado e continuam valendo; descrevem a entrada `REGISTRY` (sem página, sem contexto), que hoje vem da lista do RadarLead.
+
+Pedidos a arquivo congelado: nenhum.

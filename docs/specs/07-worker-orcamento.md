@@ -1,10 +1,12 @@
 # 07 — Worker e orçamento (T7)
 
 > Dono: T7. Lê: README §2, §4, §5, §6 (tabela de etapas e "Duas passadas"), §9, §10 (criação de job e estimativa), §11, §12, §13, §15; `00-fase0-contratos.md`.
-> Status: rascunho
+> Status: aprovada (dono, 2026-12-22) — com as decisões da auditoria docs/auditorias/2026-12-22-specs-05-07-08.md
+> Alinhada aos ADR-0008/0009 e à decisão D4-1 da auditoria 03-04-06 (2026-12-22). Ver "Correções do auditor e decisões (2026-12-22)" no fim.
+> Depende do pedido `docs/pedidos/f0-001-usage-stage-lib.md` (P7-1, aprovado em 2026-12-22, em implementação por outro agente): só a parcela `VALIDATE_PAID` da estimativa (R17) depende dele.
 > Alinhada à spec 00, ao ADR-0003 e ao ADR-0004 (ressalvas da verificação: V01, V06, V07, V08, V11, N1, N2, N4) em 2026-12-21
 
-Onde este texto e a spec 00 divergirem, **vale a spec 00**. Nomes de função, erro, constante e contador citados aqui são os da 00 (§5.1, §5.3, §5.4, §5.5, §5.7, §5.9, §10).
+Onde este texto e a spec 00 divergirem, **vale a spec 00**, com duas exceções decididas pelo dono em 2026-12-22, em que valem as features aprovadas e esta spec (o texto da 00 §5.9 foi corrigido): a tentativa devolvida no desligamento (D7-1, R22) e a falha na gravação do desfecho (D7-2, R26). Nomes de função, erro, constante e contador citados aqui são os da 00 (§5.1, §5.3, §5.4, §5.5, §5.7, §5.9, §10).
 
 ## 1. Objetivo
 
@@ -49,7 +51,7 @@ app/worker/admission.py       # admissão de jobs e finalização (R2, R15, R16)
 app/worker/seeding.py         # semeadura paginada (R3)
 app/worker/executor.py        # execução de um item: handler, tempo máximo, desfecho (R5, R7, R9–R11)
 app/worker/retry.py           # compute_retry_delay (pura) (R9)
-app/worker/job_state.py       # can_transition (pura) e cancel_job (R1, R12)                     [caminho fixo]
+app/worker/job_state.py       # can_transition (pura, a escrever) e cancel_job (já implementado na Fase 0; a T7 só testa) (R1, R12)  [caminho fixo]
 app/worker/budget.py          # build_budget_gate e PostgresBudgetGate (R13, R14, R18, R23)     [caminho fixo]
 app/worker/limits.py          # build_rate_limits e InMemoryRateLimits (R19, R20, R25)          [caminho fixo]
 app/worker/estimate.py        # estimate_job (R17)                                              [caminho fixo]
@@ -150,7 +152,7 @@ set_job_status(session, job_id, status, *, now, expected=None) -> bool    # comp
 mark_job_finished(session, job_id, *, now) -> bool                        # só finished_at de job PAUSED_BUDGET
 increment_counters(session, job_id, counters) -> None                     # valida no catálogo; soma atômica
 set_seed_progress(session, job_id, *, cursor, done, now) -> None          # jobs.seed_cursor / jobs.seeded_at
-reserve_budget(session, job_id, amount) -> bool                           # um UPDATE; exige job RUNNING
+reserve_budget(session, job_id, amount) -> bool                           # um UPDATE; exige job RUNNING. Com amount == 0 devolve True SEM olhar o status (R13)
 settle_budget(session, job_id, *, reserved, actual) -> None
 release_budget(session, job_id, amount) -> None
 settle_orphan_reservations(session, *, now) -> list[tuple[UUID, Decimal]]
@@ -163,12 +165,16 @@ fail_exhausted_leases(session, *, now, max_attempts=JOB_ITEM_MAX_ATTEMPTS,
                       error_code="WORKER_MAX_ATTEMPTS_EXCEEDED") -> list[ClaimedItem]
 complete_item(session, item, *, status, now, next_step=None, counters=None) -> bool     # DONE | SKIPPED + próximo item
 fail_item(session, item, *, error_code, now, counters=None) -> bool
+    # levanta ValueError se error_code não casa job_items.ERROR_CODE_RE
 schedule_retry(session, item, *, next_retry_at, error_code, now, refund_attempt=False, counters=None) -> bool
-    # lê o job com FOR SHARE: job fora de RUNNING/PAUSED_BUDGET -> item CANCELLED; item pago em job PAUSED_BUDGET -> WAITING_BUDGET
+    # lê o job com FOR NO KEY UPDATE: job fora de RUNNING/PAUSED_BUDGET -> item CANCELLED; item pago em job PAUSED_BUDGET -> WAITING_BUDGET
+    # NÃO valida error_code: quem valida é o executor, antes de chamar (R10)
 mark_waiting_budget(session, item, *, now, counters=None) -> bool
+    # job fora de RUNNING/PAUSED_BUDGET: item -> CANCELLED, counters NÃO somados, devolve True (R15)
 park_paid_items(session, job_id: UUID | None, *, now) -> int     # itens abertos pagos -> WAITING_BUDGET; None = varredura dos jobs PAUSED_BUDGET
-cancel_open_items(session, job_id: UUID | None, *, now) -> int   # itens abertos -> CANCELLED; None = varredura dos jobs CANCELLED
+cancel_open_items(session, job_id: UUID | None, *, now) -> int   # itens abertos -> CANCELLED; None = varredura de todo job fora de {RUNNING, PAUSED_BUDGET}
     # "item aberto" (00 §5.7): PENDING, ou RUNNING com locked_until < now
+ERROR_CODE_RE                                                    # constante pública: ^[A-Z][A-Z0-9_]{0,63}$
 count_items_by_status(session, job_id) -> dict[JobItemStatus, int]
 count_pending(session, job_id, step) -> int
 
@@ -177,13 +183,17 @@ list_companies_for_seeding(session, import_id, *, after_cnpj, limit) -> list[See
 count_companies(session, import_id) -> int
 
 # app/repositories/provider_usage.py
-record_usage(...)    # linha de uso na entrada da cobrança, custo real nulo
-settle_usage(...)    # preenche unidades e custo reais
+record_usage(session, data: ProviderUsageCreate, *, now) -> UUID
+    # linha de uso na entrada da cobrança, custo real nulo; devolve o id da linha. ProviderUsageCreate: app.repositories.types
+settle_usage(session, usage_id, *, units, actual_cost_usd, metadata_minimized) -> None
+    # preenche unidades e custo reais. metadata_minimized: Mapping[str, str | int | float | bool] na assinatura,
+    # mas o corpo chama validate_metadata (app/core/usage.py): só chaves da lista permitida, e bool/float são recusados.
+    # Na prática passe só str e int; Decimal vira str antes (R14)
 ```
 
 `extend_lease` existe na 00 e a T7 **não** o usa no MVP: `STEP_TIMEOUT_SECONDS` (330) é menor que `JOB_ITEM_LEASE_SECONDS` (420), então nenhuma etapa viva perde a posse (seção 14). `has_open_free_items` também existe na 00 e a T7 não precisa dele: a condição de fim do job pausado é a da 00 §5.2, lida com `count_items_by_status` (R15).
 
-Três comportamentos de que esta spec depende estão **dentro** das funções da 00 §5.7 (ADR-0004, V06 e V07) e não são reimplementados no worker: `schedule_retry` aplica a regra de job cancelado ou pausado lendo o job com `FOR SHARE` na mesma transação; `park_paid_items` e `cancel_open_items` tratam também o item `RUNNING` com posse vencida e, com `job_id=None`, varrem todos os jobs `PAUSED_BUDGET` / `CANCELLED`. O worker só decide **quando** chamar, e a 00 §5.7 já diz quando: as duas varreduras numa transação, uma vez por ciclo, imediatamente antes de `fail_exhausted_leases` (R12, R15, passo 1 do ciclo).
+Três comportamentos de que esta spec depende estão **dentro** das funções da 00 §5.7 (ADR-0004, V06 e V07) e não são reimplementados no worker: `schedule_retry` aplica a regra de job cancelado ou pausado lendo o job com `FOR NO KEY UPDATE` (`_lock_job_status`) na mesma transação; `park_paid_items` e `cancel_open_items` tratam também o item `RUNNING` com posse vencida e, com `job_id=None`, varrem: `park_paid_items`, todos os jobs `PAUSED_BUDGET`; `cancel_open_items`, **todo job fora de {`RUNNING`, `PAUSED_BUDGET`}** (cancelado, `FAILED`, concluído). O worker só decide **quando** chamar, e a 00 §5.7 já diz quando: as duas varreduras numa transação, uma vez por ciclo, imediatamente antes de `fail_exhausted_leases` (R12, R15, passo 1 do ciclo).
 
 Dublês da Fase 0 usados nos testes (00 §5.8, §9.1): `FrozenClock` (`advance`, `set`, `slept`), `FakeStepHandler(step, result=)` (`calls`, `set_result`, `set_error`), `FakeBudgetGate`, `FakeRateLimits`; fixtures `clock`, `settings`, `tariffs`, `deps`, `handlers`, `db_session`, `session_factory`, `committed_session_factory`, `make_company`, `cnpj_factory`, `log_lines`.
 
@@ -212,6 +222,7 @@ async def estimate_job(deps: Deps, *, import_id: UUID, max_companies: int | None
 # app/worker/job_state.py
 async def cancel_job(deps: Deps, job_id: UUID) -> bool: ...
 # usado pela T8 em POST /jobs/{id}/cancel; True se a transição aconteceu; False se o job já era terminal ou não existe
+# JÁ IMPLEMENTADO na Fase 0 (app/worker/job_state.py), com o comportamento de R12: a T7 não reescreve, só testa (seção 8)
 
 # ---------- Internos da trilha (ninguém de fora importa; podem mudar de forma, desde que os testes da seção 8 passem) ----------
 
@@ -246,7 +257,11 @@ async def seed_next_page(deps: Deps, job: JobRow) -> bool: ...   # semeia uma p�
 
 # app/worker/runner.py
 class Worker:
-    def __init__(self, deps: Deps, handlers: Mapping[Step, StepHandler], *, rng: random.Random | None = None) -> None: ...
+    def __init__(self, deps: Deps, handlers: Mapping[Step, StepHandler], *, rng: random.Random | None = None,
+                 step_timeout_seconds: float | None = None,     # None = STEP_TIMEOUT_SECONDS lida na construção
+                 shutdown_grace_seconds: float | None = None,   # None = SHUTDOWN_GRACE_SECONDS
+                 idle_sleep_seconds: float | None = None) -> None: ...   # None = WORKER_IDLE_SLEEP_SECONDS
+    # as três durações são medidas pelo tempo do laço de eventos, não pelo Clock (D7-3; "Tempo do laço e Clock", seção 6)
     async def start(self) -> None: ...            # recuperação de partida (R23)
     async def run_cycle(self) -> int: ...         # um ciclo: admite, semeia, reserva e dispara; devolve nº de itens disparados
     async def drain(self) -> None: ...            # espera as tarefas em andamento
@@ -303,7 +318,17 @@ Como a página, o contador e o cursor são gravados na mesma transação, uma qu
 - `ClaimedItem.locked_until` é o token de posse. `complete_item`, `fail_item`, `schedule_retry` e `mark_waiting_budget` só gravam se o item ainda é `RUNNING` com aquele `locked_until`; senão devolvem `False` **sem nenhum efeito**. Ao receber `False`, o worker loga `worker.item.lease_lost`, soma `worker.lease_lost` (1) com `increment_counters` e não faz mais nada com o item: nem etapa seguinte, nem os contadores que a etapa devolveu.
 - Item `RUNNING` com posse vencida volta a ser reservável (R4), com nova contagem de tentativa.
 - Item `RUNNING` com posse vencida e `attempt_count >= JOB_ITEM_MAX_ATTEMPTS`: `fail_exhausted_leases(session, now=…)` (todo ciclo, antes de reservar) marca `FAILED` com `error_code="WORKER_MAX_ATTEMPTS_EXCEEDED"`; o worker loga um `worker.item.failed` por item devolvido.
-- Cada execução de handler roda sob `asyncio.timeout(STEP_TIMEOUT_SECONDS)`; o estouro é tratado como erro retentável de código `WORKER_STEP_TIMEOUT` (R9) e soma `worker.timeouts`. `STEP_TIMEOUT_SECONDS` (330) `<` `JOB_ITEM_LEASE_SECONDS` (420) é conferido na partida (`ConfigError` se alguém mudar as constantes para valores que não fecham). Não há renovação de posse.
+- Cada execução de handler roda sob `asyncio.timeout(step_timeout_seconds)` (a duração do construtor do `Worker`; padrão `STEP_TIMEOUT_SECONDS`), medido pelo **tempo do laço de eventos**, não pelo `Clock` (D7-3); o estouro é tratado como erro retentável de código `WORKER_STEP_TIMEOUT` (R9) e soma `worker.timeouts`. `step_timeout_seconds` (330) `<` `JOB_ITEM_LEASE_SECONDS` (420) é conferido na partida (`ConfigError` se alguém mudar as constantes, ou injetar uma duração, que não fecha). Não há renovação de posse.
+
+**Tempo do laço e `Clock` (D7-3).** O `FrozenClock` dos testes avança o relógio dentro de `sleep` e **não cede** o controle ao laço de eventos (`app/core/clock.py`); `asyncio.timeout` mede o tempo real do laço. Por isso há duas famílias de tempo, e elas não se misturam:
+
+| Medido pelo tempo do laço (`asyncio.timeout` / `asyncio.wait(..., timeout=…)`) | Medido pelo `Clock` |
+|---|---|
+| tempo máximo da etapa (`step_timeout_seconds`, R5) | `now` de toda gravação (`clock.now()`) |
+| prazo do desligamento (`shutdown_grace_seconds`, R22) | `next_retry_at` do retry (R9) |
+| espera do laço ocioso de `run_worker` (`idle_sleep_seconds`) | balde de tokens e `defer_provider` (`clock.monotonic()`, `clock.sleep`, R20) |
+
+As três durações da coluna da esquerda são parâmetros do construtor do `Worker` (padrão = as constantes da 00 §5.3). `run_until_idle` e `run_worker` (assinaturas fixas) usam sempre o padrão. Os testes constroem o `Worker` direto e injetam durações mínimas (por exemplo `0.01`) junto com um handler preso num `asyncio.Event`; nenhum teste espera os valores de produção. O `Worker` nunca chama `asyncio.sleep` nem `clock.sleep` para essas três esperas.
 
 **R6 — Concorrência.** O worker mantém no máximo `MAX_COMPANY_CONCURRENCY` tarefas de item ao mesmo tempo. Em cada ciclo, `vagas = MAX_COMPANY_CONCURRENCY - tarefas em andamento`; só reserva `vagas` itens (nunca reserva item que não vai executar já). Por construção (R7 e o único `(job_id, company_id, step)`), uma empresa tem no máximo um item não terminal por job.
 
@@ -343,8 +368,11 @@ Tabela normativa: 00 §5.4.10. O executor monta `StepContext(job_id, job_item_id
 | estoura `STEP_TIMEOUT_SECONDS` | como retentável de código `WORKER_STEP_TIMEOUT` | `worker.timeouts` | R5, R9 |
 | levanta `AppError` não retentável | `fail_item(error_code=e.code)` | — | R10 |
 | levanta outra exceção | `fail_item(error_code="UNEXPECTED")` | — | R10 |
+| levanta `asyncio.CancelledError` por conta própria (a tarefa **não** foi cancelada pelo worker: `asyncio.current_task().cancelling() == 0`) | `fail_item(error_code="UNEXPECTED")` | — | R10 (D7-4) |
 | não há handler para a etapa | `fail_item(error_code="WORKER_HANDLER_NOT_REGISTERED")` | — | R10 |
-| é cancelado pelo desligamento | `schedule_retry(next_retry_at=None, error_code=None, refund_attempt=True)` | — | R22 |
+| é cancelado pelo desligamento (`cancelling() > 0`) | `schedule_retry(next_retry_at=None, error_code=None, refund_attempt=True)`, em qualquer tentativa, inclusive a última | — | R22 (D7-1) |
+
+Se a **gravação** do desfecho falhar, vale R26.
 
 `BudgetExceededError` é testado **antes** das outras classes de `AppError`. Contadores de `result.counters` só são gravados em `DONE`/`SKIPPED`. Qualquer chamada que devolva `False` cai em R5 (posse perdida). O executor não fecha cobrança de ninguém: a saída do `async with deps.budget.charge(...)` já liquida ou libera (R14).
 
@@ -358,7 +386,11 @@ se retry_after não é nulo:  delay = max(delay, min(retry_after, retry_after_ca
 
 Com `base=2`: 1ª falha → [2, 4) s; 2ª → [4, 6) s. `next_retry_at = now + delay`; `schedule_retry(item, next_retry_at=…, error_code=e.code, counters={"worker.retries": 1, …})`. No máximo `JOB_ITEM_MAX_ATTEMPTS = 3` execuções por item; a terceira falha temporária grava `fail_item` com o `error_code` da última falha. `Retry-After` negativo ou não finito é ignorado. A tentativa já foi contada na reserva (R4); `schedule_retry` sem `refund_attempt` não a devolve.
 
-**R10 — Erro definitivo.** `AppError` não retentável (`PermanentError` e subclasses, como `ProviderPermanentError`, `ProviderAuthError`, `TariffNotFoundError`) → `fail_item(error_code=e.code)`, sem nova execução. Exceção que não é `AppError` → `fail_item(error_code="UNEXPECTED")`; o log leva só o nome da classe da exceção e a pilha **sem** mensagem nem variáveis (a mensagem pode conter dado pessoal); o worker continua. Etapa sem handler no mapa → `WORKER_HANDLER_NOT_REGISTERED`. `error_code` gravado segue sempre o padrão da 00 §5.1.3; código fora do padrão vindo de um handler é trocado por `WORKER_INVALID_ERROR_CODE` **antes** de chamar o repositório (que levantaria `ValueError`), mantendo o tratamento da classe da exceção (retentável continua retentável).
+**R10 — Erro definitivo.** `AppError` não retentável (`PermanentError` e subclasses, como `ProviderPermanentError`, `ProviderAuthError`, `TariffNotFoundError`) → `fail_item(error_code=e.code)`, sem nova execução. Exceção que não é `AppError` → `fail_item(error_code="UNEXPECTED")`; o log leva só o nome da classe da exceção e a pilha **sem** mensagem nem variáveis (a mensagem pode conter dado pessoal); o worker continua. Etapa sem handler no mapa → `WORKER_HANDLER_NOT_REGISTERED`. `error_code` gravado segue sempre o padrão da 00 §5.1.3; código fora do padrão vindo de um handler é trocado por `WORKER_INVALID_ERROR_CODE` **antes** de chamar o repositório, mantendo o tratamento da classe da exceção (retentável continua retentável). A validação é do executor, com a constante pública `job_items.ERROR_CODE_RE` (`ERROR_CODE_RE.fullmatch(code)`), nos **dois** caminhos: só `fail_item` levanta `ValueError` para código fora do padrão; `schedule_retry` **não valida** e gravaria o código ruim. `asyncio.CancelledError` levantado pelo próprio handler, sem que o worker tenha cancelado a tarefa (`asyncio.current_task().cancelling() == 0`), é defeito do handler: `fail_item(error_code="UNEXPECTED")` (D7-4).
+
+**Sem releitura do job depois da reserva (D7-4).** O executor **não** confere o status do job entre a reserva e a chamada do handler (a checagem `_return_if_stale` do worker mínimo da Fase 0 não é mantida). Motivo: `charge` já recusa cobrança em job que não está `RUNNING` (R13) e R12b aceita terminar o que começou. Efeito aceito: um item gratuito reservado no instante do cancelamento ainda executa uma vez.
+
+**Falha definitiva corta a cadeia (D7-5).** Item `FAILED` em `DOMAIN_FREE`, `DOMAIN_PAID` ou `CONTACTS` (erro permanente, terceira falha retentável ou `WORKER_STEP_TIMEOUT` na terceira tentativa) não gera etapa seguinte: a empresa fica sem `VALIDATE_FREE` neste job, mesmo tendo contatos da lista (ADR-0008). O worker **não** cria `VALIDATE_FREE` nesse caso (não há tabela de encadeamento no worker). A proteção é dos handlers: pela decisão D4-1 da auditoria 03-04-06 (e D3-5), o handler desiste antes do tempo da etapa na última tentativa e devolve `DONE` com a etapa seguinte. Quantas empresas param assim é medida do piloto (itens `FAILED` por etapa, em `job_items`).
 
 **R11 — `SKIPPED` por validade.** Quem decide que o dado está dentro da validade é o handler. Para o worker, `SKIPPED` é conclusão normal: `complete_item(status=SKIPPED, …)`, com etapa seguinte e contadores como em `DONE`. Não há contador do worker para isso: a contagem de `SKIPPED` por etapa sai de `job_items` (`count_items_by_step_status`, 00 §5.7). É o que faz a segunda passada (job pago sobre o mesmo lote) atravessar as etapas gratuitas sem refazê-las.
 
@@ -366,9 +398,9 @@ Com `base=2`: 1ª falha → [2, 4) s; 2ª → [4, 6) s. `next_retry_at = now + d
 
 - (a) não reserva itens de job `CANCELLED` (`claim_items` só entrega de job `RUNNING` ou `PAUSED_BUDGET`);
 - (b) deixa terminar as etapas já em execução e grava seu desfecho; `complete_item` não cria etapa seguinte em job cancelado;
-- (c) item devolvido à fila em job cancelado (retry de R9 ou desligamento de R22): a regra está **dentro de `schedule_retry`** (00 §5.7; ADR-0004, V07). A função lê o job com `FOR SHARE` na mesma transação da gravação e, se ele não está `RUNNING` nem `PAUSED_BUDGET` (cancelado ou terminado), o item termina `CANCELLED` em vez de `PENDING`. A trava fecha a corrida com `cancel_job`: ou o retry vê o job já cancelado, ou o cancelamento espera o retry confirmar e o `cancel_open_items` dele encontra o item `PENDING`. O executor **não** lê `get_job` nem chama `cancel_open_items` depois do retry; trata o `True` devolvido como em qualquer outro caso;
+- (c) item devolvido à fila em job cancelado (retry de R9 ou desligamento de R22): a regra está **dentro de `schedule_retry`** (00 §5.7; ADR-0004, V07). A função lê o job com `FOR NO KEY UPDATE` na mesma transação da gravação e, se ele não está `RUNNING` nem `PAUSED_BUDGET` (cancelado ou terminado), o item termina `CANCELLED` em vez de `PENDING`. A trava fecha a corrida com `cancel_job`: ou o retry vê o job já cancelado, ou o cancelamento espera o retry confirmar e o `cancel_open_items` dele encontra o item `PENDING`. O executor **não** lê `get_job` nem chama `cancel_open_items` depois do retry; trata o `True` devolvido como em qualquer outro caso;
 - (d) cobrança aberta é fechada pela saída do `charge` (R14); a liquidação vale mesmo em job cancelado;
-- (e) item `RUNNING` cujo dono morreu, com a posse vencendo **depois** do cancelamento (V06): `claim_items` nunca o devolve (job cancelado não entrega itens), então quem o encerra é a varredura `cancel_open_items(None, now=…)` da 00 §5.7, que o worker chama no passo 1 de cada ciclo, na mesma transação de `park_paid_items(None, now=…)` e **antes** de `fail_exhausted_leases` (assim o item termina `CANCELLED`, não `FAILED`). A varredura é idempotente e não toca item com posse válida. O worker não escreve varredura própria nem lista jobs cancelados.
+- (e) item `RUNNING` cujo dono morreu, com a posse vencendo **depois** do cancelamento (V06): `claim_items` nunca o devolve (job cancelado não entrega itens), então quem o encerra é a varredura `cancel_open_items(None, now=…)` da 00 §5.7, que o worker chama no passo 1 de cada ciclo, na mesma transação de `park_paid_items(None, now=…)` e **antes** de `fail_exhausted_leases` (assim o item termina `CANCELLED`, não `FAILED`). Com `job_id=None` a varredura cobre **todo job fora de {`RUNNING`, `PAUSED_BUDGET`}**, não só os `CANCELLED`: o item de worker morto em job `FAILED` (falha de coordenação, R16) ou já concluído também termina `CANCELLED`. A varredura é idempotente e não toca item com posse válida. O worker não escreve varredura própria nem lista jobs cancelados.
 
 Job `QUEUED` cancelado nunca é semeado.
 
@@ -378,10 +410,10 @@ Job `QUEUED` cancelado nunca é semeado.
 
 1. `units < 1` → `ValueError`.
 2. `estimated = tariffs.cost(provider, operation, units, clock.now().date())`; sem tarifa vigente → `TariffNotFoundError` (definitivo; falha fechada), antes de tocar no banco e antes de qualquer chamada ao provedor.
-3. **Numa única transação**: `jobs.reserve_budget(session, job_id, estimated)` e, se devolveu `True`, `provider_usage.record_usage(…)` com custo real nulo. `reserve_budget` devolveu `False` (sem saldo, **ou job que não está `RUNNING`**) → desfaz a transação e levanta `BudgetExceededError`, **sem linha de uso**.
+3. **Numa única transação**: `jobs.reserve_budget(session, job_id, estimated)` e, se devolveu `True`, `provider_usage.record_usage(…)` com custo real nulo. `reserve_budget` devolveu `False` (sem saldo, **ou job que não está `RUNNING`**) → desfaz a transação e levanta `BudgetExceededError`, **sem linha de uso**. `record_usage(session, ProviderUsageCreate(...), now=…)` devolve o `UUID` da linha, que o gate guarda para a saída (R14).
 4. Publica o `Charge` em `current_charge` e o devolve ao bloco `async with`.
 
-A checagem e o incremento são o mesmo `UPDATE` (dentro de `reserve_budget`): nenhuma leitura seguida de escrita. Custo estimado zero nunca é recusado. Com `job_id=None` (linha de comando, fora de job): não há reserva; só a linha de uso é gravada e liquidada.
+A checagem e o incremento são o mesmo `UPDATE` (dentro de `reserve_budget`): nenhuma leitura seguida de escrita. Custo estimado zero nunca é recusado: com valor 0, `reserve_budget` devolve `True` **sem olhar o status do job** (`app/repositories/jobs.py`), então cobrança de custo zero é concedida também em job pausado, cancelado ou terminado. Nenhuma regra desta spec pede recusa no custo zero, e o `PostgresBudgetGate` **não** acrescenta checagem de status própria; se um dia uma regra pedir, a checagem é do gate, não do repositório. Com `job_id=None` (linha de comando, fora de job): não há reserva; só a linha de uso é gravada e liquidada.
 
 **R14 — Liquidação e liberação na saída.** Na **saída** do `async with`, numa transação, protegida por `asyncio.shield` (para valer também quando a tarefa é cancelada):
 
@@ -393,17 +425,24 @@ A checagem e o incremento são o mesmo `UPDATE` (dentro de `reserve_budget`): ne
 | exceção, com `charge.reported` verdadeiro | como na saída normal | como na saída normal | idem (a chamada foi cobrada) |
 | exceção (inclusive `CancelledError`), sem `reported` | 0 | 0 | `release_budget(estimated)` + `settle_usage` com 0 e 0 |
 
-`charge.metadata` vai para `metadata_minimized` da linha de uso. A exceção do bloco é relançada como veio. `current_charge` volta ao valor anterior. Chamada sem resposta fica registrada com 0 unidades e custo 0 (README §13). Não existe `reserve`/`reconcile`/`release` público, nem `Reservation`, nem `release_open_for_current_item`: quem abre a cobrança é o handler, com `async with deps.budget.charge(...)`, e a saída do bloco sempre fecha.
+`charge.metadata` vai para `metadata_minimized` da linha de uso. Deveres do gate na saída (ADR-0006, D1/P2):
+
+- **antes** de gravar, marca `charge.settled = True`: daí em diante `Charge.report` levanta `RuntimeError` ("report após a liquidação"), e um `report_usage` tardio não muda nada;
+- converte todo valor `Decimal` de `charge.metadata` em `str` antes de passar a `settle_usage` (a coluna é JSON); `str` e `int` passam como estão;
+- lê `charge.actual_units` e `charge.actual_cost_usd` já **somados**: `Charge.report` acumula entre chamadas (duas chamadas `report_usage(units=1)` no mesmo bloco dão 2 unidades); o gate não soma de novo;
+- `settle_usage(session, usage_id, units=…, actual_cost_usd=…, metadata_minimized=…)` recebe o `usage_id` guardado na entrada.
+
+A exceção do bloco é relançada como veio. `current_charge` volta ao valor anterior. Chamada sem resposta fica registrada com 0 unidades e custo 0 (README §13). Não existe `reserve`/`reconcile`/`release` público, nem `Reservation`, nem `release_open_for_current_item`: quem abre a cobrança é o handler, com `async with deps.budget.charge(...)`, e a saída do bloco sempre fecha.
 
 `remaining(job_id)` = `budget_usd - spent_usd - reserved_usd` lido de `get_job` (nunca negativo; job inexistente → `Decimal("0")`). É informativo: ninguém decide gastar com base nele.
 
 **R15 — Pausa por orçamento (D04).** Quando um handler levanta `BudgetExceededError`, o executor faz, **numa transação**:
 
-1. `mark_waiting_budget(item, now=…, counters={"worker.budget_denied": 1})` — o item vai a `WAITING_BUDGET` (terminal para o item), com `error_code="BUDGET_EXCEEDED"`. A tentativa não é devolvida.
+1. `mark_waiting_budget(item, now=…, counters={"worker.budget_denied": 1})` — o item vai a `WAITING_BUDGET` (terminal para o item), com `error_code="BUDGET_EXCEEDED"`. A tentativa não é devolvida. Caso do job que já saiu de {`RUNNING`, `PAUSED_BUDGET`} (cancelado no meio da etapa): a própria função deixa o item `CANCELLED` (sem `error_code`), **não soma** os contadores e devolve `True`; o executor segue os passos 2 e 3 do mesmo jeito (o passo 2 devolve `False` e o 3 só age em job `PAUSED_BUDGET`) e não trata esse `True` como posse perdida.
 2. `set_job_status(job_id, PAUSED_BUDGET, now=…, expected={RUNNING})` — se outra tarefa já pausou, devolve `False` e segue.
 3. `park_paid_items(job_id, now=…)` — 00 §5.7: todo item de `PAID_STEPS` do job que esteja `PENDING`, ou `RUNNING` com posse vencida, vai a `WAITING_BUDGET` (sem `error_code`).
 
-Daí em diante: itens de etapas gratuitas continuam sendo reservados e executados; a semeadura continua (R3); `claim_items` não entrega etapa paga de job pausado; etapa paga nova criada por R7 já nasce `WAITING_BUDGET`. Item pago que estava em execução na hora da pausa e é devolvido à fila (retry de R9 ou desligamento de R22) também é estacionado, e a regra está **dentro de `schedule_retry`** (00 §5.7; ADR-0004, V07): a função lê o job com `FOR SHARE` e, se ele está `PAUSED_BUDGET` e o item é de `PAID_STEPS`, o item termina `WAITING_BUDGET` em vez de `PENDING`. O executor não lê `get_job` nem chama `park_paid_items` depois do retry (mesma forma de R12c). Assim um job pausado nunca guarda item pago `PENDING`. Etapa paga já em execução no momento da pausa termina normalmente (a cobrança dela já estava aberta) ou recebe `BudgetExceededError` na próxima cobrança.
+Daí em diante: itens de etapas gratuitas continuam sendo reservados e executados; a semeadura continua (R3); `claim_items` não entrega etapa paga de job pausado; etapa paga nova criada por R7 já nasce `WAITING_BUDGET`. Item pago que estava em execução na hora da pausa e é devolvido à fila (retry de R9 ou desligamento de R22) também é estacionado, e a regra está **dentro de `schedule_retry`** (00 §5.7; ADR-0004, V07): a função lê o job com `FOR NO KEY UPDATE` e, se ele está `PAUSED_BUDGET` e o item é de `PAID_STEPS`, o item termina `WAITING_BUDGET` em vez de `PENDING`. O executor não lê `get_job` nem chama `park_paid_items` depois do retry (mesma forma de R12c). Assim um job pausado nunca guarda item pago `PENDING`. Etapa paga já em execução no momento da pausa termina normalmente (a cobrança dela já estava aberta) ou recebe `BudgetExceededError` na próxima cobrança.
 
 A empresa cujo item pago ficou `WAITING_BUDGET` **não ganha etapa seguinte neste job** (ADR-0004, 07 Q8; 00 §5.4.10). Consequência explícita: com `DOMAIN_PAID` em `WAITING_BUDGET` a empresa não chega a `VALIDATE_FREE`, então **os contatos importados dela não são validados neste job**. Retomar é criar outro job sobre o mesmo lote (README §10).
 
@@ -432,7 +471,7 @@ Falha de coordenação: exceção não prevista ao coordenar **um** job (semeadu
 |---|---|
 | `companies` | número de empresas do universo (inclusive `INELIGIBLE` e `NOT_IN_REGISTRY`) |
 | `by_step[Step.DOMAIN_PAID]` | `S + L`, onde `S` = empresas `ELIGIBLE` com `FREE_EXHAUSTED` **mais** empresas com `eligibility = PENDING`, ou `ELIGIBLE` com `domain_state = PENDING` (teto: ainda sem passada gratuita), se `search_enabled`, senão 0; `L` = empresas `ELIGIBLE` com `REVIEW_REQUIRED`, se `llm_enabled`, senão 0. Empresas `INELIGIBLE` e `NOT_IN_REGISTRY` nunca entram |
-| `by_step[Step.VALIDATE_PAID]` | se `email_verification_enabled`: e-mails **distintos por `value_hash`** dos contatos das empresas `ELIGIBLE` do universo (próprios + de domínios com vínculo `CONFIRMED`), com verificação `NOT_CHECKED` de `stage="free_passed"` dentro da validade ou `TEMPORARY_ERROR` de `stage="provider"`, fora da lista de supressão e fora de domínio com `catch_all = true`; senão 0 |
+| `by_step[Step.VALIDATE_PAID]` | se `email_verification_enabled`: e-mails **distintos por `value_hash`** dos contatos das empresas `ELIGIBLE` do universo (próprios + de domínios com vínculo `CONFIRMED`), com verificação `NOT_CHECKED` de `stage="free_passed"` dentro da validade ou `TEMPORARY_ERROR` de `stage="provider"`, fora da lista de supressão e fora de domínio com `catch_all = true`; senão 0. O marcador é `contact_checks.metadata_minimized["stage"]`, gravado pela T6; a chave `stage` só é aceita por `validate_metadata` depois do pedido `docs/pedidos/f0-001-usage-stage-lib.md` (P7-1, aprovado em 2026-12-22) |
 | `estimated_cost_usd["search"]` | `S × tarifa(<provedor de busca>, "search") × MAX_SEARCHES_PER_COMPANY` |
 | `estimated_cost_usd["llm"]` | se `llm_enabled`: `by_step[DOMAIN_PAID] × tarifa(<provedor de IA>, "match")` (teto: toda empresa que chega à etapa paga pode ir ao matcher uma vez; tarifa por chamada, D11); senão 0 |
 | `estimated_cost_usd["email_verification"]` | `by_step[VALIDATE_PAID] × tarifa(<provedor de verificação>, "verify")` |
@@ -464,13 +503,13 @@ Falha de coordenação: exceção não prevista ao coordenar **um** job (semeadu
 | `worker.timeouts` | item falhou com exceção `ProviderTimeoutError`, ou estourou `STEP_TIMEOUT_SECONDS` |
 | `worker.budget_denied` | `BudgetExceededError` recebido (R15) |
 | `worker.lease_lost` | gravação recusada por posse perdida (R5) |
-| `worker.job_errors` | falha de coordenação do job (R16) |
+| `worker.job_errors` | falha de coordenação do job (R16), somado pelo worker. **Também** somado pelo repositório, sem ação do worker: quando `claim_items` encontra job cuja coluna `options` não valida como `JobOptions`, ele marca todos os itens abertos desse job como `FAILED`/`UNEXPECTED`, soma `worker.job_errors` (+1 por job) e não devolve esses itens (00 §5.7). O worker não repete a soma |
 
 - A classificação de 429 e de tempo esgotado é **pela classe** da exceção (`isinstance`), nunca pelo sufixo do código: `RetryableError("SEARCH_RATE_LIMIT")` não soma `worker.rate_limited`.
 - As chaves de `StepResult.counters` (`registry.*`, `domain.*`, `contacts.*`, `email.*`, `phone.*` …) são repassadas como vieram a `complete_item`, só em `DONE`/`SKIPPED`. `StepResult` já as validou ao ser construído; o worker não filtra nem renomeia.
 - **Não** são contadores (00 §10): itens por etapa e estado, `SKIPPED` e erros por etapa (saem de `job_items`), custos (saem de `jobs.reserved_usd`/`spent_usd` e `provider_usage`). Não existem `items.<STEP>.<STATUS>`, `companies_seeded`, `retries`, `rate_limited_429`, `job_error.<CODE>`.
 
-**R22 — Desligamento gracioso.** `stop` acionado (`SIGTERM`/`SIGINT`) → `request_shutdown()`: o worker para de admitir, semear e reservar; espera as tarefas em andamento por até `SHUTDOWN_GRACE_SECONDS` (pelo `Clock`); as que não terminarem são canceladas (`task.cancel()`). Para cada tarefa cancelada: a saída do `charge` libera a cobrança aberta (R14: 0 unidades, custo 0) e o executor — em bloco protegido por `asyncio.shield` — devolve o item com `schedule_retry(item, next_retry_at=None, error_code=None, refund_attempt=True)` (volta a `PENDING`, sem tentativa descontada e sem prazo de posse). Sai com código 0. Estados de job não mudam no desligamento. Segundo sinal → `request_shutdown(immediate=True)`: cancela tudo e sai sem esperar; o que não der tempo de devolver volta pela expiração da posse (R5). O `stop_grace_period` do Compose (45 s, 00 §3.3) cobre os 30 s mais a devolução.
+**R22 — Desligamento gracioso.** `stop` acionado (`SIGTERM`/`SIGINT`) → `request_shutdown()`: o worker para de admitir, semear e reservar; espera as tarefas em andamento por até `shutdown_grace_seconds` (duração do construtor do `Worker`, padrão `SHUTDOWN_GRACE_SECONDS`; medida pelo **tempo do laço**, com `asyncio.wait(tarefas, timeout=…)`, não pelo `Clock` — D7-3); as que não terminarem são canceladas (`task.cancel()`). Para cada tarefa cancelada: a saída do `charge` libera a cobrança aberta (R14: 0 unidades, custo 0) e o executor — em bloco protegido por `asyncio.shield` — devolve o item com `schedule_retry(item, next_retry_at=None, error_code=None, refund_attempt=True)` (volta a `PENDING`, sem tentativa descontada e sem prazo de posse). **A tentativa é sempre devolvida (D7-1)**, em qualquer tentativa, inclusive a terceira: o item devolvido pelo desligamento nunca termina `FAILED` com `WORKER_MAX_ATTEMPTS_EXCEEDED`, e um deploy não queima tentativas. O `_give_back` do worker mínimo da Fase 0 (sem reembolso, e `FAILED` na última tentativa) **não** é mantido. Item que derruba o processo continua coberto por `fail_exhausted_leases` (R5), porque aí a posse vence sem devolução. Sai com código 0. Estados de job não mudam no desligamento. Segundo sinal → `request_shutdown(immediate=True)`: cancela tudo e sai sem esperar; o que não der tempo de devolver volta pela expiração da posse (R5). O `stop_grace_period` do Compose (45 s, 00 §3.3) cobre os 30 s mais a devolução.
 
 **R23 — Retomada após queda (A14).** Nenhum estado necessário para continuar vive só em memória. Na partida (`start()`), antes do primeiro ciclo:
 
@@ -482,6 +521,13 @@ Handlers são idempotentes (README §18.8), então repetir uma etapa cujo result
 
 **R24 — Logs.** JSON por linha via `get_logger` (chaves fixas `ts`, `level`, `logger`, `event`, 00 §5.1.4), com, quando houver, `job_id`, `job_item_id`, `company_id`, `step`, `attempt`, `error_code`, `duration_ms`. O worker nunca loga mensagem de exceção de handler, razão social, e-mail, telefone, nem conteúdo de `StepResult` além dos nomes de contador. O worker também não loga CNPJ — não por máscara (CNPJ nunca é mascarado no projeto), mas porque só trabalha com `company_id`.
 
+**R26 — Falha ao gravar o desfecho (D7-2).** A etapa rodou e a transação que grava o desfecho (qualquer linha da tabela "Desfechos de um item") levantou exceção:
+
+1. Erro transitório de banco — SQLSTATE `40P01` (impasse) ou `40001` (serialização), lido de `error.orig.sqlstate` (ou `pgcode`), como em `_is_transient_db_error` do worker mínimo da Fase 0: a transação é desfeita e a **mesma gravação** é repetida, até **3 tentativas** no total, logando `worker.record_retry` (`attempt`) a cada repetição. O handler **não** é chamado de novo.
+2. Qualquer outra exceção, ou a terceira falha transitória: a transação é desfeita, o worker loga `worker.record_failed` (só o nome da classe) e **não grava mais nada no item**. O item continua `RUNNING`; quando a posse vence ele é reservado e executado de novo (R5), e `fail_exhausted_leases` o encerra se as tentativas acabarem. O worker **não** chama `fail_item(UNEXPECTED)` aqui (era o comportamento do worker mínimo da Fase 0).
+
+É o que o cenário aprovado `@R7` "concluir a etapa e criar a seguinte é uma única operação" exige (item não fica `DONE` e volta a ser executado depois que a posse expira). Repetir a etapa não duplica gasto porque os handlers pagos são idempotentes por validade e cache (README §18.8; R23). A tarefa do item termina sem levantar; o ciclo segue.
+
 ### Ciclo do worker (`run_cycle`), na ordem
 
 1. Numa transação: `park_paid_items(None)` e `cancel_open_items(None)` (varreduras da 00 §5.7; R15, R12e). Depois `fail_exhausted_leases` (R5) — nesta ordem.
@@ -492,7 +538,7 @@ Handlers são idempotentes (README §18.8), então repetir uma etapa cujo result
 
 Os passos 3 e 5 rodam por job dentro de um `try` próprio (falha de coordenação, R16).
 
-`run_worker`: repete `run_cycle`; se o ciclo não disparou nada, espera `WORKER_IDLE_SLEEP_SECONDS` (ou o término de alguma tarefa, ou o `stop`, o que vier primeiro) pelo `Clock`. Erro de banco no ciclo: log `worker.cycle.error`, espera `WORKER_IDLE_SLEEP_SECONDS` e tenta de novo (não derruba o processo).
+`run_worker`: repete `run_cycle`; se o ciclo não disparou nada, espera `idle_sleep_seconds` (padrão `WORKER_IDLE_SLEEP_SECONDS`), ou o término de alguma tarefa, ou o `stop`, o que vier primeiro — pelo **tempo do laço** (`asyncio.wait({espera do stop, *tarefas}, timeout=idle_sleep_seconds, return_when=FIRST_COMPLETED)`), não pelo `Clock` (D7-3): com `FrozenClock`, `clock.sleep` voltaria na hora sem ceder ao laço e o laço giraria sem parar. Erro de banco no ciclo: log `worker.cycle.error`, a mesma espera, e tenta de novo (não derruba o processo).
 
 ## 7. Cenários de aceite (BDD)
 
@@ -507,6 +553,8 @@ Vocabulário dos cenários → contrato:
 | "processa o job até o fim" | repetir `run_until_idle`, avançando o `FrozenClock` até o próximo `next_retry_at`, até o job sair de `RUNNING` |
 | "processa o job até não haver mais itens executáveis" | repetir `run_until_idle`, avançando o `FrozenClock` até o próximo `next_retry_at`, até uma chamada devolver 0 sem item agendado nem página a semear (serve para job que termina `PAUSED_BUDGET`) |
 | "item RUNNING com prazo de posse vencido" em job pausado ou cancelado | estado escrito direto no banco pelo step (`status = RUNNING`, `locked_until` no passado), como nos cenários de `fila_e_posse.feature` |
+| "a etapa X demora mais que STEP_TIMEOUT_SECONDS" (D7-3) | `Worker(deps, handlers, step_timeout_seconds=0.01)` construído pelo step, com um `BlockingHandler` preso num `asyncio.Event` que nunca é acionado; o step chama `run_cycle()` + `drain()`. Não usa `FrozenClock.advance` para vencer o tempo da etapa |
+| "a etapa não termina dentro do prazo de desligamento" / "o prazo se esgota" (D7-3) | `Worker(deps, handlers, shutdown_grace_seconds=0.01)` com `BlockingHandler`; o step chama `request_shutdown()` e `shutdown()` |
 | "o worker semeia o job por completo" | admitir o job e chamar `seed_next_page` até `seeded_at` ficar preenchido, **sem executar itens** (o limiar de fila de R3 é do ciclo) |
 | "a semeadura do job fica marcada como terminada" | `jobs.seeded_at` preenchido |
 | "a etapa X devolve DONE propondo a etapa Y" | handler falso devolve `StepResult(outcome=DONE, next_step=Y)`; "não propõe etapa seguinte" = `next_step=None` |
@@ -1569,14 +1617,14 @@ Funcionalidade: Retomada após queda e desligamento gracioso
 
 ## 8. Testes unitários obrigatórios (TDD)
 
-Em `tests/unit/t7/`. Sem rede, sem `sleep` real (`FrozenClock`). Funções puras (`job_state`, `retry`, `limits`) são testadas sem banco. O que grava (`executor`, `budget`, `seeding`, `admission`, `estimate`, `runner`) é testado contra o Postgres de teste com a fixture `db_session`/`session_factory` da Fase 0 (transação desfeita ao final) e as funções reais de `app/repositories/` — **não** escreva repositório falso em memória: a regra está no SQL da Fase 0, e um falso só testaria o falso. Para verificar "qual função foi chamada", observe o estado no banco.
+Em `tests/unit/t7/`. Sem rede, sem `sleep` real (`FrozenClock`). Exceção única (D7-3): tempo da etapa, prazo de desligamento e espera ociosa são do laço de eventos; os testes deles injetam durações de no máximo `0.05` s no construtor do `Worker` e prendem o handler num `asyncio.Event`. Funções puras (`job_state`, `retry`, `limits`) são testadas sem banco. O que grava (`executor`, `budget`, `seeding`, `admission`, `estimate`, `runner`) é testado contra o Postgres de teste com a fixture `db_session`/`session_factory` da Fase 0 (transação desfeita ao final) e as funções reais de `app/repositories/` — **não** escreva repositório falso em memória: a regra está no SQL da Fase 0, e um falso só testaria o falso. Para verificar "qual função foi chamada", observe o estado no banco.
 
 **`test_job_state.py`**
 
 - `can_transition` para **todos** os 49 pares de estados: verdadeiro exatamente nos 9 pares da tabela de R1 (`QUEUED → FAILED` é falso).
 - `allowed_sources(CANCELLED) == {QUEUED, RUNNING, PAUSED_BUDGET}`; `allowed_sources(FAILED) == {RUNNING, PAUSED_BUDGET}`; `allowed_sources(QUEUED) == ∅`.
 - Todo estado de `TERMINAL_JOB_STATUSES` tem conjunto de saída vazio; `PAUSED_BUDGET` não está em `TERMINAL_JOB_STATUSES`.
-- `cancel_job`: job `RUNNING` com 2 itens `PENDING` e 1 `WAITING_BUDGET` → `True`, `finished_at` preenchido, os 2 `PENDING` viram `CANCELLED`, o `WAITING_BUDGET` não muda; job `COMPLETED` → `False`; job inexistente → `False`; segunda chamada → `False`.
+- `cancel_job` (já implementado na Fase 0; estes testes só conferem o comportamento, nenhum código de produção novo): job `RUNNING` com 2 itens `PENDING` e 1 `WAITING_BUDGET` → `True`, `finished_at` preenchido, os 2 `PENDING` viram `CANCELLED`, o `WAITING_BUDGET` não muda; job `COMPLETED` → `False`; job inexistente → `False`; segunda chamada → `False`.
 
 Não há `test_pipeline.py` na T7: `resolve_next_step` e `STEP_PRIORITY` são da Fase 0 e testados lá (00 §8).
 
@@ -1601,7 +1649,12 @@ Não há `test_pipeline.py` na T7: `resolve_next_step` e `STEP_PRIORITY` são da
 - `PermanentError` → `FAILED`, uma execução, `worker.retries` 0.
 - `RuntimeError("contato@exemplo.example")` → `FAILED`/`UNEXPECTED`; `log_lines` sem o texto.
 - `BudgetExceededError` → item `WAITING_BUDGET` com `error_code="BUDGET_EXCEEDED"`, `attempt_count` não devolvido, job `PAUSED_BUDGET`, outros itens pagos `PENDING` do job viram `WAITING_BUDGET`, `worker.budget_denied` +1; segunda ocorrência com o job já pausado não levanta e soma +1.
-- Handler mais lento que `STEP_TIMEOUT_SECONDS` (relógio falso) → retry com `error_code="WORKER_STEP_TIMEOUT"`, `worker.timeouts` +1.
+- Handler mais lento que o tempo da etapa: `step_timeout_seconds=0.01` injetado e handler preso num `asyncio.Event` (não é o relógio falso que vence o tempo; D7-3) → retry com `error_code="WORKER_STEP_TIMEOUT"`, `worker.timeouts` +1; na tentativa 3 → `FAILED` com `WORKER_STEP_TIMEOUT` e nenhuma etapa seguinte (D7-5).
+- Handler levanta `asyncio.CancelledError` por conta própria (sem `task.cancel()` do worker) → item `FAILED` com `UNEXPECTED`; a tarefa do item não propaga o cancelamento (D7-4).
+- `BudgetExceededError` com o job já `CANCELLED` → item `CANCELLED`, `worker.budget_denied` não muda, job continua `CANCELLED`, nenhuma exceção (R15 passo 1).
+- R26, erro transitório: a gravação do desfecho levanta erro com SQLSTATE `40P01` nas 2 primeiras vezes e passa na terceira (o teste embrulha `session_factory` ou a função de gravação) → item `DONE`, o handler foi chamado **uma** vez, 2 eventos `worker.record_retry`.
+- R26, erro persistente: a gravação levanta `40001` três vezes, ou levanta `RuntimeError` uma vez → item continua `RUNNING` com o mesmo `locked_until`, `error_code` nulo, **não** `FAILED`; evento `worker.record_failed`; depois de avançar o `FrozenClock` além da posse, o ciclo seguinte reserva e executa o item de novo.
+- Código fora do padrão em erro **retentável** (`RetryableError` com `error_code="codigo invalido!"`) → o item reagendado tem `error_code="WORKER_INVALID_ERROR_CODE"` no banco (o executor validou com `ERROR_CODE_RE` antes de `schedule_retry`, que não valida).
 - Etapa sem handler → `FAILED` com `WORKER_HANDLER_NOT_REGISTERED`.
 - Posse perdida (o teste muda `locked_until` do item no banco antes de o handler devolver) → item intacto, nenhuma etapa seguinte, contadores do handler não somados, `worker.lease_lost` +1, evento `worker.item.lease_lost` logado.
 - Job `CANCELLED` no momento da conclusão → item `DONE`, nenhuma etapa seguinte.
@@ -1624,7 +1677,8 @@ Não há `test_pipeline.py` na T7: `resolve_next_step` e `STEP_PRIORITY` são da
 - Saldo insuficiente → `BudgetExceededError`, `reserved_usd` não muda, **nenhuma** linha de uso; saldo exatamente igual → concede.
 - Job `QUEUED`, `PAUSED_BUDGET`, `CANCELLED`, `COMPLETED` → `BudgetExceededError`.
 - Sem tarifa → `TariffNotFoundError`; `reserved_usd` não muda; nenhuma linha de uso.
-- Custo estimado zero (provedor `fake`) em job sem saldo → concede.
+- Custo estimado zero (provedor `fake`) em job sem saldo → concede; custo zero em job `PAUSED_BUDGET` ou `CANCELLED` → também concede (`reserve_budget` não olha o status com valor 0; R13).
+- Deveres da saída (ADR-0006): depois do bloco, `charge.settled is True` e `charge.report(units=1)` levanta `RuntimeError`; `report_usage(metadata={"credits": Decimal("1.5")})` → `metadata_minimized["credits"] == "1.5"` (texto); duas chamadas `report_usage(units=1)` no mesmo bloco → linha de uso com 2 unidades.
 - `job_id=None` → nenhuma mudança em `jobs`; uma linha de uso com `job_id` nulo, liquidada na saída.
 - `units=0` → `ValueError`.
 - Depois do bloco, `current_charge.get()` volta a `None`; duas cobranças em tarefas asyncio distintas não enxergam uma à outra.
@@ -1632,7 +1686,7 @@ Não há `test_pipeline.py` na T7: `resolve_next_step` e `STEP_PRIORITY` são da
 - Recuperação de órfã (`Worker.start`): job com uma linha de uso de custo real nulo e `reserved_usd = 0.005` → `reserved_usd` 0, `spent_usd` +0.005, a mesma linha com custo real 0.005 e `metadata_minimized["outcome"] == "orphan"`, nenhuma linha nova.
 - Aritmética só com `Decimal`; `Decimal("0.0039") × 3 == Decimal("0.0117")` exato.
 
-**`test_limits.py`** (`FrozenClock`; nos testes de espera, uma subclasse local cujo `sleep` avança o relógio)
+**`test_limits.py`** (`FrozenClock` da Fase 0, sem subclasse: `FrozenClock.sleep` **já** avança o relógio. O que ele não faz é ceder ao laço de eventos; quando o teste precisa que outra tarefa rode enquanto uma espera, o próprio teste cede com `await asyncio.sleep(0)`)
 
 - Os cenários da seção 7.7, mais: reentrada no mesmo host ou na mesma chave exclusiva pela mesma tarefa **bloqueia** (não é reentrante — documentado); `defer_provider` com `seconds <= 0`, `nan` ou `inf` é ignorado; balde não acumula além de `burst` depois de ocioso; cancelar uma tarefa que espera token não consome token nem prende o semáforo; cancelar uma tarefa que espera uma chave exclusiva não prende a chave; a limpeza de hosts nunca remove host ocupado; `exclusive("a")` não ocupa `host("a")` nem `provider("a")`.
 - `build_rate_limits(settings, clock=clock)` devolve objeto com os quatro métodos; `provider("brave")` usa `PROVIDER_LIMITS["brave"]`; `provider("provedor-desconhecido")` usa `DEFAULT_PROVIDER_LIMIT`.
@@ -1658,6 +1712,8 @@ Não há `test_pipeline.py` na T7: `resolve_next_step` e `STEP_PRIORITY` são da
 - Ordem do passo 1: item pago `RUNNING` de posse vencida **com 3 tentativas contadas** em job `PAUSED_BUDGET` → termina `WAITING_BUDGET`, não `FAILED` (a varredura roda antes de `fail_exhausted_leases`); o análogo em job `CANCELLED` → `CANCELLED`.
 - Perder a corrida para o cancelamento (`set_job_status` devolve `False`) não levanta.
 - Falha de coordenação (o teste faz `seed_next_page` levantar para um job) → aquele job `FAILED`, `worker.job_errors` 1, itens `PENDING` dele `CANCELLED`; o outro job do mesmo ciclo segue.
+- Varredura ampla (M7-2): job `FAILED` com um item `RUNNING` de posse vencida → o ciclo deixa o item `CANCELLED`.
+- Job com `options` inválido gravado direto no banco (por exemplo `{"search_enabled": "talvez"}`), `RUNNING`, com 2 itens `PENDING` → depois de um ciclo os 2 itens estão `FAILED` com `UNEXPECTED`, `worker.job_errors` do job vale 1 (somado por `claim_items`, não pelo worker) e o outro job do ciclo segue.
 
 **`test_estimate.py`** (dados criados com `make_company` no `db_session`)
 
@@ -1669,7 +1725,9 @@ Não há `test_pipeline.py` na T7: `resolve_next_step` e `STEP_PRIORITY` são da
 - Rodízio entre dois e três jobs; job sem itens reserváveis não bloqueia os outros.
 - `run_until_idle` devolve o número de itens executados; com `max_items=3` executa 3 e para; com fila vazia devolve 0; item com `next_retry_at` no futuro não prende a chamada.
 - `request_shutdown()` → nenhuma reserva depois; tarefas terminam; `shutdown()` retorna.
-- Prazo esgotado → tarefas canceladas, itens de volta a `PENDING` com `attempt_count` devolvido e `locked_until` nulo.
+- Prazo esgotado (`shutdown_grace_seconds=0.01` injetado, handler preso num `asyncio.Event`) → tarefas canceladas, itens de volta a `PENDING` com `attempt_count` devolvido e `locked_until` nulo.
+- D7-1: o mesmo com o item na **terceira** tentativa (`attempt_count = 3` antes do desligamento) → volta a `PENDING` com `attempt_count = 2`; não fica `FAILED` nem recebe `WORKER_MAX_ATTEMPTS_EXCEEDED`.
+- Laço ocioso: `run_worker` com fila vazia, `idle_sleep_seconds` não injetável por ali (usa o padrão), e `stop` acionado pelo teste logo depois → retorna em seguida (a espera acorda com o `stop`); com `FrozenClock`, `clock.slept` continua vazio (a espera ociosa não usa o `Clock`).
 - `run_worker` com `stop` já acionado → faz a recuperação de partida e sai sem reservar.
 - Erro de banco em `run_cycle` dentro de `run_worker` → logado (`worker.cycle.error`), laço continua.
 - Constantes incoerentes (`STEP_TIMEOUT_SECONDS >= JOB_ITEM_LEASE_SECONDS`, via `monkeypatch`) → `ConfigError` na partida.
@@ -1711,7 +1769,7 @@ Códigos que a T7 grava em `job_items.error_code` ou levanta (prefixos `WORKER_`
 
 Limites (constantes da 00 §5.3): `JOB_ITEM_MAX_ATTEMPTS = 3`; posse 420 s; etapa 330 s; página de semeadura 500; `Retry-After` e `defer_provider` aceitos até 3.600 s; mapa de hosts até 10.000 entradas; contadores só do catálogo.
 
-Eventos de log: `worker.start`, `worker.stop`, `worker.cycle.error`, `worker.job.admitted`, `worker.job.seeded` (`created`, `done`), `worker.job.finished` (`status`), `worker.job.paused_budget`, `worker.job.error`, `worker.item.done|skipped|retry|failed|waiting_budget` (`step`, `attempt`, `error_code`, `duration_ms`), `worker.item.lease_lost`, `worker.item.released_on_shutdown`, `budget.charged|settled|released|denied` (`provider`, `operation`, valores em dólar), `budget.orphan_settled`, `ratelimit.deferred` (`provider`, `seconds`).
+Eventos de log: `worker.start`, `worker.stop`, `worker.cycle.error`, `worker.job.admitted`, `worker.job.seeded` (`created`, `done`), `worker.job.finished` (`status`), `worker.job.paused_budget`, `worker.job.error`, `worker.item.done|skipped|retry|failed|waiting_budget` (`step`, `attempt`, `error_code`, `duration_ms`), `worker.item.lease_lost`, `worker.item.released_on_shutdown`, `worker.record_retry` (`attempt`) e `worker.record_failed` (R26; nomes da 00 §5.9), `budget.charged|settled|released|denied` (`provider`, `operation`, valores em dólar), `budget.orphan_settled`, `ratelimit.deferred` (`provider`, `seconds`).
 
 **Nunca logado:** mensagem de exceção de handler, razão social, e-mail, telefone, URL de provedor, chave de `exclusive` (pode conter hash de contato), conteúdo de `options` além dos três booleanos.
 
@@ -1738,7 +1796,11 @@ A T7 não toca dado de contato: só IDs, etapas, estados e valores em dólar.
 
 ## 12. Pedidos à Fase 0
 
-**Nada pendente.** A spec 00 (versão alinhada à auditoria de 2026-12-21) atendeu todos os pedidos que esta spec fazia. O SQL de referência que ficava aqui foi removido: o SQL da fila e do orçamento é da Fase 0 (D05) e está descrito na 00 §5.7. A tabela abaixo é só o mapa "o que eu pedia → onde está", para quem conhecia a versão anterior.
+**Um pedido, aprovado e em implementação (2026-12-22):** `docs/pedidos/f0-001-usage-stage-lib.md` (P7-1, compartilhado com a T6) acrescenta `stage` e `lib` às chaves aceitas por `validate_metadata` (`app/core/usage.py`). Sem ele a T6 levanta `ValueError` ao gravar o marcador e a parcela `VALIDATE_PAID` da estimativa (R17) não tem o que contar. O resto da T7 não depende do pedido: o planejador pode quebrar a trilha já e deixar a tarefa dessa parcela por último. A T7 não edita `app/core/usage.py`.
+
+Texto da spec 00 corrigido em 2026-12-22 (sem pedido, por decisão do dono): §5.9, desligamento com tentativa devolvida (D7-1) e falha na gravação do desfecho (D7-2); §5.7, `FOR SHARE` → `FOR NO KEY UPDATE` nas linhas de `complete_item` e `schedule_retry` (M7-1).
+
+Fora isso, a spec 00 (versão alinhada à auditoria de 2026-12-21) atendeu todos os pedidos que esta spec fazia. O SQL de referência que ficava aqui foi removido: o SQL da fila e do orçamento é da Fase 0 (D05) e está descrito na 00 §5.7. A tabela abaixo é só o mapa "o que eu pedia → onde está", para quem conhecia a versão anterior.
 
 | Pedido antigo | Como a 00 atendeu |
 |---|---|
@@ -1754,7 +1816,7 @@ A T7 não toca dado de contato: só IDs, etapas, estados e valores em dólar.
 | Configurações novas | constantes em `app/domain/constants.py`, não variáveis de ambiente; posse 420 s e etapa 330 s |
 | Fixture de banco com commit real | `committed_session_factory` (00 §9.1) |
 | Wiring e Compose | `build_deps`, `build_handlers` (00 §5.10); `stop_grace_period: 45s` (00 §3.3) |
-| Stubs nos caminhos fixos | 00 §5.9: `run_until_idle`, `run_worker`, `build_budget_gate`, `build_rate_limits`, `estimate_job`, `cancel_job` |
+| Stubs nos caminhos fixos | 00 §5.9: `run_until_idle`, `run_worker`, `build_budget_gate`, `build_rate_limits`, `estimate_job`. `cancel_job` **não é stub**: já está implementado na Fase 0 (`app/worker/job_state.py`) e a T7 só o testa |
 | `companies.import_id` na reimportação | D01: a empresa passa a apontar para a importação mais recente |
 | Steps BDD compartilhados | 00 §9.2 |
 
@@ -1763,14 +1825,14 @@ Se, durante a implementação, faltar algo em caminho congelado, abra `docs/pedi
 ## 13. Critério de pronto
 
 - `make lint type test` verde, sem rede; todos os cenários da seção 7 (inclusive `@lento`, contra o Postgres do Compose) e todos os casos da seção 8 passando.
-- Cobertura ≥ 85% de linhas em `app/worker/`; R1 a R25 citadas em ao menos um teste.
-- Nenhum `asyncio.sleep`, `time.sleep`, `time.time`, `time.monotonic`, `datetime.now` ou `random.` global em `app/worker/` (verificado por `grep` no CI da trilha): tempo só pelo `Clock`, aleatoriedade só pelo `rng` injetado.
+- Cobertura ≥ 85% de linhas em `app/worker/`; R1 a R26 citadas em ao menos um teste (R26 não tem tag própria nos `.feature`: é coberta pelo cenário aprovado `@R7` "concluir a etapa e criar a seguinte é uma única operação" e pelos casos de `test_executor.py`).
+- Nenhum `asyncio.sleep`, `time.sleep`, `time.time`, `time.monotonic`, `datetime.now` ou `random.` global em `app/worker/` (verificado por `grep` no CI da trilha): data, hora, agendamento e balde de tokens só pelo `Clock`, aleatoriedade só pelo `rng` injetado. Permitidos, e só para as três durações de D7-3 (tempo da etapa, prazo de desligamento, espera ociosa): `asyncio.timeout(...)` e `asyncio.wait(..., timeout=...)` em `executor.py` e `runner.py`.
 - Nenhum literal de preço em `app/worker/`; nenhuma instrução `INSERT`, `UPDATE` ou `DELETE` em `app/worker/` (só os `SELECT` de `estimate.py`).
 - Nenhuma chave de contador em `app/worker/` fora de `worker.*` do catálogo; nenhuma ocorrência de `plan_next`, `reserve(`, `reconcile(`, `Reservation`, `BudgetExhausted`, `RetryableStepError`, `PermanentStepError`, `MAX_ITEM_ATTEMPTS`, `verify_email` no código da trilha.
 - As assinaturas dos caminhos fixos (seção 5) continuam idênticas às da 00 §5.9.
 - Teste de queda e retomada (`retomada_e_desligamento.feature`) e de orçamento sob concorrência (`orcamento.feature`, 50 tarefas) executados 20 vezes seguidas sem falha intermitente.
 - `python -m app.worker` sobe com os stubs da Fase 0, processa um job gratuito de ponta a ponta com handlers stub e encerra com `SIGTERM` em menos de `SHUTDOWN_GRACE_SECONDS`.
-- T8 avisada de que `estimate_job` e `cancel_job` deixaram de ser stub.
+- T8 avisada de que `estimate_job` deixou de ser stub (`cancel_job` já era real desde a Fase 0).
 
 ## 14. Fora de escopo e decisões adiadas
 
@@ -1799,7 +1861,39 @@ Continuam abertas (a auditoria as lista como D17 a D23, com recomendação, mas 
 2. **Reserva órfã conta como gasto** (D18). Após queda, a cobrança aberta é liquidada pelo estimado (conservador; no máximo `MAX_COMPANY_CONCURRENCY` chamadas). A alternativa é devolver ao saldo, com risco de subcontar. Proposta: manter como gasto.
 3. **`max_companies` conta empresas semeadas** (D19), inclusive as que a etapa `REGISTRY` vai descartar como inativas ou ausentes da Receita, e a estimativa informa `companies` no mesmo critério. Proposta: sim.
 4. **Estimativa de IA por teto** (D23). Uma chamada ao matcher por empresa que chega a `DOMAIN_PAID`, à tarifa por chamada de `config/tariffs.toml`. Proposta: aceitar.
-5. **Falha definitiva encerra a cadeia da empresa no job** (D20). Se `CONTACTS` falha (site fora do ar por 3 tentativas), os contatos importados da empresa não são validados neste job. Proposta: aceitar no MVP e medir no piloto.
+5. **Falha definitiva encerra a cadeia da empresa no job** (D20). **Decidida em 2026-12-22 (D7-5): mantido o corte.** Se `DOMAIN_*` ou `CONTACTS` falha em definitivo, os contatos da lista da empresa não são validados neste job; a proteção é dos handlers (D3-5/D4-1) e o piloto mede quantas empresas param assim.
 6. **Mesma empresa em dois jobs ativos** (D21). Nada impede dois jobs de processarem a mesma empresa ao mesmo tempo; a segurança vem da idempotência dos handlers e de `exclusive`. Proposta: aceitar no MVP.
 7. **`make test` "sem rede" × Postgres** (auditoria A22). `docs/processo/02-bdd-e-tdd.md` diz que os testes de aceite rodam no Postgres do Compose e também que `@lento` significa "exige Postgres". Esta spec marca `@lento` só onde são necessárias várias conexões com commit real; os demais usam `db_session`. Proposta: corrigir o documento de processo nesse sentido.
-8. **Item de worker morto em job `FAILED`** (nova, resíduo de V06). A varredura `cancel_open_items(None)` da 00 cobre jobs `CANCELLED`. Num job que foi a `FAILED` por falha de coordenação (R16), um item que estava `RUNNING` em posse de um worker que morreu depois disso não é reservado de novo nem varrido, e fica `RUNNING`. Exige duas falhas seguidas (coordenação e queda do processo). Proposta: aceitar no MVP e, se o piloto mostrar o caso (invariante i09 da spec 09), pedir à Fase 0 que a varredura cubra todo job fora de `RUNNING`/`PAUSED_BUDGET`.
+
+Resolvida em 2026-12-22 (M7-3) e retirada das abertas:
+
+- **8. Item de worker morto em job `FAILED`.** Não é mais lacuna: a varredura `cancel_open_items(None)` do código congelado já cobre **todo job fora de {`RUNNING`, `PAUSED_BUDGET`}** (`app/repositories/job_items.py`), inclusive `FAILED`. O item termina `CANCELLED` no ciclo seguinte à posse vencer (R12e; caso em `test_admission.py`).
+
+## Correções do auditor e decisões (2026-12-22)
+
+Fonte: `docs/auditorias/2026-12-22-specs-05-07-08.md`. O dono adotou a proposta recomendada em todas as decisões. Cada correção mecânica foi conferida no código congelado citado antes de entrar aqui.
+
+| Id | O que mudou nesta spec | Onde |
+|---|---|---|
+| M7-1 | A leitura do job com trava é `FOR NO KEY UPDATE` (`_lock_job_status`), não `FOR SHARE` | §4, R12c, R15 |
+| M7-2 | `cancel_open_items(None)` varre todo job fora de {`RUNNING`, `PAUSED_BUDGET`}, não só `CANCELLED` | §4, R12e, §8 |
+| M7-3 | Questão 8 resolvida por M7-2 | Questões ao dono |
+| M7-4 | `mark_waiting_budget` em job fora de {`RUNNING`, `PAUSED_BUDGET`}: item `CANCELLED`, sem contadores, devolve `True` | §4, R15 passo 1, §8 |
+| M7-5 | `worker.job_errors` também é somado por `claim_items` quando o job tem `options` inválido (itens abertos → `FAILED`/`UNEXPECTED`) | R21, §8 |
+| M7-6 | `cancel_job` já está implementado na Fase 0; a T7 só testa | §3, §5, §8, §12, §13 |
+| M7-7 | `reserve_budget` com valor 0 devolve `True` sem olhar o status; o gate não acrescenta checagem | §4, R13, §8 |
+| M7-8 | Só `fail_item` valida `error_code`; `schedule_retry` não. O executor valida antes, com `ERROR_CODE_RE`, nos dois caminhos | §4, R10, §8 |
+| M7-9 | Assinaturas reais de `record_usage` e `settle_usage` | §4, R13, R14 |
+| M7-10 | Deveres do gate na saída: `charge.settled = True`, `Decimal` → `str` no metadado, `Charge.report` acumula | R14, §8 |
+| M7-11 | `FrozenClock.sleep` já avança o relógio; o que falta é ceder ao laço. Sem subclasse local | §8 (`test_limits.py`) |
+| M7-12 | Cabeçalho cita ADR-0008/0009 e D4-1 | Cabeçalho |
+| D7-1 | Desligamento **sempre** devolve a tentativa (`refund_attempt=True`), inclusive na última; valem as features. Texto da 00 §5.9 corrigido | R22, tabela de desfechos, §8 |
+| D7-2 | Falha ao gravar o desfecho: 3 tentativas em `40P01`/`40001`; persistindo (ou outro erro), a posse vence e o item é reexecutado. Sem `fail_item(UNEXPECTED)`. Texto da 00 §5.9 corrigido | R26 (nova), §8, §10 |
+| D7-3 | Tempo da etapa, prazo de desligamento e espera ociosa pelo tempo do laço, com durações injetáveis no construtor do `Worker`; `Clock` fica para `now`, retry, balde de tokens e `defer` | §5, R5 ("Tempo do laço e `Clock`"), R22, ciclo, §7 (vocabulário), §8, §13 |
+| D7-4 | O executor não relê o job depois da reserva; `CancelledError` vindo do handler vira `UNEXPECTED` | R10, tabela de desfechos, §8 |
+| D7-5 | Falha definitiva em `DOMAIN_*`/`CONTACTS` continua cortando a cadeia; o worker não cria `VALIDATE_FREE`; medir no piloto | R10, questão 5 |
+| P7-1 | Dependência registrada: `docs/pedidos/f0-001-usage-stage-lib.md` (aprovado; em implementação) | Cabeçalho, R17, §12 |
+
+Notas do auditor mantidas como registro: a tarefa que vigia a pasta de campanhas (ADR-0009) não é da T7, não é um `Step` e nunca cria job pago; o que muda para a T7 é o volume (centenas de milhares de empresas por lote), então as consultas da estimativa e da semeadura continuam por conjunto, nunca empresa a empresa.
+
+Não alterado de propósito: os oito `.feature` da T7 e as cópias deles na seção 7 (são contrato; D7-1 e D7-2 foram decididas a favor deles). R26 é regra nova sem tag própria nos `.feature`: o caso persistente é o cenário aprovado `@R7`; o caso transitório (3 tentativas) só tem teste unitário. Se o dono quiser cenário BDD para ele, é cenário novo a aprovar.
