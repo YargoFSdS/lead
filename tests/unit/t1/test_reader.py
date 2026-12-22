@@ -573,13 +573,8 @@ def test_zlib_stream_with_valid_looking_header_is_refused_with_zero_batches(
     "assinatura",
     [
         b"\x1f\x8b\x08\x00",
-        b"\x78\x01",
-        b"\x78\x5e",
-        b"\x78\x9c",
-        b"\x78\xda",
         b"\x28\xb5\x2f\xfd",
         b"PK\x03\x04",
-        b"BZh9",
     ],
 )
 def test_compression_signature_after_bom_is_refused(tmp_path: Path, assinatura: bytes) -> None:
@@ -619,10 +614,10 @@ def test_csv_error_in_header_is_parse_error(
     assert erro.value.__context__ is None
 
 
-_TETO = 1_048_576
+_TETO = 65_536
 
 
-def test_cell_above_one_mib_is_parse_error_without_leaking(tmp_path: Path) -> None:
+def test_cell_above_the_cap_is_parse_error_without_leaking(tmp_path: Path) -> None:
     conteudo = b"cnpj,razao_social\n1,ok\n2," + b"M" * (_TETO + 1) + b"\n3,ok\n"
     fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
 
@@ -635,7 +630,7 @@ def test_cell_above_one_mib_is_parse_error_without_leaking(tmp_path: Path) -> No
     assert erro.value.__cause__ is None
 
 
-def test_cell_in_unread_column_above_one_mib_is_also_refused(tmp_path: Path) -> None:
+def test_cell_in_unread_column_above_the_cap_is_also_refused(tmp_path: Path) -> None:
     conteudo = b"cnpj,obs\n1," + b"M" * (_TETO + 1) + b"\n"
     fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
 
@@ -645,7 +640,7 @@ def test_cell_in_unread_column_above_one_mib_is_also_refused(tmp_path: Path) -> 
     assert erro.value.code == IMPORT_CSV_PARSE_ERROR
 
 
-def test_physical_line_above_one_mib_without_newline_is_parse_error(tmp_path: Path) -> None:
+def test_physical_line_above_the_cap_without_newline_is_parse_error(tmp_path: Path) -> None:
     conteudo = b"cnpj,razao_social\n1,ok\n" + b"1,a," * (_TETO // 4 + 10)
     fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
 
@@ -655,7 +650,7 @@ def test_physical_line_above_one_mib_without_newline_is_parse_error(tmp_path: Pa
     assert erro.value.code == IMPORT_CSV_PARSE_ERROR
 
 
-def test_cell_exactly_at_one_mib_is_accepted(tmp_path: Path) -> None:
+def test_cell_exactly_at_the_cap_is_accepted(tmp_path: Path) -> None:
     conteudo = b"cnpj,razao_social\n1," + b"M" * (_TETO - 2) + b"\n"
     fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
 
@@ -667,7 +662,7 @@ def test_cell_exactly_at_one_mib_is_accepted(tmp_path: Path) -> None:
 def test_unclosed_quote_over_the_cell_limit_is_parse_error_without_context(
     tmp_path: Path,
 ) -> None:
-    corpo = b"".join(b"%d,linha MARCADOR-LINHA\n" % n for n in range(60_000))
+    corpo = b"".join(b"%d,linha MARCADOR-LINHA\n" % n for n in range(6_000))
     fonte = open_companies_csv(_arquivo(tmp_path, b'cnpj,razao_social\n1,"aberta\n' + corpo))
 
     with pytest.raises(ImportFileError) as erro:
@@ -702,14 +697,119 @@ def test_file_removed_after_header_is_parse_error_without_context(tmp_path: Path
     assert erro.value.__context__ is None
 
 
-def test_blank_line_keeps_numbering_and_yields_a_row_without_cells(tmp_path: Path) -> None:
-    lotes = _lotes(tmp_path, b"cnpj,razao_social\n1,a\n\n2,b\n")
+def test_blank_line_is_skipped_and_keeps_physical_numbering(tmp_path: Path) -> None:
+    lotes = _lotes(tmp_path, b"cnpj,razao_social\n1,a\n\n\n2,b\n\n")
 
     assert [(r.line, r.cells) for r in lotes[0]] == [
         (2, {"cnpj": "1", "razao_social": "a"}),
-        (3, {}),
-        (4, {"cnpj": "2", "razao_social": "b"}),
+        (5, {"cnpj": "2", "razao_social": "b"}),
     ]
+
+
+def test_blank_line_is_skipped_in_the_review_csv_too(tmp_path: Path) -> None:
+    caminho = _arquivo(tmp_path, b"company_domain_id,decisao\r\n\r\nab,CONFIRMAR\r\n\r\n")
+
+    lotes = list(iter_batches(open_review_csv(caminho)))
+
+    assert [(r.line, r.cells) for r in lotes[0]] == [
+        (3, {"company_domain_id": "ab", "decisao": "CONFIRMAR"})
+    ]
+
+
+def test_row_with_only_empty_cells_is_not_skipped(tmp_path: Path) -> None:
+    lotes = _lotes(tmp_path, b"cnpj,razao_social\n,\n")
+
+    assert [(r.line, r.cells) for r in lotes[0]] == [(2, {})]
+
+
+def test_nul_in_a_data_line_is_parse_error_without_leaking(tmp_path: Path) -> None:
+    caminho = _arquivo(
+        tmp_path, b"company_domain_id,decisao,motivo_decisao\nab\x00c,CONFIRMAR,nota MARCADOR\n"
+    )
+
+    with pytest.raises(ImportFileError) as erro:
+        list(iter_batches(open_review_csv(caminho)))
+
+    assert erro.value.code == IMPORT_CSV_PARSE_ERROR
+    assert erro.value.__context__ is None
+    assert "MARCADOR" not in repr(erro.value)
+
+
+def test_record_spanning_physical_lines_is_refused_without_reading_unread_columns(
+    tmp_path: Path,
+) -> None:
+    cabecalho = "id,cnpj,razão social,nome,estado,via/origem,endereço completo,qtd sócios,e-mail"
+    linhas = [
+        '1,11222333000181,"ACME,A,confirmado,x,RUA NAO-LER 10,2,a@acme.example',
+        "2,22333444000181,BETA,B,confirmado,x,AV NAO-LER-SOCIO 99,3,b@beta.example",
+        "3,33444555000181,GAMA,G,confirmado,x,NAO-LER,1,",
+    ]
+    conteudo = _BOM + (cabecalho + "\r\n" + "\r\n".join(linhas) + "\r\n").encode()
+    fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
+    lidas: list[CsvRow] = []
+
+    def _consumir() -> None:
+        for lote in iter_batches(fonte):
+            lidas.extend(lote)
+
+    with pytest.raises(ImportFileError) as erro:
+        _consumir()
+
+    assert erro.value.code == IMPORT_CSV_PARSE_ERROR
+    assert not any("NAO-LER" in str(r.cells) for r in lidas)
+
+
+def test_quoted_field_with_line_break_is_refused(tmp_path: Path) -> None:
+    caminho = _arquivo(tmp_path, b'cnpj,razao_social\n11222333000181,"ACME\nfilial"\n')
+
+    with pytest.raises(ImportFileError) as erro:
+        list(iter_batches(open_companies_csv(caminho)))
+
+    assert erro.value.code == IMPORT_CSV_PARSE_ERROR
+
+
+def test_cap_holds_even_if_another_module_raises_the_csv_field_limit(tmp_path: Path) -> None:
+    import sys
+
+    conteudo = b"cnpj,razao_social\n1,ok\n2," + b"M" * (_TETO + 1) + b"\n"
+    fonte = open_companies_csv(_arquivo(tmp_path, conteudo))
+    antigo = csv.field_size_limit(sys.maxsize)
+    try:
+        with pytest.raises(ImportFileError) as erro:
+            list(iter_batches(fonte))
+    finally:
+        csv.field_size_limit(antigo)
+
+    assert erro.value.code == IMPORT_CSV_PARSE_ERROR
+
+
+def test_batch_closes_by_accumulated_bytes_before_1000_rows(tmp_path: Path) -> None:
+    linha = b"11222333000181," + b"N" * 60_000 + b"\n"
+    fonte = open_companies_csv(_arquivo(tmp_path, b"cnpj,razao_social\n" + linha * 400))
+
+    lotes = list(iter_batches(fonte))
+
+    assert sum(len(lote) for lote in lotes) == 400
+    assert len(lotes) >= 3
+    assert all(len(lote) * 60_000 < 8 * 1_048_576 + 60_100 for lote in lotes)
+
+
+def test_normal_batches_still_have_1000_rows(tmp_path: Path) -> None:
+    corpo = b"".join(b"%d,Nome\n" % n for n in range(2500))
+    lotes = list(
+        iter_batches(open_companies_csv(_arquivo(tmp_path, b"cnpj,razao_social\n" + corpo)))
+    )
+
+    assert [len(lote) for lote in lotes] == [1000, 1000, 500]
+
+
+@pytest.mark.parametrize("cabecalho", [b"BZhang,cnpj\n", b"x^2,cnpj\n", b"PK,cnpj\n"])
+def test_legitimate_header_that_looks_like_a_signature_is_accepted(
+    tmp_path: Path, cabecalho: bytes
+) -> None:
+    fonte = open_companies_csv(_arquivo(tmp_path, cabecalho))
+
+    assert (1, "cnpj") in fonte.columns
 
 
 def _rss_anon_mib() -> int:

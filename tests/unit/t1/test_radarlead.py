@@ -446,6 +446,19 @@ def test_cpf_in_legal_name_is_removed_and_counted() -> None:
     assert plan.cpf_removed == 1
 
 
+@pytest.mark.parametrize(
+    "nome", ["JOAO 123.456.789-\u200b01", "MARIA 123.456.789\xad-01", "JOAO 123456789\ufeff01"]
+)
+def test_cpf_hidden_by_invisible_char_is_removed_in_the_list_path(nome: str) -> None:
+    plan = _plan([_lead({"cnpj": "11.222.333/0001-81", "razão social": nome, "nome": nome})])
+
+    company = plan.companies[0]
+    for valor in (company.legal_name, company.trade_name):
+        assert valor is not None
+        assert sum(ch.isdigit() for ch in valor) < 11
+    assert plan.cpf_removed == 2
+
+
 def test_generic_keys_only_give_no_contact_and_no_link() -> None:
     plan = _plan(
         [

@@ -124,6 +124,25 @@ def test_cpf_in_legal_name_and_trade_name_counts_two() -> None:
     assert plan.companies[0].trade_name == "EXEMPLO"
 
 
+_CPF_ESCONDIDO = [
+    "JOAO 123.456.789-\u200b01",
+    "MARIA 123.456.789\xad-01",
+    "JOAO 123456789\ufeff01",
+]
+
+
+@pytest.mark.parametrize("nome", _CPF_ESCONDIDO)
+def test_cpf_hidden_by_invisible_char_is_removed_from_both_names(nome: str) -> None:
+    plan = _plan([_row(cnpj="11222333000181", razao_social=nome, nome_fantasia=nome)])
+
+    company = plan.companies[0]
+    for valor in (company.legal_name, company.trade_name):
+        assert valor is not None
+        assert sum(ch.isdigit() for ch in valor) < 11
+        assert valor.endswith("JOAO") or valor.endswith("MARIA")
+    assert plan.cpf_removed == 2
+
+
 def test_names_without_cpf_count_zero() -> None:
     plan = _plan([_row(cnpj="11222333000181", razao_social="Exemplo Um", nome_fantasia="Exemplo")])
 

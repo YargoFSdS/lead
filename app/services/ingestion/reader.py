@@ -39,11 +39,11 @@ MAX_HEADER_BYTES = (
     65_536  # teto da primeira linha; sem quebra de linha o arquivo não é lido inteiro
 )
 
-# Teto de linha física e de célula (decisão do orquestrador, R14/R15): acima disso o arquivo é
-# recusado com IMPORT_CSV_PARSE_ERROR.
-MAX_CELL_BYTES = 1_048_576
-# O módulo csv só tem limite de campo global (padrão 131072). O cabeçalho continua limitado a
-# MAX_HEADER_BYTES antes de chegar ao csv.
+# Teto de linha física (e, portanto, de célula; o maior valor útil tem 255 caracteres), R14/R15:
+# acima disso o arquivo é recusado com IMPORT_CSV_PARSE_ERROR. Contado por nós em `_lines`; o
+# limite global do módulo csv é só defesa extra, pois outro módulo pode alterá-lo.
+MAX_CELL_BYTES = 65_536
+MAX_BATCH_BYTES = 8_388_608  # o lote também fecha por bytes acumulados (R14)
 csv.field_size_limit(MAX_CELL_BYTES)
 
 _BOM = b"\xef\xbb\xbf"
@@ -51,13 +51,8 @@ _RADARLEAD_RECOGNIZED: frozenset[str] = RADARLEAD_USED_COLUMNS | {"id"}
 # Assinaturas de compressão/contêiner: arquivo que não é texto CSV (R15).
 _BINARY_SIGNATURES: tuple[bytes, ...] = (
     b"\x1f\x8b",  # gzip
-    b"\x78\x01",  # zlib
-    b"\x78\x5e",
-    b"\x78\x9c",
-    b"\x78\xda",
     b"\x28\xb5\x2f\xfd",  # zstd
     b"PK\x03\x04",  # zip
-    b"BZh",  # bzip2
 )
 
 
@@ -215,31 +210,54 @@ def iter_batches(
         raise ImportFileError(code)
 
 
+class _Framing:
+    """Estado compartilhado entre `_lines` e o consumidor: bytes e fim de registro."""
+
+    __slots__ = ("in_record", "record_bytes")
+
+    def __init__(self) -> None:
+        self.in_record = False
+        self.record_bytes = 0
+
+
 def _stream(source: CsvSource, batch_size: int) -> Iterator[list[CsvRow]]:
     columns = source.columns
     pending: list[CsvRow] = []
+    pending_bytes = 0
+    framing = _Framing()
     with source.path.open("rb") as arquivo:
         arquivo.readline(MAX_HEADER_BYTES + 1)  # o cabeçalho (com BOM) já foi lido em `open_*`
         reader = csv.reader(
-            _lines(arquivo), delimiter=source.delimiter, quotechar='"', strict=False
+            _lines(arquivo, framing), delimiter=source.delimiter, quotechar='"', strict=True
         )
-        for number, record in enumerate(reader, start=2):
+        for record in reader:
+            framing.in_record = False
+            if not record:  # linha física em branco: pula, a numeração segue a do arquivo
+                continue
             cells = {
                 name: record[position]
                 for position, name in columns
                 if position < len(record) and record[position].strip()
             }
-            pending.append(CsvRow(line=number, cells=cells))
-            if len(pending) >= batch_size:
+            pending.append(CsvRow(line=reader.line_num + 1, cells=cells))
+            pending_bytes += framing.record_bytes
+            if len(pending) >= batch_size or pending_bytes >= MAX_BATCH_BYTES:
                 yield pending
                 pending = []
+                pending_bytes = 0
     if pending:
         yield pending
 
 
-def _lines(arquivo: BinaryIO) -> Iterator[str]:
-    """Linhas físicas decodificadas em UTF-8 estrito; acima do teto, recusa sem ler o resto."""
+def _lines(arquivo: BinaryIO, framing: _Framing) -> Iterator[str]:
+    """Linhas físicas em UTF-8 estrito. Recusa (sem mensagem, nunca com conteúdo): linha acima do
+    teto, NUL, e registro que ocupe mais de uma linha física (aspas abertas ou quebra dentro de
+    aspas), que deixaria o csv acumular linhas seguintes."""
     while raw := arquivo.readline(MAX_CELL_BYTES + 1):
         if len(raw) > MAX_CELL_BYTES and not raw.endswith(b"\n"):
-            raise csv.Error  # sem mensagem: nunca carrega conteúdo do arquivo
+            raise csv.Error
+        if framing.in_record or b"\x00" in raw:
+            raise csv.Error
+        framing.in_record = True
+        framing.record_bytes = len(raw)
         yield raw.decode("utf-8")
