@@ -10,11 +10,12 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, Text, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import ImportKind
 from app.repositories.models import (
+    Base,
     CompanyDomainRow,
     CompanyRow,
     ContactRow,
@@ -66,3 +67,16 @@ class Banco:
 
     def dominios(self, fqdn: str) -> list[DomainRow]:
         return self._todos(select(DomainRow).where(DomainRow.fqdn == fqdn))
+
+
+def todo_texto(session: AsyncSession, run: Callable[..., Any]) -> str:
+    """Todas as colunas de todas as tabelas, convertidas a texto e juntadas por quebra de linha.
+
+    Consulta de colunas (não de entidades): não usa `populate_existing`, que é opção de ORM.
+    """
+    partes: list[str] = []
+    for tabela in Base.metadata.sorted_tables:
+        consulta = select(*[cast(coluna, Text) for coluna in tabela.c])
+        for linha in run(session.execute(consulta)).all():
+            partes.extend(valor for valor in linha if valor is not None)
+    return "\n".join(partes)
