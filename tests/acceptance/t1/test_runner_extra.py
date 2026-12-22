@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import json
 import os
 import stat
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -752,3 +755,134 @@ def test_revisao_apaga_o_temporario_quando_o_aplicador_levanta(
     assert list(tmpdir_vazio.iterdir()) == []
     (linha,) = _linhas(run, db_session)
     assert linha.status == ImportStatus.PROCESSING
+
+
+# --- achados da revisão: cancelamento (R17), nome do arquivo (R17) ---------------------------
+
+
+class _FluxoLento(io.RawIOBase):
+    """Fluxo que bloqueia na primeira leitura até ser liberado (sem dormir no teste)."""
+
+    def __init__(self) -> None:
+        self.entrou = threading.Event()
+        self.liberar = threading.Event()
+        self.lido = False
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self.lido:
+            return b""
+        self.entrou.set()
+        self.liberar.wait(5)
+        self.lido = True
+        return b"cnpj\n11222333000181\n"
+
+
+def test_cancelar_durante_a_copia_nao_deixa_temporario(
+    run: Callable[..., Any], deps: Deps, tmpdir_vazio: Path
+) -> None:
+    fluxo = _FluxoLento()
+
+    async def go() -> None:
+        tarefa = asyncio.create_task(
+            runner._begin(
+                deps,
+                stream=fluxo,  # type: ignore[arg-type]
+                filename="x.csv",
+                kind=ImportKind.COMPANIES,
+                opener=runner.open_companies_csv,
+                reprocess=False,
+            )
+        )
+        await asyncio.to_thread(fluxo.entrou.wait, 5)
+        tarefa.cancel()
+        asyncio.get_running_loop().call_later(0.1, fluxo.liberar.set)
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+
+    run(go())
+    assert list(tmpdir_vazio.iterdir()) == []
+
+
+def test_cancelar_durante_a_leitura_de_lote_propaga_cancelled_error(
+    run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entrou = threading.Event()
+    liberar = threading.Event()
+
+    def lento() -> Iterator[list[int]]:
+        entrou.set()
+        liberar.wait(5)
+        yield [1]
+
+    monkeypatch.setattr(runner, "iter_batches", lambda _source: lento())
+
+    async def go() -> None:
+        tarefa = asyncio.create_task(runner._read_decisions(cast(Any, object())))
+        await asyncio.to_thread(entrou.wait, 5)
+        tarefa.cancel()
+        asyncio.get_running_loop().call_later(0.1, liberar.set)
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+
+    run(go())
+
+
+def test_process_cancelado_durante_a_leitura_propaga_cancelled_error(
+    run: Callable[..., Any], deps: Deps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entrou = threading.Event()
+    liberar = threading.Event()
+
+    def lento() -> Iterator[list[int]]:
+        entrou.set()
+        liberar.wait(5)
+        yield [1]
+
+    monkeypatch.setattr(runner, "iter_batches", lambda _source: lento())
+
+    async def go() -> None:
+        tarefa = asyncio.create_task(
+            runner._process(
+                deps, cast(Any, None), cast(Any, object()), lambda _d: False, runner.ImportReport()
+            )
+        )
+        await asyncio.to_thread(entrou.wait, 5)
+        tarefa.cancel()
+        asyncio.get_running_loop().call_later(0.1, liberar.set)
+        with pytest.raises(asyncio.CancelledError):
+            await tarefa
+
+    run(go())
+
+
+@pytest.mark.parametrize(
+    ("bruto", "esperado"),
+    [
+        ("leads.csv", "leads.csv"),
+        ("/home/fulano/leads.csv", "leads.csv"),
+        ("C:\\Users\\fulano\\Desktop\\leads.csv", "leads.csv"),
+        ("a/b\\c.csv", "c.csv"),
+        ("le\x00ads\u202e.csv", "leads.csv"),
+        ("x" * 400 + ".csv", ("x" * 400 + ".csv")[:255]),
+        ("dir/", ""),
+    ],
+)
+def test_safe_filename_tira_diretorio_controle_e_limita(bruto: str, esperado: str) -> None:
+    assert runner._safe_filename(bruto) == esperado
+
+
+def test_nome_com_caminho_windows_grava_so_o_arquivo(
+    run: Callable[..., Any],
+    deps: Deps,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    tmpdir_vazio: Path,
+) -> None:
+    arq = tmp_path / "ok.csv"
+    arq.write_bytes(GOOD)
+    _importar_resumo(run, deps, arq, "C:\\Users\\fulano\\Desktop\\leads.csv")
+    (linha,) = _linhas(run, db_session)
+    assert linha.filename == "leads.csv"

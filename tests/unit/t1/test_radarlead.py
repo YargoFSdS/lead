@@ -247,6 +247,14 @@ def test_email_gives_registry_contact_and_no_link() -> None:
     assert plan.links == ()
 
 
+def test_invalid_email_gives_no_contact_and_one_warning() -> None:
+    plan = _plan([_lead({"cnpj": "11.222.333/0001-81", "e-mail": "isto-nao-e-email"})])
+
+    assert plan.contacts == ()
+    assert plan.warnings == {"email_invalid": 1}
+    assert len(plan.companies) == 1
+
+
 @pytest.mark.parametrize("free", [True, False])
 def test_email_in_free_provider_gives_registry_contact_and_no_link(free: bool) -> None:
     plan = _plan(

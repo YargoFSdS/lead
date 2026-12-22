@@ -9,6 +9,7 @@ import pytest
 from app.domain.models import ReviewDecisionReport, ReviewDecisionRow, ReviewRowOutcome
 from app.services.ingestion.errors import ImportFileError
 from app.services.ingestion.review_decisions import (
+    InvalidReviewReport,
     ensure_row_limit,
     summarize,
     to_decision_row,
@@ -143,3 +144,18 @@ def test_fifty_thousand_and_one_rows_fail_with_too_many_rows() -> None:
         ensure_row_limit(50_001)
 
     assert info.value.code == "IMPORT_TOO_MANY_ROWS"
+
+
+def test_summarize_rejects_a_rejected_outcome_without_reason_with_own_error() -> None:
+    report = ReviewDecisionReport(
+        applied=0,
+        unchanged=0,
+        skipped=0,
+        rejected=1,
+        outcomes=(_outcome(7, "rejected"),),
+    )
+
+    with pytest.raises(InvalidReviewReport) as exc:
+        summarize(report)
+
+    assert "7" in str(exc.value)

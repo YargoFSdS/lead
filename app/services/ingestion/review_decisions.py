@@ -8,6 +8,10 @@ from app.services.ingestion.errors import IMPORT_TOO_MANY_ROWS, ImportFileError
 from app.services.ingestion.rows import CsvRow
 
 
+class InvalidReviewReport(ValueError):
+    """Relatório inconsistente do aplicador (rejeitada sem motivo); sem dado de célula."""
+
+
 def to_decision_row(row: CsvRow) -> ReviewDecisionRow:
     """Monta a linha crua (R18). A T1 não valida UUID nem valor de decisão: isso é da T8."""
     return ReviewDecisionRow(
@@ -27,11 +31,13 @@ def ensure_row_limit(count: int) -> None:
 def summarize(report: ReviewDecisionReport) -> tuple[int, int, list[dict[str, int | str]]]:
     """R19: devolve (aceitas, rejeitadas, [{line, reason}] das rejeitadas, na ordem)."""
     accepted = report.applied + report.unchanged + report.skipped
-    rejected: list[dict[str, int | str]] = [
-        {"line": outcome.line, "reason": outcome.reason or ""}
-        for outcome in report.outcomes
-        if outcome.result == "rejected"
-    ]
+    rejected: list[dict[str, int | str]] = []
+    for outcome in report.outcomes:
+        if outcome.result != "rejected":
+            continue
+        if not outcome.reason:
+            raise InvalidReviewReport(f"linha {outcome.line} rejeitada sem motivo")
+        rejected.append({"line": outcome.line, "reason": outcome.reason})
     return accepted, report.rejected, rejected
 
 

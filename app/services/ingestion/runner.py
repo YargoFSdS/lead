@@ -14,6 +14,7 @@ import hashlib
 import logging
 import os
 import tempfile
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,22 +56,40 @@ logger = logging.getLogger(__name__)
 
 _BLOCK = 1024 * 1024
 _ACCEPTED = "import.rows_accepted"
+_FILENAME_MAX = 255  # `imports.filename` é Text (sem limite no banco); o nome guardado é curto
 
 
-def _spool(stream: BinaryIO) -> tuple[Path, str]:
-    """Copia o fluxo para um único temporário (0600), calculando o SHA-256 na mesma passada."""
-    digest = hashlib.sha256()
-    fd, name = tempfile.mkstemp(prefix="import-", suffix=".csv")
-    path = Path(name)
+async def _in_thread[T](fn: Callable[..., T], *args: object) -> T:
+    """Roda `fn` em thread; se cancelado, espera a thread terminar antes de propagar.
+
+    Assim o chamador só limpa (apaga temporário, fecha gerador) depois de a thread parar.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
     try:
-        with os.fdopen(fd, "wb") as out:
-            while block := stream.read(_BLOCK):
-                digest.update(block)
-                out.write(block)
-    except BaseException:
-        path.unlink(missing_ok=True)
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.gather(work, return_exceptions=True)
         raise
-    return path, digest.hexdigest()
+
+
+def _safe_filename(raw: str) -> str:
+    """R17: só o nome, nunca o diretório (separadores `/` e `\\`), sem controle/formatação."""
+    clean = "".join(ch for ch in raw if unicodedata.category(ch) not in ("Cc", "Cf"))
+    return clean.replace("\\", "/").rsplit("/", 1)[-1][:_FILENAME_MAX]
+
+
+def _discard(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+def _copy(stream: BinaryIO, fd: int) -> str:
+    """Copia o fluxo para o descritor `fd` (já criado, 0600) e devolve o SHA-256."""
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "wb") as out:
+        while block := stream.read(_BLOCK):
+            digest.update(block)
+            out.write(block)
+    return digest.hexdigest()
 
 
 async def _register(
@@ -226,7 +245,7 @@ async def _process(
     batches = iter_batches(source)
     batch_no = 0
     try:
-        while (batch := await asyncio.to_thread(next, batches, None)) is not None:
+        while (batch := await _in_thread(next, batches, None)) is not None:
             batch_no += 1
             if source.fmt == "radarlead":
                 plan = plan_radarlead_batch(
@@ -285,23 +304,25 @@ async def _begin(
     `reprocess` (revisão, R20): sem atalho por SHA-256, o registro existente é sempre reaberto.
     Se algo levantar aqui, o temporário é apagado; senão, quem chama o apaga.
     """
-    path, sha256 = await asyncio.to_thread(_spool, stream)
-    try:
+    fd, name = tempfile.mkstemp(prefix="import-", suffix=".csv")
+    path = Path(name)
+    try:  # a thread da cópia sempre termina antes de este bloco sair (inclusive em cancelamento)
+        sha256 = await _in_thread(_copy, stream, fd)
         defect: ImportFileError | None = None
         source: CsvSource | None = None
         try:
-            source = await asyncio.to_thread(opener, path)
+            source = await _in_thread(opener, path)
         except ImportFileError as exc:
             defect = exc
         import_id, previous = await _register(
             deps,
             kind=kind,
-            name=Path(filename).name,
+            name=_safe_filename(filename),
             sha256=sha256,
             failed=defect is not None or reprocess,
         )
     except BaseException:
-        path.unlink(missing_ok=True)
+        _discard(path)
         raise
     return _Opened(path, source, defect, import_id, previous)
 
@@ -331,7 +352,7 @@ async def run_companies_import(
             _log_failed(deps, import_id, started, defect, ImportKind.COMPANIES)
             raise defect
         if source is None:  # inalcançável: sem defeito há sempre fonte
-            raise NotImplementedError("T1: run_companies_import")
+            raise RuntimeError("preâmbulo da importação sem defeito e sem fonte")
         logger.info(
             "import.started",
             extra={
@@ -387,7 +408,7 @@ async def _read_decisions(source: CsvSource) -> list[ReviewDecisionRow]:
     rows: list[ReviewDecisionRow] = []
     batches = iter_batches(source)
     try:
-        while (batch := await asyncio.to_thread(next, batches, None)) is not None:
+        while (batch := await _in_thread(next, batches, None)) is not None:
             rows.extend(to_decision_row(r) for r in batch)
             ensure_row_limit(len(rows))
     except ImportFileError as exc:
@@ -426,7 +447,7 @@ async def run_review_import(deps: Deps, *, stream: BinaryIO, filename: str) -> I
             _log_failed(deps, import_id, started, opened.defect, kind)
             raise opened.defect
         if opened.source is None:  # inalcançável: sem defeito há sempre fonte
-            raise NotImplementedError("T1: run_review_import")
+            raise RuntimeError("preâmbulo da importação sem defeito e sem fonte")
         logger.info("import.started", extra={"import_id": str(import_id), "kind": kind.value})
         try:
             rows = await _read_decisions(opened.source)
