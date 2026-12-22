@@ -13,6 +13,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -228,6 +229,10 @@ def _dado_pendentes_e_posse_alheia(
     cnpj_factory: CnpjFactory,
     run: Callable[..., Any],
 ) -> None:
+    # um único ciclo precisa disparar os 5 itens: concorrência ≥ 5 só neste cenário
+    t7.deps = replace(
+        t7.deps, settings=t7.deps.settings.model_copy(update={"max_company_concurrency": 5})
+    )
     empresas = _lote(t7, ctx, fabrica, cnpj_factory, run, 6)
     pendentes = [cid for cid, _ in empresas[:5]]
     alheia = empresas[5][0]

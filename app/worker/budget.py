@@ -16,7 +16,6 @@ from app.core.settings import Settings
 from app.core.tariffs import Tariffs
 from app.core.usage import Charge, current_charge
 from app.domain.ports import BudgetGate
-from app.providers.fakes import FakeBudgetGate
 from app.repositories import jobs as jobs_repo
 from app.repositories import provider_usage as usage_repo
 from app.repositories.types import ProviderUsageCreate
@@ -31,7 +30,7 @@ def build_budget_gate(
     tariffs: Tariffs,
     clock: Clock,
 ) -> BudgetGate:
-    return FakeBudgetGate(tariffs, clock, limit_usd=Decimal("0"))
+    return PostgresBudgetGate(session_factory=session_factory, tariffs=tariffs, clock=clock)
 
 
 class PostgresBudgetGate:

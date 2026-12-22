@@ -271,6 +271,7 @@ def settings() -> Settings:
         api_key="test-api-key",
         suppression_pepper="test-pepper",
         crawler_user_agent="LeadIntelligenceBR-Test/0.1",
+        max_company_concurrency=1,
     )
 
 

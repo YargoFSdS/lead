@@ -11,6 +11,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -746,3 +747,177 @@ async def test_shutdown_sem_tarefas_retorna(
     w.request_shutdown()
     await asyncio.wait_for(w.shutdown(), 1)
     assert clock.slept == []
+
+
+# ---------- run_until_idle, run_worker e fábricas (T7-28; R22, R23; D3) ----------
+
+
+async def _job_com_itens(
+    db: AsyncSession, cnpj_factory: CnpjFactory, n: int, **kw: Any
+) -> tuple[UUID, list[UUID]]:
+    import_id, empresas = await cria_lote(db, cnpj_factory, n, now=TEST_NOW)
+    job = await cria_job(db, import_id, seeded=True, now=TEST_NOW)
+    ids = [c for c, _ in empresas]
+    await poe_itens(db, job, ids, Step.REGISTRY, now=TEST_NOW, **kw)
+    return job, ids
+
+
+@db_test
+async def test_run_until_idle_devolve_os_itens_executados(
+    deps: Deps, db_session: AsyncSession, cnpj_factory: CnpjFactory
+) -> None:
+    job, _ = await _job_com_itens(db_session, cnpj_factory, 3)
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    assert await runner.run_until_idle(deps, {Step.REGISTRY: handler}) == 3
+    assert handler.executions() == 3
+    assert {i.status for i in await _itens(db_session, job)} == {JobItemStatus.DONE}
+    assert (await _job(db_session, job)).status is JobStatus.COMPLETED
+
+
+@db_test
+async def test_run_until_idle_max_items_para_no_teto(
+    deps: Deps, db_session: AsyncSession, cnpj_factory: CnpjFactory
+) -> None:
+    job, _ = await _job_com_itens(db_session, cnpj_factory, 5)
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    assert await runner.run_until_idle(deps, {Step.REGISTRY: handler}, max_items=3) == 3
+    itens = await _itens(db_session, job)
+    assert sum(i.status is JobItemStatus.DONE for i in itens) == 3
+    assert sum(i.status is JobItemStatus.PENDING for i in itens) == 2
+
+
+@db_test
+async def test_run_until_idle_fila_vazia_devolve_zero(deps: Deps) -> None:
+    assert await runner.run_until_idle(deps, {}) == 0
+
+
+@db_test
+async def test_run_until_idle_item_agendado_no_futuro_nao_prende(
+    deps: Deps, db_session: AsyncSession, cnpj_factory: CnpjFactory
+) -> None:
+    job, _ = await _job_com_itens(
+        db_session, cnpj_factory, 1, next_retry_at=TEST_NOW + timedelta(hours=1)
+    )
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    assert await asyncio.wait_for(runner.run_until_idle(deps, {Step.REGISTRY: handler}), 5) == 0
+    (item,) = await _itens(db_session, job)
+    assert item.status is JobItemStatus.PENDING
+    assert handler.executions() == 0
+
+
+@db_test
+async def test_run_until_idle_cancelado_devolve_o_item_e_propaga(
+    deps: Deps, committed_session_factory: Fabrica, cnpj_factory: CnpjFactory
+) -> None:
+    """D3: o cancelamento de fora devolve a tentativa (R22) e o `CancelledError` sobe."""
+    deps = _com_concorrencia(deps, 1, committed_session_factory)
+    async with committed_session_factory() as s:
+        job, _ = await _job_com_itens(s, cnpj_factory, 1)
+        await s.commit()
+    handler = BlockingHandler(Step.REGISTRY, default=_FIM)
+    tarefa = asyncio.create_task(runner.run_until_idle(deps, {Step.REGISTRY: handler}))
+    await _espera_handler(handler, 1)
+    tarefa.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(tarefa, 5)
+    (item,) = await _lê_itens(committed_session_factory, job)
+    assert item.status is JobItemStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.locked_until is None
+
+
+@db_test
+async def test_run_worker_fila_vazia_retorna_ao_acionar_stop(
+    deps: Deps, clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(constants, "WORKER_IDLE_SLEEP_SECONDS", 30.0)
+    stop = asyncio.Event()
+    tarefa = asyncio.create_task(runner.run_worker(deps, {}, stop=stop))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not tarefa.done()
+    stop.set()
+    await asyncio.wait_for(tarefa, 5)
+    assert clock.slept == []
+
+
+@db_test
+async def test_run_worker_com_stop_ja_acionado_liquida_orfas_e_nao_reserva(
+    deps: Deps,
+    db_session: AsyncSession,
+    cnpj_factory: CnpjFactory,
+    clock: FrozenClock,
+) -> None:
+    from app.repositories import provider_usage as usage_repo
+    from app.repositories.types import ProviderUsageCreate
+
+    job, _ = await _job_com_itens(db_session, cnpj_factory, 1)
+    await db_session.execute(
+        update(JobRow).where(JobRow.id == job).values(reserved_usd=Decimal("0.005"))
+    )
+    await usage_repo.record_usage(
+        db_session,
+        ProviderUsageCreate(
+            job_id=job,
+            provider="brave",
+            operation="search",
+            units=1,
+            estimated_cost_usd=Decimal("0.005"),
+        ),
+        now=TEST_NOW,
+    )
+    await db_session.flush()
+    handler = ScriptedHandler(Step.REGISTRY, default=_FIM)
+    stop = asyncio.Event()
+    stop.set()
+    await runner.run_worker(deps, {Step.REGISTRY: handler}, stop=stop)
+    row = await _job(db_session, job)
+    assert row.reserved_usd == 0  # reserva órfã liquidada na partida
+    assert handler.executions() == 0
+    (item,) = await _itens(db_session, job)
+    assert item.status is JobItemStatus.PENDING
+    assert clock.slept == []
+
+
+@db_test
+async def test_run_worker_sobrevive_a_erro_de_ciclo(
+    deps: Deps,
+    log_lines: list[str],
+    clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    monkeypatch.setattr(constants, "WORKER_IDLE_SLEEP_SECONDS", 0.01)
+    stop = asyncio.Event()
+    chamadas: list[int] = []
+
+    async def ciclo(self: Worker) -> int:
+        chamadas.append(1)
+        if len(chamadas) == 1:
+            raise OperationalError("SELECT 1", {}, Exception("banco fora"))
+        stop.set()
+        return 0
+
+    monkeypatch.setattr(Worker, "run_cycle", ciclo)
+    await asyncio.wait_for(runner.run_worker(deps, {}, stop=stop), 5)
+    assert len(chamadas) == 2
+    eventos = [json.loads(line)["event"] for line in log_lines]
+    assert "worker.cycle.error" in eventos
+    assert clock.slept == []
+
+
+def test_fabricas_devolvem_as_implementacoes_reais(deps: Deps, clock: FrozenClock) -> None:
+    from app.worker.budget import PostgresBudgetGate, build_budget_gate
+    from app.worker.limits import InMemoryRateLimits, build_rate_limits
+
+    gate = build_budget_gate(
+        deps.settings,
+        session_factory=deps.session_factory,
+        tariffs=deps.tariffs,
+        clock=clock,
+    )
+    assert isinstance(gate, PostgresBudgetGate)
+    limits = build_rate_limits(deps.settings, clock=clock)
+    assert isinstance(limits, InMemoryRateLimits)
+    assert limits._limit_for("brave") is constants.PROVIDER_LIMITS["brave"]

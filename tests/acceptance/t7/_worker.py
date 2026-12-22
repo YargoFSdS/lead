@@ -17,7 +17,7 @@ from uuid import UUID
 from app.domain.deps import Deps
 from app.domain.enums import JobStatus, Step
 from app.worker.admission import admit_jobs
-from app.worker.runner import Worker
+from app.worker.runner import Worker, run_until_idle
 from app.worker.seeding import seed_next_page
 from tests.acceptance.t7 import _banco
 from tests.fixtures.t7.handlers import Medidor
@@ -67,6 +67,8 @@ def ciclo(run: Run, t7: T7State) -> int:
 
 def ate_ocioso(run: Run, t7: T7State) -> int:
     """Repete ciclos até um devolver 0 sem ter semeado página; devolve o total de itens."""
+    if not t7.worker_kwargs and t7.worker is None:
+        return int(run(run_until_idle(t7.deps, t7.handlers)))
     total = 0
     for _ in range(10_000):
         n = ciclo(run, t7)

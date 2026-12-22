@@ -18,14 +18,13 @@ from app.domain.constants import (
     ProviderLimit,
 )
 from app.domain.ports import RateLimits
-from app.providers.fakes import FakeRateLimits
 
 logger = get_logger(__name__)
 _EPSILON = 1e-9
 
 
 def build_rate_limits(settings: Settings, *, clock: Clock) -> RateLimits:
-    return FakeRateLimits()
+    return InMemoryRateLimits(clock=clock)
 
 
 @dataclass
