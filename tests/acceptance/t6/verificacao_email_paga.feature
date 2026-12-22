@@ -131,6 +131,32 @@ Funcionalidade: Verificação paga de e-mail
     Então o verificador foi chamado 1 vez
     E as verificações dos e-mails "a@pegatudo.example", "b@pegatudo.example" e "c@pegatudo.example" ficam CATCH_ALL
 
+  # novo 2026-12-22 (auditoria, D6-2)
+  @R14 @R10 @custo
+  Cenário: marca de catch-all com verificação de domínio vencida não é usada como atalho
+    Dado o domínio "pegatudo.example" marcado como catch-all há 91 dias
+    E DOMAIN_TTL_DAYS é 90
+    E o e-mail "vendas@pegatudo.example" da empresa aprovado na fase gratuita
+    E o verificador responde DELIVERABLE cobrável para "vendas@pegatudo.example"
+    Quando a etapa VALIDATE_PAID roda para a empresa
+    Então o verificador foi chamado 1 vez
+    E a verificação do e-mail "vendas@pegatudo.example" fica DELIVERABLE
+    E o contador "email.catch_all_cached" do resultado vale 0
+
+  # novo 2026-12-22 (auditoria, D6-1)
+  @R16 @R12 @privacidade @custo
+  Cenário: valor suprimido entre a chamada paga e a gravação não é gravado nem contado como verificado
+    Dado o e-mail "contato@exemplo.example" da empresa aprovado na fase gratuita
+    E o verificador responde DELIVERABLE cobrável para "contato@exemplo.example"
+    E o e-mail "contato@exemplo.example" entra na lista de supressão durante a chamada ao verificador
+    Quando a etapa VALIDATE_PAID roda para a empresa
+    Então a etapa termina como DONE
+    E a verificação do e-mail "contato@exemplo.example" continua NOT_CHECKED
+    E o contador "email.status.deliverable" do resultado vale 0
+    E o contador "email.suppressed_skipped" do resultado vale 1
+    E o texto "contato@exemplo.example" não aparece no log
+    E nenhuma reserva fica aberta
+
   @R16
   Esquema do Cenário: resultado do provedor vira estado do contato
     Dado o e-mail "contato@exemplo.example" da empresa aprovado na fase gratuita
