@@ -1,7 +1,7 @@
-"""Etapa CONTACTS (stub da Fase 0; T4 substitui). Spec 00, §5.9.
+"""Etapa CONTACTS (T4). Spec 00, §5.9.
 
 `ContactsStepHandler` é o handler real da T4 (esqueleto na T4-19; corpo nas T4-39 a T4-41).
-`build_handler` continua devolvendo o stub até a T4-42.
+`build_handler` devolve o handler real (T4-42).
 """
 
 import asyncio
@@ -29,7 +29,6 @@ from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
 from app.repositories.types import ContactUpsert, EvidenceCreate
-from app.services._stub import PassThroughHandler
 from app.services.contact_extraction import SiteContact, extract_contacts
 from app.services.contact_extraction.extractor import MAX_CONTACTS_PER_TYPE
 from app.services.crawling import queries
@@ -52,7 +51,7 @@ _CRAWL_COUNTER_KEYS: Final = (
 
 
 def build_handler(deps: Deps) -> StepHandler:
-    return PassThroughHandler(Step.CONTACTS)
+    return ContactsStepHandler(deps)
 
 
 class ContactsStepHandler:

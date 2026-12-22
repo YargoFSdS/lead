@@ -137,7 +137,6 @@ def test_stub_nao_implementado_levanta_com_prefixo_da_trilha(
 PASSAGEM: list[tuple[str, Step]] = [
     ("app.services.domain_discovery.free_handler", Step.DOMAIN_FREE),
     ("app.services.domain_discovery.paid_handler", Step.DOMAIN_PAID),
-    ("app.services.crawling.handler", Step.CONTACTS),
     ("app.services.email_validation.free_handler", Step.VALIDATE_FREE),
     ("app.services.email_validation.paid_handler", Step.VALIDATE_PAID),
 ]
