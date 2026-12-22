@@ -105,7 +105,6 @@ N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] =
     ),
     ("app.providers.search.factory", "build_search_provider", "T3", lambda f, d: f(d.settings)),
     ("app.providers.llm.factory", "build_company_matcher", "T3", lambda f, d: f(d.settings)),
-    ("app.services.scoring.score", "score_contact", "T5", lambda f, d: f(None)),
     ("app.providers.email.factory", "build_email_verifier", "T6", lambda f, d: f(d.settings)),
     ("app.services.phone_validation.validator", "validate_phone", "T6", lambda f, d: f("")),
     (
@@ -163,7 +162,6 @@ def test_handler_registry_tem_etapa_registry() -> None:
 P_FABRICAS = [
     ("app.providers.http.factory", "build_page_fetcher", FakePageFetcher),
     ("app.providers.dns.factory", "build_dns_resolver", FakeDnsResolver),
-    ("app.services.classification.classifier", "build_contact_classifier", FakeContactClassifier),
     (
         "app.services.compliance.suppression",
         "build_suppression_checker",
