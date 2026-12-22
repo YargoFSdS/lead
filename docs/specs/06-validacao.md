@@ -377,7 +377,7 @@ Algoritmo do `ValidatePaidHandler.handle(ctx)`:
 
 1. Se `ctx.options.email_verification_enabled` é falso → `StepResult(outcome=SKIPPED, next_step=None)` (H6: chamada paga só com a opção ligada; o worker normalmente nem cria este item, por `resolve_next_step`).
 2. Listar e-mails como no passo 1 da fase gratuita (telefones são ignorados), `get_contact_checks`, manter só os **elegíveis** (R13). Nenhum elegível → `StepResult(outcome=SKIPPED, next_step=None)`.
-3. Para cada elegível, na ordem `(domínio ASCII, normalized_value)`, dentro de `exclusive(f"verify:EMAIL:{value_hash}")` (R11) e depois de reler a verificação: supressão (R12) → catch-all do domínio (R14) → bloco `charge` com a chamada (R15, R17) → gravação (R16).
+3. Para cada elegível, na ordem `(domínio ASCII, normalized_value)`, dentro de `exclusive(f"verify:EMAIL:{value_hash}")` (R11) e depois de reler a verificação: supressão (R12) → catch-all do domínio (R14) → bloco `charge` com limitador, reconferência de supressão (R15, M4) e a chamada (R15, R17) → gravação (R16).
 4. `StepResult(outcome=DONE, next_step=None, counters=…)`.
 
 O `next_step` de `VALIDATE_PAID` é sempre `None` (spec 00 §5.5).
@@ -394,11 +394,14 @@ Se a marca é usável (`get_domain_by_fqdn(session, ascii_domain)` para o caso (
 name = deps.email_verifier.name
 async with deps.budget.charge(job_id=ctx.job_id, provider=name, operation=OPERATION_VERIFY, units=1):
     async with deps.rate_limits.provider(name):
+        if await deps.suppression.is_suppressed(ContactType.EMAIL, email):   # reconferência (M4)
+            raise _SuppressedBeforeCall                                       # libera a reserva, sem custo
         result = await deps.email_verifier.verify(email)
     if result.status not in ESTADOS_DE_PROVEDOR:          # R16
         raise PermanentError("bad verifier result", error_code="EMAIL_VERIFIER_BAD_RESULT")
 ```
 
+- **Reconferência de supressão (alterado com aprovação do dono em 2026-12-22, M4).** Além da checagem de R12, a supressão é consultada de novo dentro do limitador de taxa, depois de obtida a vaga e imediatamente antes de `verify`. Se o valor estiver suprimido nesse momento, o provedor não é chamado, a saída do bloco por exceção interna libera a reserva sem custo e o contato é tratado como em R12 (`email.suppressed_skipped`, sem log do valor). Falha do verificador de supressão na reconferência propaga (falha fechada): o provedor não é chamado.
 - A entrada do bloco é a reserva; a saída sem exceção é a liquidação; a saída com exceção libera a reserva (ou liquida, se o adaptador já tinha informado uso). Não há objeto de reserva para guardar, nem `finally` próprio para devolver saldo: isso é do `BudgetGate`, inclusive em `asyncio.CancelledError`.
 - "Cobrado ou não" é do adaptador (R18): `report_usage(units=1)` ou `report_usage(units=0)` dentro do bloco. Com `units=0` a reserva é liquidada com custo real `0`.
 - `BudgetExceededError` (levantado na entrada do bloco, antes de qualquer chamada) **não é capturado**: propaga. O que já foi gravado permanece; os demais valores continuam elegíveis; nenhuma linha de erro é gravada por falta de saldo.

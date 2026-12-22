@@ -1,0 +1,14 @@
+{
+  "email": "contato@exemplo.example",
+  "quality": "",
+  "result": "ok",
+  "resultcode": 1,
+  "subresult": "",
+  "free": false,
+  "role": true,
+  "didyoumean": "",
+  "credits": 1000,
+  "executiontime": 1,
+  "error": "",
+  "livemode": true
+}

@@ -1,0 +1,9 @@
+# Tarifa de teste da T6 (spec 06, §9). Não é config/tariffs.toml: lá fake/verify custa zero.
+version = 1
+
+[[tariff]]
+provider = "fake"
+operation = "verify"
+unit = "email"
+usd_per_unit = "0.0039"
+valid_from = "2000-01-01"
