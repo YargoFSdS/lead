@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Literal
 
+from app.core.normalize import CnpjError, normalize_cnpj
 from app.services.domain_discovery.constants import (
     CORE_PHRASE_SCORE,
     MIN_NAME_KEY_CHARS,
@@ -101,8 +102,77 @@ def _fold(text: str) -> tuple[str, list[int]]:
     return "".join(chars), origin
 
 
+_LETTER_OR_DIGIT = r"[^\W_]"
+# Padrão A (formatado, alfanumérico, sem distinção de caixa) ou B (14 dígitos seguidos);
+# letra ou dígito colado antes ou depois invalida o achado.
+CNPJ_TOKEN_RE = re.compile(
+    rf"(?<!{_LETTER_OR_DIGIT})"
+    r"(?:[0-9A-Za-z]{2}\.[0-9A-Za-z]{3}\.[0-9A-Za-z]{3}/[0-9A-Za-z]{4}-[0-9]{2}|[0-9]{14})"
+    rf"(?!{_LETTER_OR_DIGIT})"
+)
+_REDACT_EMAIL_RE = re.compile(r"[\w.%+\-]+@[\w.\-]+\.[^\W\d_]{2,}")
+_REDACT_CPF_RE = re.compile(r"(?<!\d)(?:\d{3}\.\d{3}\.\d{3}-\d{2}|\d{11})(?!\d)")
+_REDACT_PHONE_RES = (
+    re.compile(
+        r"(?<![0-9A-Za-z-])(?:\+?55[\s.-]?)?(?:\(\d{2}\)|\d{2})[\s.-]?9?\d{4}[\s.-]?\d{4}"
+        r"(?![0-9A-Za-z-])"
+    ),
+    re.compile(r"(?<![0-9A-Za-z-])0?800[\s.-]?\d{3}[\s.-]?\d{4}(?![0-9A-Za-z-])"),
+    re.compile(r"\+\d{10,15}(?![0-9A-Za-z])"),
+    re.compile(r"(?<![0-9A-Za-z./\u2013-])9?\d{4}[-\u2013]\d{4}(?![0-9A-Za-z./\u2013-])"),
+)
+# Rede de segurança: 8+ dígitos separados por espaço, ponto, barra, parênteses ou hífen Unicode.
+_DIGIT_RUN_RE = re.compile(r"[+(]?\d(?:[\s.\-/()\u2010-\u2015\u2212]*\d){7,}")
+_HOLD_OPEN, _HOLD_CLOSE = "\ue000", "\ue001"
+
+
+def strip_invisible(text: str) -> str:
+    """Remove caracteres de controle (Cc) e de formato (Cf); controles de espaço viram espaço."""
+    out: list[str] = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        if ch in "\t\n\r\x0b\x0c":
+            out.append(" ")
+        elif category not in ("Cc", "Cf"):
+            out.append(ch)
+    return "".join(out)
+
+
+def _digit_run(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    digits = sum(ch.isdigit() for ch in raw)
+    return "[documento]" if digits == 11 and raw[0] not in "+(" else "[telefone]"
+
+
+def redact_contacts(text: str) -> str:
+    """Troca e-mail, CPF e telefone por marcadores no texto inteiro; CNPJ válido fica (R18).
+
+    Roda antes de recortar a janela do trecho, para que nenhum contato apareça cortado ao meio.
+    """
+    text = strip_invisible(unicodedata.normalize("NFKC", text))
+    text = text.replace(_HOLD_OPEN, "").replace(_HOLD_CLOSE, "")
+    held: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        try:
+            normalize_cnpj(match.group(0))
+        except CnpjError:
+            return match.group(0)
+        held.append(match.group(0))
+        return f"{_HOLD_OPEN}{len(held) - 1}{_HOLD_CLOSE}"
+
+    text = CNPJ_TOKEN_RE.sub(hold, text)
+    text = _REDACT_EMAIL_RE.sub("[email]", text)
+    text = _DIGIT_RUN_RE.sub(_digit_run, text)
+    text = _REDACT_CPF_RE.sub("[documento]", text)
+    for pattern in _REDACT_PHONE_RES:
+        text = pattern.sub("[telefone]", text)
+    return re.sub(f"{_HOLD_OPEN}(\\d+){_HOLD_CLOSE}", lambda m: held[int(m.group(1))], text)
+
+
 def _excerpt(cleaned: str, token: str | None) -> str:
     """Campo curto: o começo; corpo: janela em volta da primeira ocorrência do token."""
+    cleaned = redact_contacts(cleaned)
     if token is None:
         return cleaned[:NAME_EXCERPT_MAX_CHARS]
     folded, origin = _fold(cleaned)

@@ -1,5 +1,6 @@
 """Localização, DDD, redação e montagem da evidência (spec 03, R17, R18, §8)."""
 
+import re
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -16,7 +17,8 @@ from app.services.domain_discovery.evidence import (
     find_locality,
     redact,
 )
-from app.services.domain_discovery.name_similarity import NameMatch
+from app.services.domain_discovery.name_similarity import NameMatch, name_keys, name_score
+from app.services.domain_discovery.pages import PageText
 
 NOW = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
 EXATO = "11222333000181"
@@ -176,3 +178,65 @@ def test_ordem_por_tipo_e_url_e_repeticao() -> None:
 def test_url_sem_caracteres_de_controle() -> None:
     ev = _build(_page("https://a.example/a\x1fb\x00", cnpjs=(EXATO,)))
     assert ev[0].source_url == "https://a.example/ab"
+
+
+_TELEFONES_E_CPFS = [
+    "21 9 9999 8888",
+    "99999 8888",
+    "3333 4444",
+    "3333.4444",
+    "(21) 3333 - 4444",
+    "(21) 3333\u20114444",
+    "+351 912 345 678",
+    "0800 12 3456",
+    "(21) 9 9999-8888",
+    "123456789-09",
+    "123 456 789 09",
+    "123.456.789/09",
+    "123.456.789 - 09",
+    "１２３４５６７８９０１",
+]
+
+
+@pytest.mark.parametrize("texto", _TELEFONES_E_CPFS)
+def test_redact_nao_deixa_passar_telefone_nem_cpf(texto: str) -> None:
+    saida = redact(f"fale {texto} agora")
+    assert not re.search(r"\d{3}", saida)
+    assert saida.startswith("fale ")
+    assert saida.endswith(" agora")
+    assert "(" not in saida
+
+
+def test_redact_email_com_acento_inteiro() -> None:
+    assert redact("a joão@empresa.com.br b") == "a [email] b"
+
+
+def test_redact_mantem_cnpj_valido_e_troca_14_digitos_invalidos() -> None:
+    assert redact("CNPJ 11.222.333/0001-81 ok") == "CNPJ 11.222.333/0001-81 ok"
+    assert redact("CNPJ 11222333000181 ok") == "CNPJ 11222333000181 ok"
+    assert redact("n 11222333000182 ok") == "n [telefone] ok"
+
+
+def test_redact_remove_controle_e_formato() -> None:
+    assert redact("a\u202eb\u200bc\x07d\te") == "abcd e"
+
+
+def test_name_match_com_telefone_na_borda_da_janela_nao_vaza_digitos() -> None:
+    keys = name_keys(None, "Empresa Exemplo Ltda")
+    for enchimento in range(0, 60):
+        body = "Empresa Exemplo " + "a" * enchimento + " tel (21) 99876-5432 fim"
+        match = name_score(keys, PageText("", "", (), body), candidate_fqdn="x.example")
+        assert match is not None
+        assert not re.search(r"\d{3}", redact(match.excerpt)), match.excerpt
+        assert not re.search(r"\d{3}", match.excerpt), match.excerpt
+    body = "9 8765 4321 " * 3 + "x" * 100 + "Empresa Exemplo"
+    match = name_score(keys, PageText("", "", (), body), candidate_fqdn="x.example")
+    assert match is not None
+    assert not re.search(r"\d{3}", match.excerpt)
+
+
+def test_url_sem_userinfo_e_sem_controle_unicode() -> None:
+    ev = _build(
+        _page("https://joao%40gmail.com:x@site.example:8080/p\u202e\u200bq", cnpjs=(EXATO,))
+    )
+    assert ev[0].source_url == "https://site.example:8080/pq"

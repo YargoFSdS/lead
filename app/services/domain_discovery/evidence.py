@@ -16,7 +16,12 @@ from app.services.domain_discovery.constants import (
     EXCERPT_MAX_CHARS,
     NAME_MATCH_THRESHOLD,
 )
-from app.services.domain_discovery.name_similarity import NameMatch
+from app.services.domain_discovery.name_similarity import (
+    CNPJ_TOKEN_RE,
+    NameMatch,
+    redact_contacts,
+    strip_invisible,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,14 +41,7 @@ class PageFindings:
     name: NameMatch | None
 
 
-_LETTER_OR_DIGIT = r"[^\W_]"
-# Padrão A (formatado, alfanumérico, sem distinção de caixa) ou B (14 dígitos seguidos);
-# letra ou dígito colado antes ou depois invalida o achado.
-_CNPJ_TOKEN_RE = re.compile(
-    rf"(?<!{_LETTER_OR_DIGIT})"
-    r"(?:[0-9A-Za-z]{2}\.[0-9A-Za-z]{3}\.[0-9A-Za-z]{3}/[0-9A-Za-z]{4}-[0-9]{2}|[0-9]{14})"
-    rf"(?!{_LETTER_OR_DIGIT})"
-)
+_CNPJ_TOKEN_RE = CNPJ_TOKEN_RE
 
 
 def extract_cnpjs(text: str) -> list[str]:
@@ -68,7 +66,6 @@ def classify_cnpjs(found: Sequence[str], company_cnpj: str) -> CnpjFindings:
 
 _SOURCE_URL_MAX_CHARS = 2048
 _UF_WINDOW = 30
-_CONTROL_CHARS = re.compile("[\x00\x1f]")
 
 _STATE_NAMES: dict[str, str] = {
     "AC": "acre",
@@ -151,26 +148,8 @@ def find_ddd(text: str, state: str | None) -> str | None:
     return None
 
 
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_CPF_RE = re.compile(r"(?<!\d)(?:\d{3}\.\d{3}\.\d{3}-\d{2}|\d{11})(?!\d)")
-_PHONE_RES = (
-    re.compile(
-        r"(?<![0-9A-Za-z-])(?:\+?55[\s.-]?)?(?:\(\d{2}\)|\d{2})[\s.-]?9?\d{4}[\s.-]?\d{4}"
-        r"(?![0-9A-Za-z-])"
-    ),
-    re.compile(r"(?<![0-9A-Za-z-])0?800[\s.-]?\d{3}[\s.-]?\d{4}(?![0-9A-Za-z-])"),
-    re.compile(r"\+\d{10,15}(?![0-9A-Za-z])"),
-    re.compile(r"(?<![0-9A-Za-z./\u2013-])9?\d{4}[-\u2013]\d{4}(?![0-9A-Za-z./\u2013-])"),
-)
-
-
 def redact(text: str) -> str:
-    text = _CONTROL_CHARS.sub("", text)
-    text = _EMAIL_RE.sub("[email]", text)
-    text = _CPF_RE.sub("[documento]", text)
-    for pattern in _PHONE_RES:
-        text = pattern.sub("[telefone]", text)
-    return text[:EXCERPT_MAX_CHARS]
+    return redact_contacts(text)[:EXCERPT_MAX_CHARS]
 
 
 _KIND_ORDER = {
@@ -184,8 +163,9 @@ _KIND_ORDER = {
 
 
 def _clean_url(url: str) -> str:
-    parts = urlsplit(_CONTROL_CHARS.sub("", url))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    parts = urlsplit(strip_invisible(url).replace(" ", ""))
+    host_and_port = parts.netloc.rpartition("@")[2]  # sem user:senha@
+    return urlunsplit((parts.scheme, host_and_port, parts.path, "", ""))
 
 
 def _page_items(page: PageFindings, company_cnpj: str) -> list[tuple[EvidenceKind, str]]:
