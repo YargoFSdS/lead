@@ -186,3 +186,29 @@ def test_chave_nao_aparece_no_repr() -> None:
     client = OpenAIStructuredClient("sk-secret")
     assert "sk-secret" not in repr(client)
     assert "sk-secret" not in str(client._api_key)
+
+
+async def test_200_malformado_vira_parsed_none_sem_recusa(
+    fake_sdk: type[FakeAsyncOpenAI],
+) -> None:
+    fake_sdk.result = AttributeError("'str' object has no attribute 'output'")
+    out = await _call(OpenAIStructuredClient("k"))
+    assert (out.parsed, out.refused) == (None, False)
+    fake_sdk.result = TypeError("x")
+    out = await _call(OpenAIStructuredClient("k"))
+    assert (out.parsed, out.refused) == (None, False)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("inf", 3600.0), ("1e12", 3600.0), ("-5", 3600.0), ("nan", 3600.0), ("7", 7.0)],
+)
+async def test_retry_after_tem_teto(
+    fake_sdk: type[FakeAsyncOpenAI], raw: str, expected: float
+) -> None:
+    fake_sdk.result = openai.RateLimitError(
+        "e", response=_resp(429, {"retry-after": raw}), body=None
+    )
+    with pytest.raises(ProviderRateLimitedError) as info:
+        await _call(OpenAIStructuredClient("k"))
+    assert info.value.retry_after_seconds == expected

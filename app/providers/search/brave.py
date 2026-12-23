@@ -1,6 +1,7 @@
 """Provedor de busca Brave (spec 03, §6.9, R38 e R39)."""
 
 import contextlib
+import math
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
@@ -16,7 +17,10 @@ from app.core.errors import (
 )
 from app.core.usage import report_usage
 from app.domain.models import SearchResult
-from app.services.domain_discovery.constants import BRAVE_TIMEOUT_SECONDS
+from app.services.domain_discovery.constants import (
+    BRAVE_TIMEOUT_SECONDS,
+    RETRY_AFTER_MAX_SECONDS,
+)
 
 _ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 _MAX_QUERY_CHARS = 600
@@ -118,7 +122,9 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
         value = float(raw)
     except ValueError:
         return None
-    return value if 0 <= value < float("inf") else None
+    if not math.isfinite(value) or value < 0:
+        return float(RETRY_AFTER_MAX_SECONDS)
+    return min(value, float(RETRY_AFTER_MAX_SECONDS))
 
 
 def _map_error(response: httpx.Response) -> AppError:
@@ -187,6 +193,6 @@ class BraveSearchProvider:
             raise _map_error(response)
         report_usage(units=1, metadata={"http_status": 200})
         payload: object = None
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(ValueError, RecursionError):
             payload = response.json()
         return parse_brave_response(payload)

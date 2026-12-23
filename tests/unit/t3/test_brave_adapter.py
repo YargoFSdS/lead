@@ -20,6 +20,7 @@ from app.core.tariffs import Tariffs
 from app.domain.models import SearchResult
 from app.providers.fakes import FakeBudgetGate
 from app.providers.search.brave import BraveSearchProvider, parse_brave_response
+from app.services.domain_discovery.constants import BRAVE_TIMEOUT_SECONDS
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "t3" / "brave"
 URL = "https://api.search.brave.com/res/v1/web/search"
@@ -270,6 +271,27 @@ async def test_retry_after(client: httpx.AsyncClient) -> None:
     assert exc.value.retry_after_seconds == 7
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"), [("inf", 3600), ("1e308", 3600), ("-1", 3600), ("nan", 3600)]
+)
+async def test_retry_after_tem_teto(client: httpx.AsyncClient, raw: str, expected: float) -> None:
+    with respx.mock() as router:
+        router.get(URL).mock(
+            return_value=_error("brave_erro_429_rate_limited.json", 429, **{"Retry-After": raw})
+        )
+        with pytest.raises(ProviderRateLimitedError) as exc:
+            await _provider(client).search("x")
+    assert exc.value.retry_after_seconds == expected
+
+
+async def test_json_muito_aninhado_vira_bad_response(client: httpx.AsyncClient) -> None:
+    with respx.mock() as router:
+        router.get(URL).mock(return_value=httpx.Response(200, content=b"[" * 200000))
+        with pytest.raises(ProviderPermanentError) as exc:
+            await _provider(client).search("x")
+    assert exc.value.code == "SEARCH_BAD_RESPONSE"
+
+
 async def test_retry_after_garbage_ignored(client: httpx.AsyncClient) -> None:
     with respx.mock() as router:
         router.get(URL).mock(
@@ -392,6 +414,23 @@ async def test_own_client_is_created_and_closed() -> None:
         results = await BraveSearchProvider(KEY).search("x")
     assert route.call_count == 1
     assert len(results) == 4
+
+
+async def test_own_client_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    real = httpx.AsyncClient
+
+    def spy(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", spy)
+    with respx.mock() as router:
+        router.get(URL).mock(return_value=_ok())
+        await BraveSearchProvider(KEY).search("x")
+    assert seen["trust_env"] is False
+    assert seen["timeout"] == BRAVE_TIMEOUT_SECONDS
+    assert seen.get("follow_redirects") is not True
 
 
 def test_repr_does_not_leak_key() -> None:

@@ -1,5 +1,7 @@
 """Cliente OpenAI de saída estruturada (spec 03, §6.9, R50)."""
 
+import math
+
 from openai import (
     APIConnectionError,
     APIStatusError,
@@ -20,7 +22,10 @@ from app.core.errors import (
     ProviderTimeoutError,
 )
 from app.providers.llm.base import LlmCompletion, LlmUsage
-from app.services.domain_discovery.constants import LLM_TIMEOUT_SECONDS
+from app.services.domain_discovery.constants import (
+    LLM_TIMEOUT_SECONDS,
+    RETRY_AFTER_MAX_SECONDS,
+)
 
 _UNAVAILABLE = "MATCHER_UNAVAILABLE"
 
@@ -33,7 +38,9 @@ def _retry_after(exc: APIStatusError) -> float | None:
         value = float(raw)
     except ValueError:
         return None
-    return value if value >= 0 else None
+    if not math.isfinite(value) or value < 0:
+        return float(RETRY_AFTER_MAX_SECONDS)
+    return min(value, float(RETRY_AFTER_MAX_SECONDS))
 
 
 class OpenAIStructuredClient:
@@ -64,7 +71,7 @@ class OpenAIStructuredClient:
                 max_output_tokens=max_output_tokens,
                 store=False,
             )
-        except ValidationError:
+        except (ValidationError, ValueError, AttributeError, TypeError):
             return LlmCompletion(parsed=None, refused=False, usage=LlmUsage(0, 0), model=model)
         except APITimeoutError:
             raise ProviderTimeoutError("", error_code=_UNAVAILABLE) from None
