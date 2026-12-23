@@ -69,7 +69,6 @@ async def test_home_ok_aproveita_a_home_e_conta_a_pagina(
         (FetchStatus.HTTP_ERROR, 403, CrawlStatus.HOME_UNAVAILABLE),
         (FetchStatus.HTTP_ERROR, 503, CrawlStatus.TEMPORARY_FAILURE),
         (FetchStatus.HTTP_ERROR, 429, CrawlStatus.TEMPORARY_FAILURE),
-        (FetchStatus.TIMEOUT, None, CrawlStatus.TEMPORARY_FAILURE),
     ],
 )
 async def test_falha_da_home_decide_o_status_sem_trocar_de_origem(
@@ -96,7 +95,8 @@ async def test_network_error_na_home_https_tenta_http_uma_vez(
 
     resultado = await _crawl(fetcher, settings)
 
-    assert fetcher.calls == [HOME, HOME_HTTP]
+    # o www. vem antes da troca de esquema (2026-12-23); aqui ele não serve, então vale o http
+    assert fetcher.calls == [HOME, HOME_WWW, HOME_HTTP]
     assert resultado.status is CrawlStatus.CRAWLED
 
 
@@ -108,11 +108,11 @@ async def test_network_error_nas_duas_origens_e_falha_temporaria(
 
     resultado = await _crawl(fetcher, settings)
 
-    assert fetcher.calls == [HOME, HOME_HTTP]
+    assert fetcher.calls == [HOME, HOME_WWW, HOME_HTTP]
     assert resultado.status is CrawlStatus.TEMPORARY_FAILURE
 
 
-async def test_timeout_na_home_https_nao_troca_de_origem(
+async def test_timeout_na_home_https_tenta_www_mas_nao_troca_de_origem(
     fetcher: FakePageFetcher, settings: Settings
 ) -> None:
     fetcher.add_status(HOME, FetchStatus.TIMEOUT)
@@ -120,8 +120,101 @@ async def test_timeout_na_home_https_nao_troca_de_origem(
 
     resultado = await _crawl(fetcher, settings)
 
-    assert fetcher.calls == [HOME]
+    assert fetcher.calls == [HOME, HOME_WWW]
     assert resultado.status is CrawlStatus.TEMPORARY_FAILURE
+
+
+# --- R19 (decisão do dono, 2026-12-23): tentativa em www. da home ------------------------------
+
+
+async def test_www_ok_apos_timeout_da_home_vira_a_home(
+    fetcher: FakePageFetcher, settings: Settings
+) -> None:
+    fetcher.add_status(HOME, FetchStatus.TIMEOUT)
+    fetcher.add_html(HOME_WWW, HTML_HOME)
+
+    resultado = await _crawl(fetcher, settings)
+
+    assert fetcher.calls == [HOME, HOME_WWW]
+    assert resultado.status is CrawlStatus.CRAWLED
+    assert [p.url for p in resultado.pages] == [HOME_WWW]
+
+
+async def test_www_ok_apos_network_error_da_home_vira_a_home_sem_tentar_http(
+    fetcher: FakePageFetcher, settings: Settings
+) -> None:
+    fetcher.add_status(HOME, FetchStatus.NETWORK_ERROR)
+    fetcher.add_html(HOME_WWW, HTML_HOME)
+    fetcher.add_html(HOME_HTTP, HTML_HOME)
+
+    resultado = await _crawl(fetcher, settings)
+
+    assert fetcher.calls == [HOME, HOME_WWW]
+    assert resultado.status is CrawlStatus.CRAWLED
+    assert [p.url for p in resultado.pages] == [HOME_WWW]
+
+
+async def test_www_404_apos_network_error_deixa_valer_a_tentativa_em_http(
+    fetcher: FakePageFetcher, settings: Settings
+) -> None:
+    fetcher.add_status(HOME, FetchStatus.NETWORK_ERROR)
+    fetcher.add_status(HOME_WWW, FetchStatus.HTTP_ERROR, http_status=404)
+    fetcher.add_html(HOME_HTTP, HTML_HOME)
+
+    resultado = await _crawl(fetcher, settings)
+
+    assert fetcher.calls == [HOME, HOME_WWW, HOME_HTTP]
+    assert resultado.status is CrawlStatus.CRAWLED
+    assert [p.url for p in resultado.pages] == [HOME_HTTP]
+
+
+async def test_www_com_falha_apos_timeout_e_falha_temporaria_sem_http(
+    fetcher: FakePageFetcher, settings: Settings
+) -> None:
+    fetcher.add_status(HOME, FetchStatus.TIMEOUT)
+    fetcher.add_status(HOME_WWW, FetchStatus.TIMEOUT)
+    fetcher.add_html(HOME_HTTP, HTML_HOME)
+
+    resultado = await _crawl(fetcher, settings)
+
+    assert fetcher.calls == [HOME, HOME_WWW]
+    assert resultado.status is CrawlStatus.TEMPORARY_FAILURE
+
+
+async def test_nas_tres_chamadas_falhando_a_ordem_e_https_www_http(
+    fetcher: FakePageFetcher, settings: Settings
+) -> None:
+    fetcher.add_status(HOME, FetchStatus.NETWORK_ERROR)
+    fetcher.add_status(HOME_WWW, FetchStatus.NETWORK_ERROR)
+    fetcher.add_status(HOME_HTTP, FetchStatus.NETWORK_ERROR)
+
+    resultado = await _crawl(fetcher, settings)
+
+    assert fetcher.calls == [HOME, HOME_WWW, HOME_HTTP]
+    assert resultado.status is CrawlStatus.TEMPORARY_FAILURE
+
+
+@pytest.mark.parametrize(
+    ("status", "http_status", "esperado"),
+    [
+        (FetchStatus.HTTP_ERROR, 404, CrawlStatus.HOME_UNAVAILABLE),
+        (FetchStatus.HTTP_ERROR, 503, CrawlStatus.TEMPORARY_FAILURE),
+    ],
+)
+async def test_erro_definitivo_ou_503_na_home_nao_chama_www(
+    fetcher: FakePageFetcher,
+    settings: Settings,
+    status: FetchStatus,
+    http_status: int,
+    esperado: CrawlStatus,
+) -> None:
+    fetcher.add_status(HOME, status, http_status=http_status)
+    fetcher.add_html(HOME_WWW, HTML_HOME)
+
+    resultado = await _crawl(fetcher, settings)
+
+    assert fetcher.calls == [HOME]
+    assert resultado.status is esperado
 
 
 async def test_retry_after_da_home_e_repassado_em_falha_temporaria(

@@ -8,20 +8,18 @@ ação (`o crawler percorre o domínio`) e as verificações do resultado do `Do
 from __future__ import annotations
 
 import itertools
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
-from pytest_bdd import parsers, scenarios, then, when
+from pytest_bdd import parsers, scenarios, then
 
-from app.services.contact_extraction.extractor import SiteContact, extract_contacts
-from app.services.crawling.crawler import CrawledPage, CrawlStatus, DomainCrawler
+from tests.acceptance.t4.conftest import (
+    T4World,
+    _caminho_da_url,
+    _contatos_da_pagina,
+    _host_da_url,
+    _paginas_do_resultado,
+)
 from tests.fixtures.t4.rede import Sent
 
-if TYPE_CHECKING:
-    from tests.acceptance.t4.conftest import T4World
-
-RunFn = Callable[[Awaitable[Any]], Any]
 ROBOTS = "/robots.txt"
 HOME = "/"
 LIMITE_DE_URL = 300
@@ -29,14 +27,6 @@ LIMITE_DE_URL = 300
 
 def _caminho_de(sent: Sent) -> str:
     return sent.path.split("?", 1)[0]
-
-
-def _caminho_da_url(url: str) -> str:
-    return urlsplit(url).path or "/"
-
-
-def _host_da_url(url: str) -> str:
-    return urlsplit(url).hostname or ""
 
 
 def _paginas_pedidas(t4: T4World) -> set[str]:
@@ -47,34 +37,6 @@ def _contador(t4: T4World, chave: str) -> int:
     assert t4.crawl is not None, "nenhum crawl foi concluído"
     contagem: int = t4.crawl.counters.get(chave, 0)
     return contagem
-
-
-def _contatos_da_pagina(pagina: CrawledPage) -> tuple[SiteContact, ...]:
-    resultado = extract_contacts(
-        pagina.html,
-        page_url=pagina.url,
-        page_kind=pagina.kind,
-        site_fqdn=_host_da_url(pagina.url),
-        captured_at=pagina.fetched_at,
-    )
-    return resultado.contacts
-
-
-def _paginas_do_resultado(t4: T4World) -> tuple[CrawledPage, ...]:
-    assert t4.crawl is not None, "nenhum crawl foi concluído"
-    paginas: tuple[CrawledPage, ...] = t4.crawl.pages
-    return paginas
-
-
-@when(parsers.re(r'o crawler percorre o domínio "(?P<fqdn>[^"]*)"(?: com o relógio falso)?'))
-def _quando_crawler_percorre(fqdn: str, t4: T4World, run: RunFn) -> None:
-    crawler = DomainCrawler(fetcher=t4.fetcher(), settings=t4.settings)
-    try:
-        t4.crawl = run(crawler.crawl(fqdn))
-    except NotImplementedError:
-        raise
-    except Exception as erro:
-        t4.error = erro
 
 
 @then(parsers.re(r'a primeira requisição HTTP foi para o caminho "(?P<caminho>[^"]*)"'))
@@ -119,12 +81,6 @@ def _entao_crawl_unica_requisicao(caminho: str, t4: T4World) -> None:
 )
 def _entao_crawl_unicas_requisicoes(primeiro: str, segundo: str, t4: T4World) -> None:
     assert {_caminho_de(s) for s in t4.net.sent} == {primeiro, segundo}
-
-
-@then(parsers.re(r"o resultado do crawl é (?P<status>[A-Z_]+)$"))
-def _entao_crawl_status(status: str, t4: T4World) -> None:
-    assert t4.crawl is not None, "nenhum crawl foi concluído"
-    assert t4.crawl.status == CrawlStatus(status)
 
 
 @then(parsers.re(r"nenhum contato foi extraído$"))
@@ -241,13 +197,6 @@ def _entao_crawl_nao_marca_needs_js(t4: T4World) -> None:
 @then(parsers.re(r"nenhum erro foi levantado$"))
 def _entao_crawl_nenhum_erro(t4: T4World) -> None:
     assert t4.error is None, f"erro inesperado: {t4.error!r}"
-
-
-@then(parsers.re(r'os contatos de "(?P<caminho>[^"]*)" foram extraídos'))
-def _entao_crawl_contatos_extraidos(caminho: str, t4: T4World) -> None:
-    paginas = [p for p in _paginas_do_resultado(t4) if _caminho_da_url(p.url) == caminho]
-    assert paginas, f'a página "{caminho}" não está no resultado'
-    assert _contatos_da_pagina(paginas[0]), f'nenhum contato em "{caminho}"'
 
 
 scenarios("t4/robots_e_crawl.feature")

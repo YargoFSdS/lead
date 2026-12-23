@@ -667,6 +667,12 @@ def _dado_site_erro_so_https(host: str, fakes: Fakes) -> None:
     fakes.fetcher.add_status(f"https://{host}/", FetchStatus.NETWORK_ERROR)
 
 
+@given(parsers.re(r'^o site "(?P<host>[^"]*)" responde com tempo esgotado em https e em http$'))
+def _dado_site_tempo_esgotado_ambos(host: str, fakes: Fakes) -> None:
+    for scheme in ("https", "http"):
+        fakes.fetcher.add_status(f"{scheme}://{host}/", FetchStatus.TIMEOUT)
+
+
 @given(parsers.re(r"^cada candidato avaliado consome (?P<n>\d+) segundos do relógio falso$"))
 def _dado_segundos_por_home(n: str, t3: T3World) -> None:
     t3.seconds_per_home = float(n)
@@ -1124,10 +1130,28 @@ def _entao_nenhuma_pagina(fakes: Fakes) -> None:
 
 @then(parsers.re(r'^nenhuma página de "(?P<fqdn>[^"]*)" foi buscada$'))
 def _entao_nenhuma_pagina_de(fqdn: str, fakes: Fakes) -> None:
-    dominio = _fqdn_de(fqdn)
     hosts = {urlsplit(url).hostname for url in fakes.fetcher.calls}
+    if fqdn.strip().lower().startswith("www."):
+        # Host dito com `www.`: confere só esse host (o canônico pode ter sido lido antes).
+        proibido = fqdn.strip().lower()
+        assert proibido not in hosts, f"página de {proibido} buscada"
+        return
+    dominio = _fqdn_de(fqdn)
     assert dominio not in hosts, f"página de {dominio} buscada"
     assert f"www.{dominio}" not in hosts, f"página de www.{dominio} buscada"
+
+
+@then(parsers.re(r'^as homes pedidas para "(?P<fqdn>[^"]*)" foram, nesta ordem:$'))
+def _entao_homes_pedidas_em_ordem(fqdn: str, datatable: list[list[str]], fakes: Fakes) -> None:
+    dominio = _fqdn_de(fqdn)
+    _cabecalho, *linhas = datatable
+    esperadas = [linha[0] for linha in linhas]
+    pedidas: list[str] = []
+    for url in fakes.fetcher.calls:
+        partes = urlsplit(url)
+        if partes.path in ("", "/") and partes.hostname in (dominio, f"www.{dominio}"):
+            pedidas.append(url)
+    assert pedidas == esperadas, f"homes pedidas {pedidas}, esperadas {esperadas}"
 
 
 @then(parsers.re(r"^nenhuma reserva de orçamento foi pedida$"))

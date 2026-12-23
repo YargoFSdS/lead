@@ -285,7 +285,7 @@ def test_network_error_on_heuristic_is_transient_without_http_retry(
     )
 
     assert result.outcome is EvaluationOutcome.TRANSIENT
-    assert fakes.fetcher.calls == ["https://instavel.example/"]
+    assert fakes.fetcher.calls == ["https://instavel.example/", "https://www.instavel.example/"]
 
 
 def test_network_error_on_informed_retries_home_once_in_http(
@@ -299,7 +299,11 @@ def test_network_error_on_informed_retries_home_once_in_http(
     result = run(evaluator.evaluate(company, _candidate("so-http.example")))
 
     assert result.outcome is EvaluationOutcome.UNREADABLE
-    assert fakes.fetcher.calls == ["https://so-http.example/", "http://so-http.example/"]
+    assert fakes.fetcher.calls == [
+        "https://so-http.example/",
+        "https://www.so-http.example/",
+        "http://so-http.example/",
+    ]
 
 
 def test_host_with_www_is_the_one_read_but_the_link_uses_canonical_fqdn(
