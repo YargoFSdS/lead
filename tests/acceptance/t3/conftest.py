@@ -19,12 +19,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
-from pytest_bdd import given, parsers, when
+from pytest_bdd import given, parsers, then, when
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
 from app.core.errors import (
     AppError,
+    BudgetExceededError,
     ProviderAuthError,
     ProviderPermanentError,
     ProviderRateLimitedError,
@@ -37,6 +39,7 @@ from app.core.normalize import (
     normalize_fqdn,
 )
 from app.core.usage import Charge, current_charge
+from app.domain.counters import COUNTER_KEYS
 from app.domain.deps import Deps
 from app.domain.enums import (
     CompanyDomainState,
@@ -53,6 +56,7 @@ from app.domain.enums import (
     RegistryStatus,
     SharedReason,
     Step,
+    StepOutcome,
 )
 from app.domain.models import (
     CandidateDossier,
@@ -69,7 +73,7 @@ from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import registry as registry_repo
-from app.repositories.models import CompanyRow
+from app.repositories.models import CompanyDomainRow, CompanyRow
 from app.repositories.types import ContactUpsert, LinkDecision, LinkProposal, RegistryRecordUpsert
 from app.services.company_matching.llm_matcher import LlmCompanyMatcher
 from app.services.domain_discovery.blocklist import BlockCategory, Blocklist
@@ -932,3 +936,230 @@ def _dado_busca_falha(falha: str, fakes: Fakes) -> None:
 def _dado_llm_responde(nome: str, t3: T3World) -> None:
     t3.replay = ReplayLlmClient.from_file(FIXTURES_T3 / "llm" / nome)
     t3.matcher.target = LlmCompanyMatcher(t3.replay, model="modelo-de-teste")
+
+
+# ---------------------------------------------------------------- Então comuns (T3-04)
+
+
+async def _vinculos_da_empresa(
+    session: AsyncSession, company_id: uuid.UUID
+) -> list[CompanyDomainRow]:
+    await session.flush()
+    session.expire_all()
+    stmt = select(CompanyDomainRow).where(CompanyDomainRow.company_id == company_id)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def _vinculo_relido(session: AsyncSession, link: CompanyDomainRow) -> CompanyDomainRow:
+    await session.flush()
+    await session.refresh(link)
+    return link
+
+
+async def _empresa_relida(session: AsyncSession, company_id: uuid.UUID) -> CompanyRow:
+    await session.flush()
+    session.expire_all()
+    row = await companies_repo.get_company(session, company_id)
+    assert row is not None, "empresa sumiu do banco"
+    return row
+
+
+def _empresa_do_vinculo(t3: T3World) -> uuid.UUID:
+    """A empresa avaliada no cenário: a do CNPJ do candidato, senão a principal."""
+    return t3.candidate_company_id or t3.main_id()
+
+
+def _escolhe_vinculo(
+    links: list[CompanyDomainRow], origem: str | None, tipo: str | None
+) -> CompanyDomainRow | None:
+    filtrados = [
+        link
+        for link in links
+        if (origem is None or link.source == DomainSource(origem))
+        and (tipo is None or link.kind == DomainLinkKind(tipo))
+    ]
+    return pick_link(filtrados)
+
+
+def _confere_vinculo(
+    link: CompanyDomainRow | None, fqdn: str, status: str, decidor: str | None = None
+) -> None:
+    assert link is not None, f"nenhum vínculo com {fqdn} foi criado"
+    assert link.status == DomainLinkStatus(status), (
+        f"vínculo com {fqdn} está {link.status}, esperado {status}"
+    )
+    if status == DomainLinkStatus.CANDIDATE:
+        assert link.decided_by is None, f"CANDIDATE com decisão em {fqdn}"
+    if decidor is not None:
+        assert link.decided_by == DecidedBy(decidor), (
+            f"vínculo com {fqdn} decidido por {link.decided_by}, esperado {decidor}"
+        )
+
+
+@then(
+    parsers.re(
+        r'^o vínculo com "(?P<fqdn>[^"]*)" (?:fica|continua) (?P<status>[A-Z_]+)'
+        r"(?: com origem (?P<origem>[A-Z_]+))?(?: e tipo (?P<tipo>[A-Z_]+))?"
+        r"(?: e decidido por (?P<decidor>[A-Z_]+))?$"
+    )
+)
+def _entao_vinculo_fica(
+    fqdn: str,
+    status: str,
+    origem: str | None,
+    tipo: str | None,
+    decidor: str | None,
+    t3: T3World,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    links = run(links_of(db_session, _empresa_do_vinculo(t3), _fqdn_de(fqdn)))
+    link = _escolhe_vinculo(links, origem, tipo)
+    _confere_vinculo(link, fqdn, status, decidor)
+    t3.last_link = link
+
+
+@then(parsers.re(r'^o vínculo com "(?P<fqdn>[^"]*)" não fica CONFIRMED$'))
+def _entao_vinculo_nao_confirmado(
+    fqdn: str, t3: T3World, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    links = run(links_of(db_session, _empresa_do_vinculo(t3), _fqdn_de(fqdn)))
+    confirmados = [link for link in links if link.status == DomainLinkStatus.CONFIRMED]
+    assert not confirmados, f"vínculo com {fqdn} ficou CONFIRMED"
+
+
+@then(
+    parsers.re(
+        r'^o vínculo da empresa de CNPJ "(?P<cnpj>[^"]*)" com "(?P<fqdn>[^"]*)" '
+        r"fica (?P<status>[A-Z_]+) com origem (?P<origem>[A-Z_]+)$"
+    )
+)
+def _entao_vinculo_da_empresa_de_cnpj(
+    cnpj: str,
+    fqdn: str,
+    status: str,
+    origem: str,
+    t3: T3World,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+) -> None:
+    links = run(links_of(db_session, t3.company_id_of(cnpj), _fqdn_de(fqdn)))
+    link = _escolhe_vinculo(links, origem, None)
+    _confere_vinculo(link, fqdn, status)
+    t3.last_link = link
+
+
+@then(parsers.re(r"^o vínculo está marcado como herdado(?:: (?P<valor>sim|não))?$"))
+def _entao_vinculo_herdado(
+    valor: str | None, t3: T3World, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert t3.last_link is not None, "nenhum vínculo foi verificado antes deste passo"
+    link = run(_vinculo_relido(db_session, t3.last_link))
+    esperado = (valor or "sim") == "sim"
+    assert link.inherited is esperado, f"herdado={link.inherited}, esperado {esperado}"
+
+
+@then(parsers.re(r'^os motivos do vínculo incluem "(?P<motivo>[^"]*)"$'))
+def _entao_motivos_incluem(
+    motivo: str, t3: T3World, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    assert t3.last_link is not None, "nenhum vínculo foi verificado antes deste passo"
+    link = run(_vinculo_relido(db_session, t3.last_link))
+    assert motivo in link.reasons, f"motivo {motivo} ausente em {link.reasons}"
+
+
+@then(parsers.re(r"^nenhum vínculo é criado para a empresa$"))
+def _entao_nenhum_vinculo_da_empresa(
+    t3: T3World, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    links = run(_vinculos_da_empresa(db_session, _empresa_do_vinculo(t3)))
+    assert links == [], f"{len(links)} vínculo(s) criado(s) para a empresa"
+
+
+@then(parsers.re(r'^nenhum vínculo é criado com "(?P<fqdn>[^"]*)"$'))
+def _entao_nenhum_vinculo_com(
+    fqdn: str, t3: T3World, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    links = run(links_of(db_session, _empresa_do_vinculo(t3), _fqdn_de(fqdn)))
+    assert links == [], f"vínculo criado com {fqdn}"
+
+
+@then(parsers.re(r"^a empresa (?:fica|continua) com estado de domínio (?P<estado>[A-Z_]+)$"))
+def _entao_estado_da_empresa(
+    estado: str, t3: T3World, db_session: AsyncSession, run: Callable[..., Any]
+) -> None:
+    row = run(_empresa_relida(db_session, t3.main_id()))
+    assert row.domain_state == CompanyDomainState(estado), (
+        f"estado de domínio {row.domain_state}, esperado {estado}"
+    )
+
+
+@then(parsers.re(r"^a etapa termina como (?P<outcome>SKIPPED|DONE)$"))
+def _entao_etapa_termina_como(outcome: str, ctx: ScenarioState) -> None:
+    assert ctx.error is None, f"a etapa falhou com {type(ctx.error).__name__}"
+    assert ctx.result is not None, "a etapa não devolveu resultado"
+    assert ctx.result.outcome == StepOutcome(outcome)
+
+
+@then(parsers.re(r'^a etapa termina com erro (?P<tipo>retentável|definitivo) "(?P<codigo>[^"]*)"$'))
+def _entao_etapa_termina_com_erro(tipo: str, codigo: str, ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, AppError), "a etapa não terminou com erro da aplicação"
+    assert ctx.error.code == codigo, f"código {ctx.error.code}, esperado {codigo}"
+    assert ctx.error.retryable is (tipo == "retentável")
+
+
+@then(parsers.re(r"^a etapa termina aguardando orçamento$"))
+def _entao_etapa_aguarda_orcamento(ctx: ScenarioState) -> None:
+    assert isinstance(ctx.error, BudgetExceededError), "a etapa não parou por orçamento"
+
+
+@then(parsers.re(r"^nenhuma página foi buscada$"))
+def _entao_nenhuma_pagina(fakes: Fakes) -> None:
+    assert fakes.fetcher.calls == [], f"{len(fakes.fetcher.calls)} página(s) buscada(s)"
+
+
+@then(parsers.re(r'^nenhuma página de "(?P<fqdn>[^"]*)" foi buscada$'))
+def _entao_nenhuma_pagina_de(fqdn: str, fakes: Fakes) -> None:
+    dominio = _fqdn_de(fqdn)
+    hosts = {urlsplit(url).hostname for url in fakes.fetcher.calls}
+    assert dominio not in hosts, f"página de {dominio} buscada"
+    assert f"www.{dominio}" not in hosts, f"página de www.{dominio} buscada"
+
+
+@then(parsers.re(r"^nenhuma reserva de orçamento foi pedida$"))
+def _entao_nenhuma_reserva(fakes: Fakes) -> None:
+    assert fakes.budget.charges == [], "houve reserva de orçamento"
+    assert fakes.budget.denied == [], "houve pedido de reserva negado"
+
+
+@then(parsers.re(r"^exatamente (?P<n>\d+) chamadas? de busca (?:foi|foram) feitas?$"))
+def _entao_n_chamadas_de_busca(n: str, fakes: Fakes) -> None:
+    assert len(fakes.search.calls) == int(n), f"{len(fakes.search.calls)} chamada(s) de busca"
+
+
+@then(parsers.re(r"^nenhuma chamada de busca foi feita$"))
+def _entao_nenhuma_chamada_de_busca(fakes: Fakes) -> None:
+    assert fakes.search.calls == [], f"{len(fakes.search.calls)} chamada(s) de busca"
+
+
+@then(parsers.re(r'^o contador "(?P<chave>[^"]*)" do resultado da etapa vale (?P<n>\d+)$'))
+def _entao_contador_vale(chave: str, n: str, t3: T3World, ctx: ScenarioState) -> None:
+    assert chave in COUNTER_KEYS, f"contador fora do catálogo: {chave}"
+    if t3.eval_result is not None:
+        counters = t3.eval_result.counters
+    elif ctx.result is not None:
+        counters = ctx.result.counters
+    else:
+        counters = {}
+    assert counters.get(chave, 0) == int(n), f"{chave} = {counters.get(chave, 0)}, esperado {n}"
+
+
+@then(parsers.re(r'^o valor "(?P<valor>[^"]*)" não aparece no log$'))
+def _entao_valor_fora_do_log(valor: str, log_lines: list[str]) -> None:
+    assert not any(valor in line for line in log_lines), "valor apareceu no log"
+
+
+@then(parsers.re(r'^o log registra o evento "(?P<evento>[^"]*)"$'))
+def _entao_log_registra_evento(evento: str, log_lines: list[str]) -> None:
+    eventos = [json.loads(line).get("event") for line in log_lines]
+    assert evento in eventos, f"evento {evento} ausente do log"
