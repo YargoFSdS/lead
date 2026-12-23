@@ -157,3 +157,36 @@ def test_todo_rotulo_casa_o_padrao_e_nao_tem_cpf(trade: str | None, legal: str) 
         assert LABEL_RE.match(label), label
         assert 4 <= len(label) <= 63, label
         assert not ELEVEN_DIGITS_RE.search(label), label
+
+
+@pytest.mark.parametrize(
+    ("trade_name", "expected_useful"),
+    [
+        ("Fulano joao.silva@gmail.com", "fulano"),
+        ("Fulano JOAO.SILVA@GMAIL.COM", "fulano"),
+        ("Fone2132221234 Modas", "modas"),
+        ("Disk Gas 3222-1234zap", "diskgas"),
+        ("Disk Gas +55 21 3222-1234", "diskgas"),
+        ("Disk Gas (21) 3222-1234", "diskgas"),
+        ("Disk Gas (21)32221234zap", "diskgas"),
+    ],
+)
+def test_contatos_no_nome_nao_viram_candidato(trade_name: str, expected_useful: str) -> None:
+    candidates = generate_candidates(
+        trade_name, "Razao Qualquer Ltda", tlds=HEURISTIC_TLDS, limit=50
+    )
+    own = [c for c in candidates if not c.startswith("razaoqualquer")]
+    assert own
+    assert any(c.startswith(expected_useful) for c in own)
+    for candidate in candidates:
+        assert not re.search(r"\d{4}", candidate)
+        assert "gmail" not in candidate
+        assert "zap" not in candidate
+        assert "fone" not in candidate
+
+
+def test_nome_util_preservado_ao_tirar_email() -> None:
+    candidates = generate_candidates(
+        "Fulano joao.silva@gmail.com", "Razao Qualquer Ltda", tlds=HEURISTIC_TLDS, limit=50
+    )
+    assert "fulano.com.br" in candidates

@@ -62,12 +62,32 @@ LEGAL_SUFFIXES: tuple[str, ...] = (
 STOPWORDS: tuple[str, ...] = ("de", "da", "do", "das", "dos", "e", "em", "para", "com")
 
 _ELEVEN_DIGITS = re.compile(r"[0-9]{11}")
+_MARKER = re.compile(r"\[(?:email|telefone|documento)\]")
+_PHONE_DIGITS = 8  # chunk com tantos dígitos (mesmo colados a letras) é descartado inteiro
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _VALID_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 # Sufixos mais longos primeiro, para que "s a" seja testado antes de "a".
 _SUFFIXES_BY_LENGTH: tuple[tuple[str, ...], ...] = tuple(
     sorted((tuple(s.split()) for s in LEGAL_SUFFIXES), key=len, reverse=True)
 )
+
+
+def sanitize_name(raw: str) -> str:
+    """R8/R33: tira CPF, e-mail e telefone do nome (removidos, não mascarados).
+
+    Chunks (separados por espaço) com 8+ dígitos somados são descartados inteiros, para que
+    nenhum pedaço de telefone sobreviva, mesmo colado a letras ("Fone2132221234", "1234zap").
+    """
+    # Import tardio: name_similarity importa este módulo.
+    from app.services.domain_discovery.name_similarity import redact_contacts
+
+    kept: list[str] = []
+    for chunk in redact_contacts(raw).split():
+        if _MARKER.search(chunk):
+            continue  # contato, sozinho ou colado a letras ("1234zap"): descarta o chunk inteiro
+        if sum(ch.isdigit() for ch in chunk) < _PHONE_DIGITS:
+            kept.append(chunk)
+    return strip_cpf(" ".join(kept))
 
 
 def normalize_name(raw: str) -> list[str]:
@@ -95,7 +115,7 @@ def strip_legal_suffixes(tokens: list[str]) -> list[str]:
 
 
 def _labels_for_name(raw: str) -> list[str]:
-    full = strip_legal_suffixes(normalize_name(raw))
+    full = strip_legal_suffixes(normalize_name(sanitize_name(raw)))
     core = [token for token in full if token not in GENERIC_WORDS]
     labels: list[str] = []
     if full:
