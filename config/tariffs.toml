@@ -41,3 +41,11 @@ operation = "match"
 unit = "request"
 usd_per_unit = "0.001"        # ESTIMATIVA provisória por chamada; o dono ajusta ao escolher LLM_MODEL (ADR-0003, D11)
 valid_from = "2026-12-21"
+valid_to = "2026-12-22"
+
+[[tariff]]
+provider = "openai"
+operation = "match"
+unit = "request"
+usd_per_unit = "0.004"        # gpt-5.4-mini (dono, 2026-12-23): ~3 mil tokens de entrada a US$ 0,75/1M + ~300 de saída a US$ 4,50/1M, arredondado para cima
+valid_from = "2026-12-23"
