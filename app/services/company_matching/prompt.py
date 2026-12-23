@@ -1,12 +1,13 @@
 """Prompt versionado do matcher (spec 03, R43; §6.7)."""
 
 import json
-import re
+import unicodedata
 from collections.abc import Sequence
 from typing import Any
 
-from app.core.normalize import format_cnpj
+from app.core.normalize import format_cnpj, strip_cpf
 from app.domain.models import CandidateDossier, CompanyIdentity
+from app.services.domain_discovery.evidence import redact
 
 PROMPT_VERSION = "matcher-v1"
 
@@ -44,28 +45,43 @@ PROMPT_SHA256: dict[str, str] = {
     PROMPT_VERSION: "fbfa7f6652f036e2ecfd0355fdcfb3261138540070409186e362c6c6aca72bcb",
 }
 
-_MARCAS_DADOS = re.compile(r"</?dados>", re.IGNORECASE)
+_NEUTRALIZA = str.maketrans({"<": "‹", ">": "›"})
+
+
+def _neutralizar(texto: str) -> str:
+    """Troca `<` e `>` (após NFKC, que cobre as formas largas) por `‹` e `›` (R42, item 3).
+
+    Neutralizar os caracteres, em vez de remover a palavra, impede que a marca se recomponha.
+    """
+    return unicodedata.normalize("NFKC", texto).translate(_NEUTRALIZA)
 
 
 def _trecho_seguro(excerpt: str) -> str:
-    """Remove as marcas de delimitação de um trecho antes do envio (R42, item 3)."""
-    return _MARCAS_DADOS.sub("", excerpt)
+    """Trecho de evidência: sem CPF, neutralizado (R42, item 3)."""
+    return _neutralizar(strip_cpf(_neutralizar(excerpt)))
+
+
+def _texto_livre(valor: str | None) -> str | None:
+    """Campo de texto da empresa: redigido (e-mail, telefone, CPF) e neutralizado."""
+    if valor is None:
+        return None
+    return _neutralizar(redact(strip_cpf(_neutralizar(valor))))
 
 
 def _payload_empresa(company: CompanyIdentity) -> dict[str, Any]:
     return {
-        "legal_name": company.legal_name,
-        "trade_name": company.trade_name,
+        "legal_name": _texto_livre(company.legal_name),
+        "trade_name": _texto_livre(company.trade_name),
         "cnpj": format_cnpj(company.cnpj),
-        "city": company.city,
-        "state": company.state,
+        "city": _texto_livre(company.city),
+        "state": _texto_livre(company.state),
     }
 
 
 def _payload_candidato(candidate: CandidateDossier) -> dict[str, Any]:
     return {
         "candidate_id": candidate.candidate_id,
-        "domain": candidate.fqdn,
+        "domain": _texto_livre(candidate.fqdn),
         "source": candidate.source.value,
         "evidence": [
             {
