@@ -185,6 +185,9 @@ class ImportResponse(ApiModel):
     already_imported: bool
     rejected_report: list[RejectedRowOut] = Field(max_length=1000)
     rejected_report_truncated: bool
+    registry_loaded: (
+        bool  # R4 item 8: a carga do cadastro reconheceu a lista (false fora de COMPANIES)
+    )
     created_at: datetime
 
 

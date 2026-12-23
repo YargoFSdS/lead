@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from app.api.post_import import PostImportResult, after_companies_import
 from app.domain.models import ContactScoreInput, ImportSummary, JobEstimate
 from app.services.ingestion.importer import import_companies, import_review_decisions
 from app.services.scoring.score import score_contact
@@ -22,3 +23,6 @@ class ApiServices:
     estimate_job: Callable[..., Awaitable[JobEstimate]] = estimate_job  # T7
     cancel_job: Callable[..., Awaitable[bool]] = cancel_job  # já implementado (worker)
     score_contact: Callable[[ContactScoreInput], int] = score_contact  # T5
+    after_companies_import: Callable[..., Awaitable[PostImportResult]] = (
+        after_companies_import  # R4 item 8
+    )

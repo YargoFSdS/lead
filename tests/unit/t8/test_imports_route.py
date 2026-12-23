@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -12,11 +13,13 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from app.api.post_import import PostImportResult
 from app.api.router import build_router_with
 from app.api.routes import imports as imports_route
 from app.api.routes.imports import build_import_response
 from app.api.services import ApiServices
 from app.core.errors import PermanentError
+from app.core.logging import JsonFormatter
 from app.core.settings import Settings
 from app.domain.enums import ImportKind, ImportStatus
 from app.domain.models import ImportSummary
@@ -107,12 +110,37 @@ def importador(monkeypatch: pytest.MonkeyPatch) -> Importador:
     return imp
 
 
-def _client(imp: Importador) -> httpx.AsyncClient:
+class PosImportacao:
+    """Dublê de `after_companies_import` (R4 item 8): anota as chamadas e o conteúdo lido."""
+
+    def __init__(self) -> None:
+        self.calls: list[UUID] = []
+        self.conteudos: list[bytes] = []
+        self.erro: Exception | None = None
+        self.carregou = True
+
+    async def __call__(self, deps: Any, *, import_id: UUID, stream: BinaryIO) -> PostImportResult:
+        self.calls.append(import_id)
+        self.conteudos.append(stream.read())
+        if self.erro is not None:
+            raise self.erro
+        return PostImportResult(registry_loaded=self.carregou)
+
+
+def _nao_carrega(deps: Any, *, import_id: UUID, stream: BinaryIO) -> Any:
+    async def _nada() -> PostImportResult:
+        return PostImportResult(registry_loaded=False)
+
+    return _nada()
+
+
+def _client(imp: Importador, pos: PosImportacao | None = None) -> httpx.AsyncClient:
     settings = Settings(_env_file=None, api_key=CHAVE)  # type: ignore[arg-type]
     deps = make_deps(settings=settings, session_factory=FakeSessionFactory())
     services = ApiServices(
         import_companies=imp.fazer("COMPANIES"),
         import_review_decisions=imp.fazer("REVIEW_DECISIONS"),
+        after_companies_import=pos if pos is not None else _nao_carrega,
     )
     app = FastAPI()
     app.include_router(build_router_with(deps, services), prefix="/api/v1")
@@ -120,8 +148,13 @@ def _client(imp: Importador) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=transport, base_url="http://t/api/v1")
 
 
-async def _envia(imp: Importador, kind: str = "COMPANIES", nome: str = "a.csv") -> httpx.Response:
-    async with _client(imp) as c:
+async def _envia(
+    imp: Importador,
+    kind: str = "COMPANIES",
+    nome: str = "a.csv",
+    pos: PosImportacao | None = None,
+) -> httpx.Response:
+    async with _client(imp, pos) as c:
         return await c.post(
             "/imports", headers=H, files={"file": (nome, CSV, "text/csv")}, data={"kind": kind}
         )
@@ -189,3 +222,97 @@ async def test_log_sem_nome_original(
     assert len(mensagens) == 1
     assert "joao" not in repr(mensagens[0].__dict__)
     assert "joao" not in caplog.text
+
+
+def _linha_com_status(status: ImportStatus) -> SimpleNamespace:
+    linha = _linha([], 0)
+    linha.status = status
+    return linha
+
+
+async def test_empresas_completas_acionam_a_pos_importacao_com_o_upload(
+    importador: Importador,
+) -> None:
+    pos = PosImportacao()
+    pos.carregou = True
+
+    r = await _envia(importador, pos=pos)
+
+    assert r.status_code == 201
+    assert r.json()["registry_loaded"] is True
+    assert pos.calls == [IMPORT_ID]
+    assert pos.conteudos == [CSV]
+
+
+async def test_decisoes_de_revisao_nao_acionam_a_pos_importacao(importador: Importador) -> None:
+    pos = PosImportacao()
+
+    r = await _envia(importador, "REVIEW_DECISIONS", pos=pos)
+
+    assert r.status_code == 201
+    assert r.json()["registry_loaded"] is False
+    assert pos.calls == []
+
+
+async def test_importacao_que_nao_ficou_completa_nao_aciona_a_pos_importacao(
+    importador: Importador, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def get_import(session: Any, import_id: UUID) -> SimpleNamespace:
+        return _linha_com_status(ImportStatus.FAILED)
+
+    monkeypatch.setattr(imports_route.imports_repo, "get_import", get_import)
+    pos = PosImportacao()
+
+    r = await _envia(importador, pos=pos)
+
+    assert r.status_code == 201
+    assert r.json()["registry_loaded"] is False
+    assert pos.calls == []
+
+
+async def test_erro_da_pos_importacao_nao_derruba_a_importacao(
+    importador: Importador, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    pos = PosImportacao()
+    pos.erro = PermanentError("", error_code="REGISTRY_SNAPSHOT_INVALID")
+
+    r = await _envia(importador, pos=pos)
+
+    assert r.status_code == 201
+    assert r.json()["registry_loaded"] is False
+    registros = [x for x in caplog.records if x.getMessage() == "import.post_import_failed"]
+    assert len(registros) == 1
+    linha = json.loads(JsonFormatter().format(registros[0]))  # o que vai para o log de verdade
+    assert linha["error_code"] == "REGISTRY_SNAPSHOT_INVALID"
+    assert linha["import_id"] == str(IMPORT_ID)
+
+
+async def test_erro_sem_codigo_registra_o_tipo_sem_a_mensagem(
+    importador: Importador, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    pos = PosImportacao()
+    pos.erro = RuntimeError("segredo-do-arquivo")
+
+    r = await _envia(importador, pos=pos)
+
+    assert r.status_code == 201
+    registros = [x for x in caplog.records if x.getMessage() == "import.post_import_failed"]
+    linha_crua = JsonFormatter().format(registros[0])  # sem traceback nem mensagem
+    assert json.loads(linha_crua)["exc_type"] == "RuntimeError"
+    assert "error_code" not in json.loads(linha_crua)
+    assert "segredo-do-arquivo" not in linha_crua
+
+
+async def test_sucesso_registra_import_post_import(
+    importador: Importador, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    pos = PosImportacao()
+
+    await _envia(importador, pos=pos)
+
+    registros = [x for x in caplog.records if x.getMessage() == "import.post_import"]
+    assert len(registros) == 1
+    assert registros[0].__dict__["registry_loaded"] is True

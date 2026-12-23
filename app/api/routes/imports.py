@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from typing import Any, Final
+from uuid import UUID
 
 from fastapi import APIRouter, Request
 from starlette.datastructures import UploadFile
@@ -17,7 +18,7 @@ from app.api.services import ApiServices
 from app.api.uploads import count_limited, safe_upload_filename
 from app.domain import constants
 from app.domain.deps import Deps
-from app.domain.enums import ImportKind
+from app.domain.enums import ImportKind, ImportStatus
 from app.domain.models import ImportSummary
 from app.repositories import imports as imports_repo
 
@@ -28,7 +29,9 @@ FORM_MAX_PARTS: Final = 10
 MULTIPART: Final = "multipart/form-data"
 
 
-def build_import_response(summary: ImportSummary, row: Any) -> ImportResponse:
+def build_import_response(
+    summary: ImportSummary, row: Any, *, registry_loaded: bool = False
+) -> ImportResponse:
     """Monta `ImportResponse` do resumo da T1 e da linha de `imports` (R4 itens 4 e 6)."""
     gravados: list[Mapping[str, Any]] = list(row.rejected_report or [])
     itens = [
@@ -48,8 +51,32 @@ def build_import_response(summary: ImportSummary, row: Any) -> ImportResponse:
         already_imported=summary.already_imported,
         rejected_report=itens,
         rejected_report_truncated=truncated,
+        registry_loaded=registry_loaded,
         created_at=row.created_at,
     )
+
+
+async def _carrega_cadastro(
+    deps: Deps, services: ApiServices, import_id: UUID, upload: UploadFile
+) -> bool:
+    """Pós-importação (spec 08, R4 item 8). Falha não muda a importação: devolve False."""
+    await upload.seek(0)
+    try:
+        resultado = await services.after_companies_import(
+            deps, import_id=import_id, stream=upload.file
+        )
+    except Exception as exc:
+        # exc_info: o JsonFormatter grava exc_type e, se for AppError, error_code; nunca a mensagem
+        # nem o traceback, que podem trazer dado do arquivo.
+        logger.warning(
+            "import.post_import_failed", extra={"import_id": str(import_id)}, exc_info=exc
+        )
+        return False
+    logger.info(
+        "import.post_import",
+        extra={"import_id": str(import_id), "registry_loaded": resultado.registry_loaded},
+    )
+    return resultado.registry_loaded
 
 
 def _is_multipart(request: Request) -> bool:
@@ -103,7 +130,10 @@ def register(router: APIRouter, deps: Deps, services: ApiServices) -> None:
                 row = await imports_repo.get_import(session, summary.import_id)
             if row is None:
                 raise api_error("API_INTERNAL_ERROR")
-            response = build_import_response(summary, row)
+            registry_loaded = False
+            if kind is ImportKind.COMPANIES and row.status is ImportStatus.COMPLETED:
+                registry_loaded = await _carrega_cadastro(deps, services, summary.import_id, upload)
+            response = build_import_response(summary, row, registry_loaded=registry_loaded)
         finally:
             await form.close()
         logger.info(

@@ -355,6 +355,7 @@ def _linha_importacao(**extra: Any) -> dict[str, Any]:
         "already_imported": False,
         "rejected_report": [],
         "rejected_report_truncated": False,
+        "registry_loaded": False,
         "created_at": datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
     }
     base.update(extra)

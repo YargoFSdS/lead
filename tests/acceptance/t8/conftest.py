@@ -30,7 +30,7 @@ from app.repositories.models import CompanyRow
 from app.services.compliance.checker import PostgresSuppressionChecker
 from tests.acceptance.t8 import _http, factories
 from tests.acceptance.t8._http import CHAVE
-from tests.acceptance.t8.fakes import FakeEstimator, FakeImporter, FakeScore
+from tests.acceptance.t8.fakes import FakeEstimator, FakeImporter, FakePostImport, FakeScore
 from tests.fixtures.cnpj import CnpjFactory
 
 
@@ -46,6 +46,7 @@ class T8State:
     importer: FakeImporter = field(default_factory=FakeImporter)
     estimator: FakeEstimator = field(default_factory=FakeEstimator)
     scorer: FakeScore = field(default_factory=FakeScore)
+    post_import: FakePostImport = field(default_factory=FakePostImport)
     app: FastAPI | None = None  # montada na primeira chamada HTTP; zerada ao mudar a config
     response: httpx.Response | None = None
     responses: list[httpx.Response] = field(default_factory=list)
@@ -110,6 +111,7 @@ def t8_app(t8: T8State, deps: Deps) -> FastAPI:
         import_review_decisions=t8.importer.review,
         estimate_job=t8.estimator,
         score_contact=t8.scorer,
+        after_companies_import=t8.post_import,
     )
     app = FastAPI()
     app.include_router(build_router_with(deps, services), prefix="/api/v1")

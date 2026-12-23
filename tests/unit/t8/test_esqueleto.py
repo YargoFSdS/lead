@@ -5,6 +5,7 @@ Sem banco e sem rede: os dublês de `_dubles.py` substituem a sessão e os prove
 
 from __future__ import annotations
 
+from app.api.post_import import after_companies_import
 from app.api.router import build_router
 from app.api.services import ApiServices
 from app.services.export.contacts import (
@@ -32,6 +33,7 @@ def test_api_services_padrao_aponta_para_as_funcoes_dos_caminhos_fixos() -> None
     assert services.estimate_job is estimate_job
     assert services.cancel_job is cancel_job
     assert services.score_contact is score_contact
+    assert services.after_companies_import is after_companies_import
 
 
 def test_filtros_de_exportacao_tem_os_padroes_da_spec() -> None:
