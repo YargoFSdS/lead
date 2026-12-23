@@ -94,7 +94,7 @@ def _entao_existe_n_evidencias(
     )
 
 
-@then(parsers.re(r'^a home de "(?P<fqdn>[^"]*)" foi buscada exatamente (?P<n>\d+) vezes?$'))
+@then(parsers.re(r'^a home de "(?P<fqdn>[^"]*)" foi buscada exatamente (?P<n>\d+) vez(?:es)?$'))
 def _entao_home_buscada(fqdn: str, n: str, fakes: Fakes) -> None:
     dominio = _fqdn(fqdn)
     hosts = {dominio, f"www.{dominio}"}
