@@ -1,14 +1,36 @@
-"""Etapa DOMAIN_PAID (stub da Fase 0; T3 substitui). Spec 00, §5.9."""
+"""Etapa DOMAIN_PAID (spec 03, R31, R32, R37, R4, R7). `build_handler` ainda é o stub (T3-49).
 
+Os passos 4 e 6 (matcher, R40) são da T3-46: ficam em `_run_matcher`, hoje sem efeito.
+"""
+
+import logging
 from collections.abc import Callable
+from datetime import datetime, timedelta
 
+from app.core.errors import PermanentError
 from app.core.normalize import is_free_email_domain
 from app.domain.deps import Deps
-from app.domain.enums import Step
+from app.domain.enums import CompanyDomainState, Eligibility, Step, StepOutcome
 from app.domain.models import StepContext, StepResult
 from app.domain.ports import StepHandler
+from app.repositories import companies as companies_repo
+from app.repositories.models import CompanyRow
 from app.services._stub import PassThroughHandler
+from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import Blocklist
+from app.services.domain_discovery.candidates import inherit_from_root
+from app.services.domain_discovery.constants import RULE_VERSION
+from app.services.domain_discovery.evaluator import CandidateEvaluator
+from app.services.domain_discovery.search_flow import run_search
+from app.services.domain_discovery.step_common import (
+    TimeBudget,
+    add_counters,
+    finish_step,
+    next_step_for,
+    state_counter,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def build_handler(deps: Deps) -> StepHandler:
@@ -30,4 +52,108 @@ class DomainPaidHandler:
         self._is_free_email = is_free_email
 
     async def handle(self, ctx: StepContext) -> StepResult:
-        raise NotImplementedError("T3: DomainPaidHandler.handle")
+        deps = self._deps
+        budget = TimeBudget(deps.clock)  # R56: começa aqui
+        async with deps.session_factory() as session:
+            company = await companies_repo.get_company(session, ctx.company_id)
+        if company is None:
+            raise PermanentError("company not found", error_code="COMPANY_NOT_FOUND")
+        skip = self._precondition_skip(ctx, company)  # R31, passos 1 e 2
+        if skip is not None:
+            return skip
+        counters: dict[str, int] = {}
+        inherited = await self._inherit(company, counters)  # R31, passo 3
+        acted = inherited > 0
+        searched = False
+        if not acted:
+            if ctx.options.llm_enabled:
+                acted = await self._run_matcher(ctx, company, budget, counters) or acted  # passo 4
+            if ctx.options.search_enabled and await self._may_search(company):
+                outcome = await run_search(
+                    deps,
+                    ctx,
+                    company,
+                    evaluator=CandidateEvaluator(
+                        deps, blocklist=self._blocklist, is_free_email=self._is_free_email
+                    ),
+                    blocklist=self._blocklist,
+                    is_free_email=self._is_free_email,
+                    budget=budget,
+                )
+                add_counters(counters, outcome.counters)
+                searched = outcome.searched
+                acted = True
+                # R31, passo 6: ponto de chamada do matcher sobre os candidatos da busca (T3-46).
+                if ctx.options.llm_enabled:
+                    await self._run_matcher(ctx, company, budget, counters)
+        if not acted:
+            return StepResult(
+                outcome=StepOutcome.SKIPPED,
+                next_step=next_step_for(self.step, company.domain_state),
+            )
+        async with deps.session_factory() as session, session.begin():
+            state = await finish_step(
+                session, company.id, Step.DOMAIN_PAID, searched=searched, now=deps.clock.now()
+            )
+        counter = state_counter(state)
+        if counter is not None:
+            add_counters(counters, {counter: 1})
+        logger.info(
+            "domain.summary",
+            extra={
+                "company_id": str(company.id),
+                "step": Step.DOMAIN_PAID.value,
+                "attempt": ctx.attempt,
+                "inherited": inherited,
+                "searched": searched,
+                "state": state.value,
+                "rule_version": RULE_VERSION,
+            },
+        )
+        return StepResult(
+            outcome=StepOutcome.DONE,
+            next_step=next_step_for(self.step, state),
+            counters=counters,
+        )
+
+    @staticmethod
+    def _precondition_skip(ctx: StepContext, company: CompanyRow) -> StepResult | None:
+        if company.eligibility is not Eligibility.ELIGIBLE:
+            return StepResult(outcome=StepOutcome.SKIPPED, next_step=None)
+        if company.domain_state is CompanyDomainState.CONFIRMED:
+            return StepResult(outcome=StepOutcome.SKIPPED, next_step=Step.CONTACTS)
+        if not ctx.options.search_enabled and not ctx.options.llm_enabled:
+            return StepResult(
+                outcome=StepOutcome.SKIPPED,
+                next_step=next_step_for(Step.DOMAIN_PAID, company.domain_state),
+            )
+        return None
+
+    async def _inherit(self, company: CompanyRow, counters: dict[str, int]) -> int:
+        deps = self._deps
+        async with deps.session_factory() as session, session.begin():
+            inherited = await inherit_from_root(
+                session, company, blocklist=self._blocklist, now=deps.clock.now()
+            )
+        add_counters(counters, {"domain.confirmed.group": inherited})
+        return inherited
+
+    async def _may_search(self, company: CompanyRow) -> bool:
+        """R32: sem vínculo CONFIRMED/REVIEW_REQUIRED e fora do prazo de `search_retry_days`."""
+        async with self._deps.session_factory() as session:
+            confirmed, review = await queries.link_status_summary(session, company.id)
+        if confirmed or review:
+            return False
+        return self._retry_due(company.last_search_at, self._deps.clock.now())
+
+    def _retry_due(self, last: datetime | None, now: datetime) -> bool:
+        if last is None:
+            return True
+        return last + timedelta(days=self._deps.settings.search_retry_days) <= now
+
+    async def _run_matcher(
+        self, ctx: StepContext, company: CompanyRow, budget: TimeBudget, counters: dict[str, int]
+    ) -> bool:
+        """R31, passos 4 e 6 (R40): ponto de extensão da T3-46. Devolve se fez algo."""
+        del ctx, company, budget, counters
+        return False
