@@ -26,8 +26,14 @@ class ListFiles:
 
 def read_header(path: Path) -> tuple[str, tuple[str, ...]] | None:
     """Lê só a primeira linha e devolve (delimitador, nomes em minúsculas), ou None se inútil."""
-    with path.open("rb") as arquivo:
-        bruto = arquivo.readline(MAX_HEADER_BYTES + 1)
+    bruto: bytes | None = None
+    try:
+        with path.open("rb") as arquivo:
+            bruto = arquivo.readline(MAX_HEADER_BYTES + 1)
+    except OSError:
+        bruto = None
+    if bruto is None:
+        raise RegistryLoadError(REGISTRY_READ_ERROR)
     if len(bruto) > MAX_HEADER_BYTES:
         return None
     try:
@@ -52,7 +58,14 @@ def find_list_files(directory: Path) -> ListFiles:
         raise RegistryLoadError(REGISTRY_DIR_NOT_FOUND)
     aceitos: list[Path] = []
     ignorados = 0
-    for entrada in sorted(directory.iterdir(), key=lambda p: p.name):
+    entradas: list[Path] | None = None
+    try:
+        entradas = sorted(directory.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entradas = None
+    if entradas is None:
+        raise RegistryLoadError(REGISTRY_READ_ERROR)
+    for entrada in entradas:
         if entrada.is_symlink() or not entrada.is_file():
             continue
         if not entrada.name.lower().endswith(".csv"):

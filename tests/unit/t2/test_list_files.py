@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 from collections.abc import Callable
 from pathlib import Path
@@ -241,3 +242,32 @@ def test_invalid_utf8_header_raises_read_error_without_leaking(tmp_path: Path) -
     assert str(erro) == REGISTRY_READ_ERROR
     assert "MARCADOR-CABECALHO" not in repr(erro)
     assert erro.__cause__ is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lê arquivo sem permissão")
+def test_unreadable_file_raises_read_error(tmp_path: Path) -> None:
+    caminho = tmp_path / "lista.csv"
+    write_radarlead_csv(caminho, LEADS)
+    caminho.chmod(0)
+    try:
+        with pytest.raises(RegistryLoadError) as excinfo:
+            find_list_files(tmp_path)
+    finally:
+        caminho.chmod(0o644)
+
+    assert excinfo.value.code == REGISTRY_READ_ERROR
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lista pasta sem permissão")
+def test_unreadable_directory_raises_read_error(tmp_path: Path) -> None:
+    pasta = tmp_path / "lista"
+    pasta.mkdir()
+    write_radarlead_csv(pasta / "ok.csv", LEADS)
+    pasta.chmod(0)
+    try:
+        with pytest.raises(RegistryLoadError) as excinfo:
+            find_list_files(pasta)
+    finally:
+        pasta.chmod(0o755)
+
+    assert excinfo.value.code == REGISTRY_READ_ERROR

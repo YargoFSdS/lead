@@ -258,3 +258,39 @@ def test_nul_byte_raises_read_error(tmp_path: Path) -> None:
         _lotes(caminho)
 
     assert str(info.value) == REGISTRY_READ_ERROR
+
+
+def test_quoted_field_with_line_break_is_read_as_one_record(tmp_path: Path) -> None:
+    caminho = _bruto(
+        tmp_path / "lista.csv",
+        [
+            b"id,cnpj,e-mail,endereco\r\n",
+            b'1,11.222.333/0001-81,a@empresa.example,"Rua A, 10\r\nSala 2"\r\n',
+            b"2,11.222.333/0001-82,b@empresa.example,Rua B\r\n",
+        ],
+    )
+
+    (lote,) = _lotes(caminho)
+
+    assert lote == [
+        {"cnpj": "11.222.333/0001-81", "e-mail": "a@empresa.example"},
+        {"cnpj": "11.222.333/0001-82", "e-mail": "b@empresa.example"},
+    ]
+
+
+def test_multiline_record_above_limit_raises_read_error(tmp_path: Path) -> None:
+    linha = b"x" * 1000 + b"\r\n"
+    caminho = _bruto(
+        tmp_path / "lista.csv",
+        [
+            b"id,cnpj,e-mail,endereco\r\n",
+            b'1,11.222.333/0001-81,a@empresa.example,"',
+            *([linha] * (MAX_LINE_BYTES // len(linha) + 2)),
+            b'"\r\n',
+        ],
+    )
+
+    with pytest.raises(RegistryLoadError) as info:
+        _lotes(caminho)
+
+    assert str(info.value) == REGISTRY_READ_ERROR

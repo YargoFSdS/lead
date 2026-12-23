@@ -21,12 +21,12 @@ ListLead = dict[str, str | None]
 
 
 class _Framing:
-    """Estado compartilhado entre `_lines` e o consumidor: se um registro está aberto."""
+    """Bytes já lidos do registro lógico em curso (teto `MAX_LINE_BYTES` vale por registro)."""
 
-    __slots__ = ("in_record",)
+    __slots__ = ("usados",)
 
     def __init__(self) -> None:
-        self.in_record = False
+        self.usados = 0
 
 
 def iter_list_batches(path: Path, *, batch_size: int = LIST_BATCH_ROWS) -> Iterator[list[ListLead]]:
@@ -71,7 +71,7 @@ def _stream(
             _lines(arquivo, framing), delimiter=delimitador, quotechar='"', strict=True
         )
         for registro in leitor:
-            framing.in_record = False
+            framing.usados = 0
             if not registro:  # linha física em branco: pula
                 continue
             lote.append(
@@ -91,10 +91,11 @@ def _celula(registro: list[str], posicao: int | None) -> str | None:
 
 
 def _lines(arquivo: BinaryIO, framing: _Framing) -> Iterator[str]:
-    """Linhas físicas em UTF-8 estrito. Recusa, sem mensagem com conteúdo, linha acima do teto,
-    byte NUL e registro que ocupe mais de uma linha física (aspas abertas)."""
+    """Linhas físicas em UTF-8 estrito, para o `csv` montar registros (inclusive multilinha entre
+    aspas). Recusa, sem mensagem com conteúdo, linha acima do teto, registro lógico que passe do
+    teto somando suas linhas físicas, e byte NUL."""
     while bruto := arquivo.readline(MAX_LINE_BYTES + 1):
-        if len(bruto) > MAX_LINE_BYTES or b"\x00" in bruto or framing.in_record:
+        framing.usados += len(bruto)
+        if len(bruto) > MAX_LINE_BYTES or framing.usados > MAX_LINE_BYTES or b"\x00" in bruto:
             raise csv.Error
-        framing.in_record = True
         yield bruto.decode("utf-8")
