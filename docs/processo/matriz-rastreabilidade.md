@@ -15,13 +15,13 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 | AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature` (contadores e custo por job), T8 `api_jobs.feature` | provado (contadores e custo T7, API T8, 2026-12-22) |
 | AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | provado (T7, 2026-12-22) |
 | AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | provado (T7, 2026-12-22) |
-| AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature` | especificado |
+| AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature`; T3 `confirmacao_vinculo_auditoria.feature`, `ordem_resolucao_auditoria.feature` (pendentes de aprovação, Q2) | verde (T3, 2026-12-23; revisão pendente) |
 | AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature` (o crawl por domínio, `@AC09`), T6 `verificacao_email_paga.feature` | provado (crawl por domínio T4, verificação por e-mail T6, 2026-12-22) |
 | AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | provado (importação T1; exportação e supressão T8, 2026-12-22; R20 corrigida no commit 871f8fe) — ver `docs/entregas/t8.md` |
 | AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | provado (departamento T5, exibição T8, 2026-12-22) |
 | AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature`, `validacao_telefone_etapa.py` | provado (T6, 2026-12-22) |
 | AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | verde (T8, 2026-12-22) |
-| AC14 | Precisão de domínio ≥ 95% na amostra rotulada | `@AC14` | T3 `avaliacao.feature` | especificado |
+| AC14 | Precisão de domínio ≥ 95% na amostra rotulada | `@AC14` | T3 `avaliacao.feature` | cenários verdes (T3, 2026-12-23); a precisão real depende da amostra rotulada do dono (`tests/golden/`, fora do git), não provada pelos testes |
 | AC15 | Custo por contato útil medido antes de escalar | `@AC15`, `@AC15b` | F2 `metricas_piloto.feature` | especificado |
 
 Estados: especificado → vermelho (steps ativos) → verde (passando) → aceito (piloto).
@@ -36,6 +36,12 @@ Entrega em `docs/entregas/f0.md`. `make lint type test`: 1074 testes verdes (rev
 | t2 a t8, integração | `tests/acceptance/t*/`, `tests/integration/` | especificado (steps das trilhas ainda não ativos; a F0 entrega os steps compartilhados e os stubs). T1: ver "Estado da T1" abaixo |
 
 AC01 e AC02 provados pela T1 (2026-12-22). AC10 com a parte de importação provada. Os demais seguem "especificado" até as trilhas T2 a T8.
+
+## Estado da T3 (2026-12-23)
+
+Entrega em `docs/entregas/t3.md` (verificação final, T3-50). Com a suíte completa (`tests/unit` e `tests/acceptance`), a T3 tem 77 cenários de aceite em 9 arquivos `.feature` (incluindo os 9 da auditoria de 2026-12-22, em três arquivos `*_auditoria.feature`, ainda sem aprovação do dono, Q2), todos verdes. A única falha da suíte é a conhecida da F0 (`test_r5_options_invalidas_com_workers_concorrentes_sem_impasse`), aceita pelo dono. Cobertura T3 por diretório: domain_discovery 97,5%, company_matching 99,2%, providers/search 97,8%, providers/llm 98,6% (linhas).
+
+AC08 e AC14 em "verde": o AC14 (precisão ≥ 95%) não está provado pelos testes; depende da amostra rotulada do dono (`eval-domains`, fora do git).
 
 ## Estado da T6 (2026-12-22)
 
@@ -98,9 +104,12 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | t3 | `tests/acceptance/t3/avaliacao.feature` | 8 |
 | t3 | `tests/acceptance/t3/busca_paga.feature` | 12 |
 | t3 | `tests/acceptance/t3/confirmacao_vinculo.feature` | 14 |
-| t3 | `tests/acceptance/t3/heuristica.feature` | 9 |
+| t3 | `tests/acceptance/t3/confirmacao_vinculo_auditoria.feature` | 1 (pendente de aprovação, Q2) |
+| t3 | `tests/acceptance/t3/heuristica.feature` | 8 |
+| t3 | `tests/acceptance/t3/heuristica_auditoria.feature` | 1 (pendente de aprovação, Q2) |
 | t3 | `tests/acceptance/t3/matcher_llm.feature` | 15 |
 | t3 | `tests/acceptance/t3/ordem_resolucao.feature` | 11 |
+| t3 | `tests/acceptance/t3/ordem_resolucao_auditoria.feature` | 7 (pendente de aprovação, Q2) |
 | t4 | `tests/acceptance/t4/etapa_contacts.feature` | 22 |
 | t4 | `tests/acceptance/t4/extracao_contatos.feature` | 25 |
 | t4 | `tests/acceptance/t4/fetcher_seguro.feature` | 36 |
@@ -129,7 +138,7 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | features | `tests/integration/features/metricas_piloto.feature` | 5 |
 | features | `tests/integration/features/provedores_pagos.feature` | 6 |
 
-**Total:** 739 cenários (721 da tabela antes desta atualização + 18 de `importacao_radarlead.feature`, que faltava na tabela; os 721 são 706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo).
+**Total:** 747 cenários (739 da contagem anterior; a T3 passou de 69 para 77 na tabela: +7 de `ordem_resolucao_auditoria`, +1 de `heuristica_auditoria`, +1 de `confirmacao_vinculo_auditoria`, −1 do `@R11` antigo de `heuristica.feature`, removido por decisão do dono; ver "Estado da T3"). Contagem anterior: 739 (721 da tabela antes desta atualização + 18 de `importacao_radarlead.feature`, que faltava na tabela; os 721 são 706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo).
 
 ### Cenários do ADR-0007 (`repositorios.feature`, novos em 2026-12-21, aguardando aprovação do dono)
 
