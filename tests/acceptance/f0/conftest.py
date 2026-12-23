@@ -18,6 +18,7 @@ from app.wiring import build_handlers
 
 # Etapas cujo handler real já foi entregue pela trilha dona.
 ETAPAS_COM_HANDLER_REAL: tuple[Step, ...] = (
+    Step.REGISTRY,
     Step.DOMAIN_FREE,
     Step.DOMAIN_PAID,
     Step.CONTACTS,
@@ -30,5 +31,6 @@ ETAPAS_COM_HANDLER_REAL: tuple[Step, ...] = (
 def handlers(deps: Deps) -> dict[Step, StepHandler]:
     montados = build_handlers(deps)
     for etapa in ETAPAS_COM_HANDLER_REAL:
-        montados[etapa] = PassThroughHandler(etapa)
+        # O stub de REGISTRY marca a empresa ELIGIBLE (spec 00, §5.9); para isso precisa de `deps`.
+        montados[etapa] = PassThroughHandler(etapa, deps if etapa is Step.REGISTRY else None)
     return montados

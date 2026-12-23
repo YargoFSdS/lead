@@ -81,32 +81,8 @@ def _ctx(step: Step) -> StepContext:
     )
 
 
-def _executa(resultado: Any) -> Any:
-    """Executa a corrotina devolvida por um stub async; devolve o resultado de stubs síncronos."""
-    if inspect.isawaitable(resultado):
-        return asyncio.run(resultado)
-    return resultado
-
-
-# (módulo, símbolo, trilha, chamada: (função, deps) -> resultado)
-N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] = [
-    (
-        "app.services.registry.loader",
-        "load_registry",
-        "T2",
-        lambda f, d: f(d, directory=Path("."), snapshot="2026-12"),
-    ),
-]
-
-
-@pytest.mark.parametrize(("caminho", "nome", "trilha", "chamada"), N_STUBS)
-def test_stub_nao_implementado_levanta_com_prefixo_da_trilha(
-    caminho: str, nome: str, trilha: str, chamada: Callable[[Callable[..., Any], Deps], Any]
-) -> None:
-    funcao = getattr(_modulo(caminho), nome)
-    with pytest.raises(NotImplementedError, match=rf"^{trilha}: ") as info:
-        _executa(chamada(funcao, _deps()))
-    assert str(info.value) == f"{trilha}: {nome}"
+# N_STUBS saiu: todas as funções que a F0 deixou sem implementar já têm código real
+# (pedidos t2-001 e t3-001).
 
 
 def test_handler_registry_tem_etapa_registry() -> None:

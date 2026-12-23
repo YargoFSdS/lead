@@ -10,14 +10,14 @@ Cada critério tem um cenário de integração em `tests/integration/features/cr
 |---|---|---|---|---|
 | AC01 | Importar e reimportar 1.000 empresas sem duplicação | `@AC01` | T1 `importacao_empresas.feature` ("importar e reimportar 1.000 empresas sem duplicação", "reimportação não apaga campos"); T1 `importacao_radarlead.feature` ("reexportar o mesmo nicho") | provado (T1, 2026-12-22) |
 | AC02 | Entradas inválidas sem derrubar o lote | `@AC02` | T1 `importacao_empresas.feature` ("entradas inválidas são relatadas sem derrubar o lote"); T1 `importacao_radarlead.feature` ("lead sem CNPJ é rejeitado sem derrubar o lote") | provado (T1, 2026-12-22) |
-| AC03 | Empresas não ativas encerradas sem chamada paga | `@AC03` | T2 `etapa_registry.feature` | especificado |
+| AC03 | Empresas não ativas encerradas sem chamada paga | `@AC03` | T2 `etapa_registry.feature`; T2 `registro_da_lista.feature` (carga que alimenta o registro) | verde (T2, 2026-12-23) — ver `docs/entregas/t2.md` |
 | AC04 | Passada gratuita no lote inteiro e estimativa antes da paga | `@AC04` | T7 `estimativa.feature`, T8 `api_jobs.feature` | provado (estimativa T7, API T8, 2026-12-22) |
 | AC05 | Progresso e custo por job | `@AC05` | T7 `estados_do_job.feature` (contadores e custo por job), T8 `api_jobs.feature` | provado (contadores e custo T7, API T8, 2026-12-22) |
 | AC06 | Recuperar após falha ou reinicialização | `@AC06` | T7 `fila_e_posse.feature`, `retomada_e_desligamento.feature` | provado (T7, 2026-12-22) |
 | AC07 | Pausar chamadas pagas ao atingir o orçamento | `@AC07` | T7 `orcamento.feature` | provado (T7, 2026-12-22) |
 | AC08 | Confirmar domínio só com evidência; nunca agregador ou compartilhado | `@AC08` | T3 `confirmacao_vinculo.feature`, `ordem_resolucao.feature`; T3 `confirmacao_vinculo_auditoria.feature`, `ordem_resolucao_auditoria.feature` (pendentes de aprovação, Q2) | verde (T3, 2026-12-23; revisão pendente) |
 | AC09 | Um crawl por domínio e uma verificação por e-mail na validade | `@AC09`, `@AC09b` | T4 `etapa_contacts.feature` (o crawl por domínio, `@AC09`), T6 `verificacao_email_paga.feature` | provado (crawl por domínio T4, verificação por e-mail T6, 2026-12-22) |
-| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature`; T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | provado (importação T1; exportação e supressão T8, 2026-12-22; R20 corrigida no commit 871f8fe) — ver `docs/entregas/t8.md` |
+| AC10 | Não exportar hipotéticos nem suprimidos; exportar a origem de cada contato (ADR-0005) | `@AC10` | T8 `exportacao_contatos.feature`, `supressao.feature`; T2 `sinal_dominio.feature` (suspenso, ADR-0008, PM5); T1 (parte de importação) `privacidade_importacao.feature` ("contato suprimido não entra pela importação"), `importacao_radarlead.feature` ("contato suprimido não entra pela lista do RadarLead") | provado (importação T1; exportação e supressão T8, 2026-12-22; R20 corrigida no commit 871f8fe) — ver `docs/entregas/t8.md` |
 | AC11 | Exibir origem, departamento, status e data | `@AC11` | T8 `exportacao_contatos.feature`, T5 `classificacao_contatos.feature` | provado (departamento T5, exibição T8, 2026-12-22) |
 | AC12 | Validar telefone sem alegar atividade | `@AC12` | T6 `validacao_telefone.feature`, `validacao_telefone_etapa.py` | provado (T6, 2026-12-22) |
 | AC13 | Exportar CSV e passar nos testes | `@AC13` | T8 `exportacao_contatos.feature` | verde (T8, 2026-12-22) |
@@ -80,6 +80,20 @@ Regras R1 a R21: 21 de 21 citadas em testes da trilha. AC11 parcial: departament
 
 Entrega em `docs/entregas/t7.md`. Os oito `.feature` de `tests/acceptance/t7/` (107 cenários) estão ativos e verdes; `tests/unit/t7` e `tests/acceptance/t7`: 444 passam; cobertura de `app/worker`: 97%. AC06 e AC07 provados; AC04 (estimativa) e AC05 (contadores e custo) provados no worker, com a parte da API pendente na T8. A T7 também cobre R1 a R26 da spec 07 (cada regra citada em ao menos um teste) e, indiretamente, a parte de execução de AC03 e AC09 (ritmo, posse e retry usados pelas etapas das outras trilhas).
 
+## Estado da T2 (2026-12-23)
+
+Entrega em `docs/entregas/t2.md` (versão reduzida pelo ADR-0008; Parte II da spec 02 suspensa). `make lint type` (`ruff check`, `ruff format --check` e `mypy --strict app`) verdes. `tests/unit` + `tests/acceptance` com banco: 8159 passam, 5 pulados e 1 falha conhecida e aceita (`test_r5_options_invalidas_com_workers_concorrentes_sem_impasse`, da F0). Cobertura de `app/services/registry`: 98%. AC03 provado.
+
+| Arquivo | Cenários | Verdes | Estado |
+|---|---|---|---|
+| `registro_da_lista.feature` | 14 | 14 | verde |
+| `etapa_registry.feature` | 13 | 13 | verde |
+| `carga_receita.feature` | 15 | — | suspenso (ADR-0008, PM5) |
+| `sinal_dominio.feature` | 10 | — | suspenso (ADR-0008, PM5) |
+| `contatos_cadastro.feature` | 13 | — | suspenso (ADR-0008, PM5) |
+
+Regras da Parte I cobertas por testes fora dos `.feature` suspensos: R10, R12, R13, R14, R16 e R17 a R22 (exigidas por I.13).
+
 ## Inventário de cenários por trilha
 
 Gerado por `grep`; regerar com o comando no fim desta página.
@@ -97,10 +111,11 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | t1 | `tests/acceptance/t1/importacao_empresas.feature` | 23 |
 | t1 | `tests/acceptance/t1/importacao_radarlead.feature` | 18 |
 | t1 | `tests/acceptance/t1/privacidade_importacao.feature` | 8 |
-| t2 | `tests/acceptance/t2/carga_receita.feature` | 15 |
-| t2 | `tests/acceptance/t2/contatos_cadastro.feature` | 13 |
+| t2 | `tests/acceptance/t2/carga_receita.feature` | 15 (suspenso, ADR-0008, PM5) |
+| t2 | `tests/acceptance/t2/contatos_cadastro.feature` | 13 (suspenso, ADR-0008, PM5) |
 | t2 | `tests/acceptance/t2/etapa_registry.feature` | 13 |
-| t2 | `tests/acceptance/t2/sinal_dominio.feature` | 10 |
+| t2 | `tests/acceptance/t2/registro_da_lista.feature` | 14 |
+| t2 | `tests/acceptance/t2/sinal_dominio.feature` | 10 (suspenso, ADR-0008, PM5) |
 | t3 | `tests/acceptance/t3/avaliacao.feature` | 8 |
 | t3 | `tests/acceptance/t3/busca_paga.feature` | 12 |
 | t3 | `tests/acceptance/t3/confirmacao_vinculo.feature` | 14 |
@@ -138,7 +153,7 @@ Gerado por `grep`; regerar com o comando no fim desta página.
 | features | `tests/integration/features/metricas_piloto.feature` | 5 |
 | features | `tests/integration/features/provedores_pagos.feature` | 6 |
 
-**Total:** 747 cenários (739 da contagem anterior; a T3 passou de 69 para 77 na tabela: +7 de `ordem_resolucao_auditoria`, +1 de `heuristica_auditoria`, +1 de `confirmacao_vinculo_auditoria`, −1 do `@R11` antigo de `heuristica.feature`, removido por decisão do dono; ver "Estado da T3"). Contagem anterior: 739 (721 da tabela antes desta atualização + 18 de `importacao_radarlead.feature`, que faltava na tabela; os 721 são 706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo).
+**Total:** 761 cenários. Antes da T2 e da T3 eram 739 (721 da tabela antes desta atualização + 18 de `importacao_radarlead.feature`, que faltava na tabela; os 721 são 706 anteriores + 5 do ADR-0006 em `configuracao.feature` + 5 de `steps_compartilhados.feature`, que a matriz não listava; a linha `www.www.empresa.example` entra como exemplo de um Esquema e não altera a contagem; + 5 do ADR-0007 em `repositorios.feature`, abaixo). Em 2026-12-23 entram 14 de `registro_da_lista.feature` (T2) e a T3 passa de 69 para 77 (+7 de `ordem_resolucao_auditoria`, +1 de `heuristica_auditoria`, +1 de `confirmacao_vinculo_auditoria`, −1 do `@R11` antigo de `heuristica.feature`, removido por decisão do dono; ver "Estado da T3"). Os 38 cenários dos três `.feature` suspensos da T2 seguem contados e marcados.
 
 ### Cenários do ADR-0007 (`repositorios.feature`, novos em 2026-12-21, aguardando aprovação do dono)
 

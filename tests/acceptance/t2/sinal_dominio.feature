@@ -1,5 +1,8 @@
 # language: pt
-@t2
+# SUSPENSO em 2026-12-23 (ADR-0008, PM5, autorizado pelo dono): modo dados abertos da Receita,
+# spec 02 Parte II. Nenhum test_*.py aponta para este arquivo; ele fica fora da coleta.
+# Não ative os steps. Volta a valer só se a Parte II for reativada.
+@t2 @suspenso
 Funcionalidade: Sinal de domínio do e-mail do cadastro da Receita
   Para ganhar um candidato de domínio de graça a partir do cadastro público
   Como operador do lote
