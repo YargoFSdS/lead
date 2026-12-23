@@ -4,21 +4,25 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import (
     ContactOrigin,
     ContactType,
+    DecidedBy,
     DomainLinkKind,
     DomainLinkStatus,
     DomainSource,
+    EvidenceKind,
 )
 from app.repositories.models import (
+    CompanyDomainEvidenceRow,
     CompanyDomainRow,
     CompanyRow,
     ContactRow,
     DomainRow,
+    EvidenceRow,
     RegistryRecordRow,
 )
 from app.services.domain_discovery.constants import STRONG_SOURCES
@@ -168,18 +172,95 @@ async def link_status_summary(session: AsyncSession, company_id: UUID) -> tuple[
 
 
 async def shared_among(session: AsyncSession, fqdns: Sequence[str]) -> set[str]:
-    raise NotImplementedError("T3: shared_among")
+    stmt = select(DomainRow.fqdn).where(
+        DomainRow.fqdn.in_(list(fqdns)), DomainRow.is_shared.is_(True)
+    )
+    return set((await session.execute(stmt)).scalars().all())
 
 
 async def rejected_fqdns(session: AsyncSession, company_id: UUID) -> set[str]:
-    raise NotImplementedError("T3: rejected_fqdns")
+    """R36: domínios com vínculo REJECTED da empresa (descarte da busca)."""
+    stmt = (
+        select(DomainRow.fqdn)
+        .join(CompanyDomainRow, CompanyDomainRow.domain_id == DomainRow.id)
+        .where(
+            CompanyDomainRow.company_id == company_id,
+            CompanyDomainRow.status == DomainLinkStatus.REJECTED,
+        )
+    )
+    return set((await session.execute(stmt)).scalars().all())
+
+
+_MOTIVOS_QUE_IMPEDEM_MATCHER = ("DOMAIN_SHARED", "MANY_CNPJ_ROOTS", "PROMPT_INJECTION_SUSPECTED")
+_ORDEM_DOS_TIPOS_DE_EVIDENCIA = {
+    EvidenceKind.CNPJ_EXACT: 0,
+    EvidenceKind.CNPJ_SAME_ROOT: 1,
+    EvidenceKind.CNPJ_OTHER_ROOT: 2,
+    EvidenceKind.NAME_MATCH: 3,
+    EvidenceKind.CITY_STATE: 4,
+    EvidenceKind.AREA_CODE: 5,
+}
 
 
 async def matcher_eligible_links(
     session: AsyncSession, company_id: UUID, *, limit: int
 ) -> list[LinkView]:
-    raise NotImplementedError("T3: matcher_eligible_links")
+    """R40: vínculos que o matcher pode revisar, os de `checked_at` mais recente primeiro.
+
+    A blocklist não entra aqui: a assinatura não recebe o `Blocklist` e o vínculo elegível
+    já está `REVIEW_REQUIRED` (domínio de blocklist nunca passa da R25).
+    """
+    tem_nome = (
+        select(CompanyDomainEvidenceRow.company_domain_id)
+        .join(EvidenceRow, EvidenceRow.id == CompanyDomainEvidenceRow.evidence_id)
+        .where(
+            CompanyDomainEvidenceRow.company_domain_id == CompanyDomainRow.id,
+            EvidenceRow.kind == EvidenceKind.NAME_MATCH,
+        )
+        .exists()
+    )
+    stmt = (
+        select(CompanyDomainRow, DomainRow)
+        .join(DomainRow, DomainRow.id == CompanyDomainRow.domain_id)
+        .where(
+            CompanyDomainRow.company_id == company_id,
+            CompanyDomainRow.status == DomainLinkStatus.REVIEW_REQUIRED,
+            CompanyDomainRow.decided_by == DecidedBy.RULE,
+            CompanyDomainRow.source.in_([DomainSource.HEURISTIC, DomainSource.SEARCH]),
+            CompanyDomainRow.reasons.contains(["NAME_COMPATIBLE", "WEAK_ORIGIN"]),
+            *[~CompanyDomainRow.reasons.contains([m]) for m in _MOTIVOS_QUE_IMPEDEM_MATCHER],
+            DomainRow.is_shared.is_(False),
+            tem_nome,
+        )
+        .order_by(CompanyDomainRow.checked_at.desc().nulls_last(), DomainRow.fqdn)
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).all()
+    return [_link_view(link, domain) for link, domain in rows]
 
 
 async def link_evidence(session: AsyncSession, link_id: UUID) -> list[EvidenceView]:
-    raise NotImplementedError("T3: link_evidence")
+    """Evidências ligadas ao vínculo, na ordem estável da R18."""
+    ordem_do_tipo = case(
+        _ORDEM_DOS_TIPOS_DE_EVIDENCIA,
+        value=EvidenceRow.kind,
+        else_=len(_ORDEM_DOS_TIPOS_DE_EVIDENCIA),
+    )
+    stmt = (
+        select(EvidenceRow)
+        .join(CompanyDomainEvidenceRow, CompanyDomainEvidenceRow.evidence_id == EvidenceRow.id)
+        .where(CompanyDomainEvidenceRow.company_domain_id == link_id)
+        .order_by(ordem_do_tipo, EvidenceRow.source_url, EvidenceRow.id)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [
+        EvidenceView(
+            evidence_id=row.id,
+            kind=row.kind,
+            source_type=row.source_type,
+            source_url=row.source_url,
+            excerpt=row.excerpt,
+            captured_at=row.captured_at,
+        )
+        for row in rows
+    ]

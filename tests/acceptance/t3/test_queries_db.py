@@ -23,14 +23,18 @@ from app.domain.enums import (
     DomainLinkStatus,
     DomainSource,
     EmailDomainKind,
+    EvidenceKind,
+    EvidenceSourceType,
     RegistryStatus,
     SharedReason,
 )
 from app.repositories.models import (
+    CompanyDomainEvidenceRow,
     CompanyDomainRow,
     CompanyRow,
     ContactRow,
     DomainRow,
+    EvidenceRow,
     RegistryRecordRow,
 )
 from app.services.domain_discovery import queries
@@ -422,3 +426,294 @@ def test_registry_view_devolve_dominio_do_email(
     assert view.email_domain == "exemplo-lista.example"
     assert view.email_domain_kind is EmailDomainKind.CORPORATE
     assert view.email_domain_root_count == 3
+
+
+# --- helpers das leituras II (busca e matcher) ----------------------------------------------
+
+
+def _evidence(
+    db_session: AsyncSession,
+    run: Run,
+    domain: DomainRow,
+    company: CompanyRow | None,
+    *,
+    kind: EvidenceKind,
+    source_url: str,
+    excerpt: str = "CNPJ exemplo",
+) -> EvidenceRow:
+    unico = f"{kind}\x1f{source_url}\x1f{excerpt}\x1f{uuid.uuid4()}"
+    row = EvidenceRow(
+        id=uuid.uuid4(),
+        domain_id=domain.id,
+        company_id=company.id if company is not None else None,
+        source_type=EvidenceSourceType.PAGE_TEXT,
+        kind=kind,
+        source_url=source_url,
+        captured_at=TEST_NOW,
+        excerpt=excerpt,
+        content_hash=hashlib.sha256(unico.encode()).hexdigest(),
+    )
+    db_session.add(row)
+    run(db_session.flush())
+    return row
+
+
+def _attach(
+    db_session: AsyncSession, run: Run, link: CompanyDomainRow, evidences: list[EvidenceRow]
+) -> None:
+    for evidence in evidences:
+        db_session.add(CompanyDomainEvidenceRow(company_domain_id=link.id, evidence_id=evidence.id))
+    run(db_session.flush())
+
+
+def _elegivel(
+    db_session: AsyncSession,
+    run: Run,
+    company: CompanyRow,
+    fqdn: str,
+    *,
+    is_shared: bool = False,
+    status: DomainLinkStatus = DomainLinkStatus.REVIEW_REQUIRED,
+    decided_by: DecidedBy = DecidedBy.RULE,
+    source: DomainSource = DomainSource.HEURISTIC,
+    reasons: tuple[str, ...] = ("NAME_COMPATIBLE", "WEAK_ORIGIN"),
+    name_match: bool = True,
+    checked_at: datetime = TEST_NOW,
+) -> CompanyDomainRow:
+    domain = _domain(db_session, run, fqdn, is_shared=is_shared)
+    link = _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=status,
+        source=source,
+        reasons=list(reasons),
+    )
+    link.decided_by = decided_by
+    link.checked_at = checked_at
+    run(db_session.flush())
+    if name_match:
+        evidence = _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.NAME_MATCH,
+            source_url=f"https://{fqdn}/",
+        )
+        _attach(db_session, run, link, [evidence])
+    return link
+
+
+# --- shared_among ---------------------------------------------------------------------------
+
+
+def test_shared_among_devolve_so_os_fqdns_marcados(db_session: AsyncSession, run: Run) -> None:
+    _domain(db_session, run, "compartilhado-a.example", is_shared=True)
+    _domain(db_session, run, "compartilhado-b.example", is_shared=True)
+    _domain(db_session, run, "nao-compartilhado.example")
+
+    marcados = run(
+        queries.shared_among(
+            db_session,
+            [
+                "compartilhado-a.example",
+                "nao-compartilhado.example",
+                "compartilhado-b.example",
+                "nao-existe.example",
+            ],
+        )
+    )
+
+    assert marcados == {"compartilhado-a.example", "compartilhado-b.example"}
+
+
+# --- rejected_fqdns -------------------------------------------------------------------------
+
+
+def test_rejected_fqdns_traz_so_os_rejeitados_da_empresa(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    outra = make_company(cnpj=cnpj_factory.numeric())
+    _link(
+        db_session,
+        run,
+        company,
+        _domain(db_session, run, "rejeitado.example"),
+        status=DomainLinkStatus.REJECTED,
+    )
+    _link(db_session, run, company, _domain(db_session, run, "confirmado-rej.example"))
+    _link(
+        db_session,
+        run,
+        company,
+        _domain(db_session, run, "revisao-rej.example"),
+        status=DomainLinkStatus.REVIEW_REQUIRED,
+    )
+    _link(
+        db_session,
+        run,
+        outra,
+        _domain(db_session, run, "rejeitado-outra.example"),
+        status=DomainLinkStatus.REJECTED,
+    )
+
+    assert run(queries.rejected_fqdns(db_session, company.id)) == {"rejeitado.example"}
+
+
+# --- matcher_eligible_links (R40) -----------------------------------------------------------
+
+
+def test_matcher_traz_vinculo_elegivel(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    link = _elegivel(db_session, run, company, "elegivel-base.example")
+
+    elegiveis = run(queries.matcher_eligible_links(db_session, company.id, limit=3))
+
+    assert [view.link_id for view in elegiveis] == [link.id]
+
+
+@pytest.mark.parametrize(
+    ("fqdn", "kwargs"),
+    [
+        ("nao-revisao.example", {"status": DomainLinkStatus.CONFIRMED}),
+        ("decidido-llm.example", {"decided_by": DecidedBy.LLM}),
+        ("decidido-humano.example", {"decided_by": DecidedBy.HUMAN}),
+        ("origem-forte.example", {"source": DomainSource.INFORMED}),
+        ("sem-nome.example", {"reasons": ("WEAK_ORIGIN",)}),
+        ("sem-origem-fraca.example", {"reasons": ("NAME_COMPATIBLE",)}),
+        (
+            "com-dominio-shared.example",
+            {"reasons": ("NAME_COMPATIBLE", "WEAK_ORIGIN", "DOMAIN_SHARED")},
+        ),
+        (
+            "muitas-raizes.example",
+            {"reasons": ("NAME_COMPATIBLE", "WEAK_ORIGIN", "MANY_CNPJ_ROOTS")},
+        ),
+        (
+            "injecao.example",
+            {"reasons": ("NAME_COMPATIBLE", "WEAK_ORIGIN", "PROMPT_INJECTION_SUSPECTED")},
+        ),
+        ("compartilhado.example", {"is_shared": True}),
+        ("sem-match.example", {"name_match": False}),
+    ],
+)
+def test_matcher_descarta_vinculo_que_nao_atende_r40(
+    db_session: AsyncSession,
+    run: Run,
+    make_company: CompanyMaker,
+    cnpj_factory: CnpjFactory,
+    fqdn: str,
+    kwargs: dict[str, Any],
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    _elegivel(db_session, run, company, fqdn, **kwargs)
+
+    assert run(queries.matcher_eligible_links(db_session, company.id, limit=3)) == []
+
+
+def test_matcher_com_quatro_elegiveis_e_limite_tres_traz_os_mais_recentes(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    for indice in range(4):
+        _elegivel(
+            db_session,
+            run,
+            company,
+            f"ordem-{indice}.example",
+            checked_at=TEST_NOW + timedelta(minutes=indice),
+        )
+
+    elegiveis = run(queries.matcher_eligible_links(db_session, company.id, limit=3))
+
+    assert [view.fqdn for view in elegiveis] == [
+        "ordem-3.example",
+        "ordem-2.example",
+        "ordem-1.example",
+    ]
+
+
+# --- link_evidence (R18) --------------------------------------------------------------------
+
+
+def test_link_evidence_na_ordem_da_r18(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "ordem-evidencia.example")
+    link = _link(db_session, run, company, domain)
+    achados = [
+        _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.CITY_STATE,
+            source_url="https://a.example/",
+        ),
+        _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.NAME_MATCH,
+            source_url="https://a.example/",
+        ),
+        _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.CNPJ_OTHER_ROOT,
+            source_url="https://z.example/",
+        ),
+        _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.CNPJ_EXACT,
+            source_url="https://z.example/",
+        ),
+        _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.CNPJ_EXACT,
+            source_url="https://a.example/",
+        ),
+        _evidence(
+            db_session,
+            run,
+            domain,
+            company,
+            kind=EvidenceKind.CNPJ_SAME_ROOT,
+            source_url="https://m.example/",
+        ),
+    ]
+    _attach(db_session, run, link, achados)
+    _evidence(
+        db_session,
+        run,
+        domain,
+        company,
+        kind=EvidenceKind.AREA_CODE,
+        source_url="https://nao-ligada.example/",
+    )
+
+    views = run(queries.link_evidence(db_session, link.id))
+
+    assert [(view.kind, view.source_url) for view in views] == [
+        (EvidenceKind.CNPJ_EXACT, "https://a.example/"),
+        (EvidenceKind.CNPJ_EXACT, "https://z.example/"),
+        (EvidenceKind.CNPJ_SAME_ROOT, "https://m.example/"),
+        (EvidenceKind.CNPJ_OTHER_ROOT, "https://z.example/"),
+        (EvidenceKind.NAME_MATCH, "https://a.example/"),
+        (EvidenceKind.CITY_STATE, "https://a.example/"),
+    ]
