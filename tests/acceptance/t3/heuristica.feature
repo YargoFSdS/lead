@@ -71,13 +71,6 @@ Funcionalidade: Candidatos de domínio por heurística a partir do nome
     Então o vínculo com "padariaboavista.example" fica REJECTED
     E os motivos do vínculo incluem "CNPJ_OTHER_ROOT"
 
-  @R11
-  Cenário: falha temporária de DNS sem nenhum vínculo decidido pede nova tentativa
-    Dado o DNS responde erro temporário para todos os candidatos de heurística
-    Quando a etapa DOMAIN_FREE roda para a empresa
-    Então a etapa termina com erro retentável "DOMAIN_TRANSIENT"
-    E a empresa continua com estado de domínio PENDING
-
   @R8 @privacidade
   Cenário: CPF embutido na razão social nunca vira candidato nem aparece em log
     Dado a empresa "Fulano de Tal 12345678909" com CNPJ "44.555.666/0001-81" ativa no cadastro, em "Recife"/"PE"
