@@ -1,14 +1,15 @@
 """Etapa DOMAIN_PAID (spec 03, R31, R32, R37, R4, R7). `build_handler` ainda é o stub (T3-49).
 
-Os passos 4 e 6 (matcher, R40) são da T3-46: ficam em `_run_matcher`, hoje sem efeito.
+Os passos 4 e 6 (matcher, R40, R56) ficam em `_run_matcher`.
 """
 
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
-from app.core.errors import PermanentError
+from app.core.errors import PermanentError, RetryableError
 from app.core.normalize import is_free_email_domain
+from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS
 from app.domain.deps import Deps
 from app.domain.enums import CompanyDomainState, Eligibility, Step, StepOutcome
 from app.domain.models import StepContext, StepResult
@@ -16,6 +17,7 @@ from app.domain.ports import StepHandler
 from app.repositories import companies as companies_repo
 from app.repositories.models import CompanyRow
 from app.services._stub import PassThroughHandler
+from app.services.company_matching.service import MatchingService
 from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import Blocklist
 from app.services.domain_discovery.candidates import inherit_from_root
@@ -83,9 +85,9 @@ class DomainPaidHandler:
                 add_counters(counters, outcome.counters)
                 searched = outcome.searched
                 acted = True
-                # R31, passo 6: ponto de chamada do matcher sobre os candidatos da busca (T3-46).
-                if ctx.options.llm_enabled:
-                    await self._run_matcher(ctx, company, budget, counters)
+                # R31, passo 6: matcher sobre os candidatos da busca (sem repetir o corte).
+                if ctx.options.llm_enabled and not outcome.stopped_by_time:
+                    await self._run_matcher(ctx, company, budget, counters, searched=searched)
         if not acted:
             return StepResult(
                 outcome=StepOutcome.SKIPPED,
@@ -152,8 +154,29 @@ class DomainPaidHandler:
         return last + timedelta(days=self._deps.settings.search_retry_days) <= now
 
     async def _run_matcher(
-        self, ctx: StepContext, company: CompanyRow, budget: TimeBudget, counters: dict[str, int]
+        self,
+        ctx: StepContext,
+        company: CompanyRow,
+        budget: TimeBudget,
+        counters: dict[str, int],
+        *,
+        searched: bool = False,
     ) -> bool:
-        """R31, passos 4 e 6 (R40): ponto de extensão da T3-46. Devolve se fez algo."""
-        del ctx, company, budget, counters
-        return False
+        """R31, passos 4 e 6 (R40, R56). `searched`: alguma busca já devolveu resultado."""
+        if budget.exceeded():
+            if ctx.attempt < JOB_ITEM_MAX_ATTEMPTS and not searched:
+                raise RetryableError("", error_code="DOMAIN_TIME_BUDGET")
+            logger.info(
+                "domain.time_budget_gave_up",
+                extra={
+                    "company_id": str(company.id),
+                    "step": ctx.step.value,
+                    "attempt": ctx.attempt,
+                    "candidates_left": 0,
+                },
+            )
+            return False
+        service = MatchingService(self._deps, blocklist=self._blocklist)
+        result = await service.run(ctx, company)
+        add_counters(counters, result)
+        return result.get("matcher.requests", 0) > 0

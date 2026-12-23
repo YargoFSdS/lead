@@ -207,7 +207,13 @@ def name_score(keys: Sequence[NameKey], page: PageText, *, candidate_fqdn: str) 
 
     def consider(match: NameMatch) -> None:
         nonlocal best
-        if match.score > 0 and (best is None or match.score > best.score):
+        # Empate de nota: fica o trecho mais longo, que dá mais contexto e expõe
+        # ao detect_injection (R42) o texto visível que acompanha o nome.
+        if match.score > 0 and (
+            best is None
+            or match.score > best.score
+            or (match.score == best.score and len(match.excerpt) > len(best.excerpt))
+        ):
             best = match
 
     for field, raw in fields:

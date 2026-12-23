@@ -6,6 +6,7 @@ Spec 03, R4, R7, R31, R32, R37. Testes `[db]` com `run`, `db_session`, `make_com
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -14,7 +15,8 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import ProviderAuthError
+from app.core.clock import FrozenClock
+from app.core.errors import ProviderAuthError, RetryableError
 from app.domain.enums import (
     CompanyDomainState,
     DecidedBy,
@@ -22,6 +24,7 @@ from app.domain.enums import (
     DomainLinkStatus,
     DomainSource,
     Eligibility,
+    MatchDecision,
     Step,
     StepOutcome,
 )
@@ -29,6 +32,7 @@ from app.domain.models import JobOptions, SearchResult, StepContext, StepResult
 from app.repositories import companies as companies_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, DomainRow
 from app.services.domain_discovery.paid_handler import DomainPaidHandler
+from tests.acceptance.t3.test_matching_service_db import _elegivel
 from tests.conftest import TEST_NOW, Fakes
 
 Run = Callable[..., Any]
@@ -263,3 +267,130 @@ def test_paid_step_never_generates_heuristic_candidates(
     _handle(handlers, run, company)
 
     assert fakes.dns.host_calls == []
+
+
+# ---------------------------------------------------------------- R31 passos 4 e 6, R40, R56
+
+
+def _handler(handlers: dict[Step, Any]) -> DomainPaidHandler:
+    handler = handlers[Step.DOMAIN_PAID]
+    assert isinstance(handler, DomainPaidHandler)
+    return handler
+
+
+def test_order_inheritance_then_existing_matcher_then_search(
+    company: CompanyRow, make_company: MakeCompany, handlers: dict[Step, Any],
+    db_session: AsyncSession, run: Run, fakes: Fakes, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    order: list[str] = []
+    original_match = fakes.matcher.match
+    original_search = fakes.search.search
+
+    async def match(*args: Any, **kwargs: Any) -> Any:
+        order.append("matcher")
+        return await original_match(*args, **kwargs)
+
+    async def search(*args: Any, **kwargs: Any) -> Any:
+        order.append("search")
+        return await original_search(*args, **kwargs)
+
+    monkeypatch.setattr(fakes.matcher, "match", match)
+    monkeypatch.setattr(fakes.search, "search", search)
+    _elegivel(db_session, run, company, "empresa-exemplo.example")
+    fakes.matcher.set_decision("empresa-exemplo.example", MatchDecision.REJECTED)
+
+    result = _handle(handlers, run, company, llm=True)
+
+    assert order[:2] == ["matcher", "search"]  # passo 4 antes da busca; sem vínculo, sem passo 6
+    assert result.outcome is StepOutcome.DONE
+    assert result.counters.get("matcher.requests") == 1
+    assert _reload(db_session, run, company).domain_state is CompanyDomainState.NOT_FOUND
+
+
+def test_inheritance_runs_before_matcher(
+    company: CompanyRow, make_company: MakeCompany, handlers: dict[Step, Any],
+    db_session: AsyncSession, run: Run, fakes: Fakes,
+) -> None:  # fmt: skip
+    root_mate = make_company(name=NAME, cnpj=ROOT + "000262", city="Campinas", state="SP")
+    _link(db_session, run, root_mate, "empresa-exemplo.example", DomainLinkStatus.CONFIRMED)
+    _elegivel(db_session, run, company, "outro-exemplo.example")
+
+    result = _handle(handlers, run, company, llm=True)
+
+    assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.CONTACTS)
+    assert fakes.matcher.calls == []
+    assert fakes.budget.charges == []
+
+
+def test_llm_rejecting_only_review_link_returns_to_free_exhausted(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    _elegivel(db_session, run, company, "empresa-exemplo.example")
+    _set_state(db_session, run, company, CompanyDomainState.REVIEW_REQUIRED)
+    fakes.matcher.set_decision("empresa-exemplo.example", MatchDecision.REJECTED)
+
+    result = _handle(handlers, run, company, search=False, llm=True)
+
+    assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.VALIDATE_FREE)
+    assert len(fakes.matcher.calls) == 1
+    assert fakes.search.calls == []
+    row = _reload(db_session, run, company)
+    assert row.domain_state is CompanyDomainState.FREE_EXHAUSTED
+    assert row.last_search_at is None
+
+
+def test_only_llm_without_eligible_link_is_skipped(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    result = _handle(handlers, run, company, search=False, llm=True)
+
+    assert (result.outcome, result.next_step) == (StepOutcome.SKIPPED, Step.VALIDATE_FREE)
+    assert fakes.matcher.calls == []
+    _no_paid_activity(fakes)
+    assert _reload(db_session, run, company).domain_state is CompanyDomainState.FREE_EXHAUSTED
+
+
+def test_time_budget_before_matcher_without_search_retries(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, clock: FrozenClock, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    _elegivel(db_session, run, company, "empresa-exemplo.example")
+    handler = _handler(handlers)
+
+    async def slow_inherit(*_args: Any, **_kwargs: Any) -> int:
+        clock.advance(200)
+        return 0
+
+    monkeypatch.setattr(handler, "_inherit", slow_inherit)
+
+    with pytest.raises(RetryableError) as raised:
+        run(handler.handle(_ctx(company, search=False, llm=True)))
+
+    assert raised.value.code == "DOMAIN_TIME_BUDGET"
+    assert fakes.matcher.calls == []
+    assert fakes.budget.charges == []
+
+
+def test_time_budget_after_answered_search_does_not_raise_and_marks_searched(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, clock: FrozenClock, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:  # fmt: skip
+    original_search = fakes.search.search
+
+    async def slow_search(*args: Any, **kwargs: Any) -> Any:
+        result = await original_search(*args, **kwargs)
+        clock.advance(200)
+        return result
+
+    monkeypatch.setattr(fakes.search, "search", slow_search)
+    caplog.set_level(logging.INFO)
+
+    result = _handle(handlers, run, company, llm=True)
+
+    assert result.outcome is StepOutcome.DONE
+    assert fakes.matcher.calls == []
+    assert _reload(db_session, run, company).last_search_at is not None
+    assert any(r.getMessage() == "domain.time_budget_gave_up" for r in caplog.records)
