@@ -11,14 +11,41 @@ from app.domain.deps import Deps
 from app.domain.enums import DecidedBy, DomainLinkKind, DomainLinkStatus, DomainSource, FetchStatus
 from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
+from app.repositories import evidence as evidence_repo
 from app.repositories.models import CompanyRow
 from app.repositories.types import LinkDecision, LinkProposal
 from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import BlockCategory, Blocklist
 from app.services.domain_discovery.candidates import Candidate
-from app.services.domain_discovery.constants import RULE_VERSION, STRONG_SOURCES
-from app.services.domain_discovery.decision import EvidenceSummary, decide
-from app.services.domain_discovery.pages import ReadStatus, read_home
+from app.services.domain_discovery.constants import (
+    IDENTITY_MAX_PAGES,
+    RULE_VERSION,
+    STRONG_SOURCES,
+)
+from app.services.domain_discovery.decision import EvidenceSummary, RuleDecision, decide
+from app.services.domain_discovery.evidence import (
+    PageFindings,
+    build_evidence,
+    classify_cnpjs,
+    extract_cnpjs,
+    find_ddd,
+    find_locality,
+)
+from app.services.domain_discovery.name_similarity import (
+    NameKey,
+    NameMatch,
+    name_keys,
+    name_score,
+)
+from app.services.domain_discovery.pages import (
+    HomeRead,
+    IdentityPage,
+    PageText,
+    ReadStatus,
+    plain_text,
+    read_home,
+    read_secondary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +112,7 @@ class CandidateEvaluator:
             allow_http_retry=candidate.source in STRONG_SOURCES,
         )
         if home.status is ReadStatus.READ:
-            raise NotImplementedError("T3: CandidateEvaluator.decidir")
+            return await self._decide(company, candidate, fqdn, (candidate.kind, *also_kinds), home)
         if home.status is ReadStatus.TRANSIENT:
             return EvaluationResult(
                 EvaluationOutcome.TRANSIENT,
@@ -129,6 +156,106 @@ class CandidateEvaluator:
             persisted=True,
             reason="TRANSIENT_GAVE_UP",
         )
+
+    async def _decide(
+        self,
+        company: CompanyRow,
+        candidate: Candidate,
+        fqdn: str,
+        kinds: tuple[DomainLinkKind, ...],
+        home: HomeRead,
+    ) -> EvaluationResult:
+        pages = await self._read_pages(company, home)
+        keys = name_keys(company.trade_name, company.legal_name or "")
+        findings = _findings(company, fqdn, pages, keys)
+        summary = _summary(company, findings, keys)
+        now = self._deps.clock.now()
+        async with self._deps.session_factory() as session, session.begin():
+            domain = await domains_repo.get_or_create_domain(session, fqdn)
+            verdict = decide(
+                summary, candidate.source, block_category=None, shared=domain.is_shared
+            )
+            if verdict.status is DomainLinkStatus.CONFIRMED and DomainLinkKind.WEBSITE not in kinds:
+                kinds = (*kinds, DomainLinkKind.WEBSITE)  # R2: vínculo espelho de EMAIL
+            link_ids = {
+                kind: await links_repo.propose_link(
+                    session,
+                    LinkProposal(
+                        company_id=company.id,
+                        domain_id=domain.id,
+                        kind=kind,
+                        source=candidate.source,
+                    ),
+                    now=now,
+                )
+                for kind in kinds
+            }
+            evidence_ids = [
+                await evidence_repo.add_evidence(session, item, now=now)
+                for item in build_evidence(
+                    findings,
+                    company_cnpj=company.cnpj,
+                    domain_id=domain.id,
+                    company_id=company.id,
+                    now=now,
+                )
+            ]
+            applied: list[bool] = []
+            for kind, link_id in link_ids.items():
+                await links_repo.attach_evidence(session, link_id, evidence_ids)
+                applied.append(
+                    await links_repo.decide_link(
+                        session,
+                        _link_decision(company, domain.id, kind, candidate, verdict),
+                        now=now,
+                    )
+                )
+        if not any(applied):
+            logger.info(
+                "domain.decision_kept",
+                extra={
+                    "company_id": str(company.id),
+                    "domain_id": str(domain.id),
+                    "domain": fqdn,
+                    "reason": "HIGHER_AUTHORITY",
+                },
+            )
+            return EvaluationResult(EvaluationOutcome.DISCARDED, None, (), {})
+        logger.info(
+            "domain.decided",
+            extra={
+                "company_id": str(company.id),
+                "domain_id": str(domain.id),
+                "domain": fqdn,
+                "source": candidate.source.value,
+                "status": verdict.status.value,
+                "decided_by": DecidedBy.RULE.value,
+                "rule_version": RULE_VERSION,
+                "reasons": list(verdict.reasons),
+                "pages_read": len(pages),
+            },
+        )
+        counters: dict[str, int] = {}
+        if verdict.status is DomainLinkStatus.CONFIRMED:
+            counters[f"domain.confirmed.{candidate.source.value.lower()}"] = 1
+        return EvaluationResult(
+            EvaluationOutcome.DECIDED, verdict.status, verdict.reasons, counters
+        )
+
+    async def _read_pages(self, company: CompanyRow, home: HomeRead) -> list[IdentityPage]:
+        if home.page is None:  # pragma: no cover - READ sempre traz a página
+            return []
+        pages = [home.page]
+        if _has_company_cnpj(company, home.page.text):  # R12: para no CNPJ da empresa
+            return pages
+        limit = min(IDENTITY_MAX_PAGES, self._deps.settings.max_pages_per_domain)
+        secondary = await read_secondary(
+            self._deps.fetcher,
+            home,
+            max_pages=limit,
+            stop=lambda text: _has_company_cnpj(company, text),
+        )
+        return [*pages, *secondary]
 
     async def _human_decided(self, company_id: UUID, fqdn: str, kind: DomainLinkKind) -> bool:
         async with self._deps.session_factory() as session:
@@ -250,6 +377,74 @@ class CandidateEvaluator:
 
 
 _NO_READABLE = "NO_READABLE_PAGE"
+
+
+def _has_company_cnpj(company: CompanyRow, text: PageText) -> bool:
+    found = classify_cnpjs(extract_cnpjs(plain_text(text)), company.cnpj)
+    return found.exact or found.same_root
+
+
+def _findings(
+    company: CompanyRow, fqdn: str, pages: list[IdentityPage], keys: list[NameKey]
+) -> list[PageFindings]:
+    scored: list[NameMatch | None] = [
+        name_score(keys, page.text, candidate_fqdn=fqdn) if keys else None for page in pages
+    ]
+    best = max(
+        (i for i, match in enumerate(scored) if match is not None),
+        key=lambda i: scored[i].score if scored[i] is not None else 0.0,  # type: ignore[union-attr]
+        default=None,
+    )
+    result: list[PageFindings] = []
+    for index, page in enumerate(pages):
+        text = plain_text(page.text)
+        result.append(
+            PageFindings(
+                url=page.url,
+                cnpjs=tuple(extract_cnpjs(text)),
+                locality=find_locality(text, company.city, company.state),
+                ddd=find_ddd(text, company.state),
+                name=scored[index] if index == best else None,  # só a página de maior pontuação
+            )
+        )
+    return result
+
+
+def _summary(
+    company: CompanyRow, findings: list[PageFindings], keys: list[NameKey]
+) -> EvidenceSummary:
+    found = classify_cnpjs([c for page in findings for c in page.cnpjs], company.cnpj)
+    names = [page.name.score for page in findings if page.name is not None]
+    return EvidenceSummary(
+        readable=True,
+        cnpj_exact=found.exact,
+        cnpj_same_root=found.same_root,
+        cnpj_other_root=found.other_root,
+        distinct_cnpj_roots=found.distinct_roots,
+        name_score=max(names) if names else None,
+        name_too_generic=not keys,
+    )
+
+
+def _link_decision(
+    company: CompanyRow,
+    domain_id: UUID,
+    kind: DomainLinkKind,
+    candidate: Candidate,
+    verdict: RuleDecision,
+) -> LinkDecision:
+    return LinkDecision(
+        company_id=company.id,
+        domain_id=domain_id,
+        kind=kind,
+        source=candidate.source,
+        status=verdict.status,
+        decided_by=DecidedBy.RULE,
+        inherited=verdict.inherited,
+        rule_version=RULE_VERSION,
+        confidence=verdict.confidence,
+        reasons=verdict.reasons,
+    )
 
 
 def _canonical(raw: str) -> str:

@@ -20,13 +20,19 @@ from app.domain.enums import (
     DomainLinkKind,
     DomainLinkStatus,
     DomainSource,
+    EvidenceKind,
     FetchStatus,
 )
+from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
+from app.repositories import evidence as evidence_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, DomainRow
 from app.services.domain_discovery.candidates import Candidate
+from app.services.domain_discovery.constants import RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
 from tests.conftest import TEST_NOW, Fakes
+from tests.fixtures.t3.banco import all_text, evidence_of_link, links_of
+from tests.fixtures.t3.sites import register_site
 
 Run = Callable[..., Any]
 MakeCompany = Callable[..., CompanyRow]
@@ -344,3 +350,288 @@ def test_www_and_bare_candidates_share_one_domain_row(
     assert run(_domain_rows(db_session, "www.canon.example")) == []
     links = run(_all_links(db_session, company.id))
     assert {link.domain_id for link in links} == {domain_id}
+
+
+# ---------------------------------------------------------------- T3-36: evidências e decisão
+
+CNPJ = "11222333000181"
+NAMED = "Empresa Exemplo Ltda"
+
+
+@pytest.fixture
+def named(make_company: MakeCompany) -> CompanyRow:
+    return make_company(name=NAMED, cnpj=CNPJ, city="Niterói", state="RJ")
+
+
+def _site(fakes: Fakes, host: str, fixture: str) -> None:
+    register_site(fakes.fetcher, host, fixture)
+
+
+def _link_of(links: list[CompanyDomainRow], kind: DomainLinkKind) -> CompanyDomainRow:
+    return next(link for link in links if link.kind is kind)
+
+
+def test_exact_cnpj_on_heuristic_confirms_with_one_linked_evidence(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "exato.example", "com_cnpj_exato")
+
+    result = run(evaluator.evaluate(named, _candidate("exato.example", DomainSource.HEURISTIC)))
+
+    assert result.outcome is EvaluationOutcome.DECIDED
+    assert result.status is DomainLinkStatus.CONFIRMED
+    assert result.counters == {"domain.confirmed.heuristic": 1}
+    assert fakes.fetcher.calls == ["https://exato.example/"]  # /contato não foi pedido
+    links = run(links_of(db_session, named.id, "exato.example"))
+    assert len(links) == 1
+    link = links[0]
+    assert (link.status, link.decided_by, link.inherited) == (
+        DomainLinkStatus.CONFIRMED,
+        DecidedBy.RULE,
+        False,
+    )
+    assert link.rule_version == RULE_VERSION
+    assert float(link.confidence or 0) == pytest.approx(0.99)
+    evidence = run(evidence_of_link(db_session, link.id))
+    assert [e.excerpt for e in evidence if e.kind is EvidenceKind.CNPJ_EXACT] == [
+        "CNPJ 11.222.333/0001-81"
+    ]
+    assert evidence[0].captured_at == TEST_NOW
+
+
+def test_reevaluating_does_not_duplicate_evidence_or_link(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "exato.example", "com_cnpj_exato")
+    candidate = _candidate("exato.example", DomainSource.HEURISTIC)
+
+    run(evaluator.evaluate(named, candidate))
+    run(evaluator.evaluate(named, candidate))
+
+    links = run(links_of(db_session, named.id, "exato.example"))
+    assert len(links) == 1
+    assert len(run(evidence_of_link(db_session, links[0].id))) == 2  # CNPJ_EXACT + NAME_MATCH
+
+
+def test_cnpj_found_on_contact_page_stops_there_and_reads_at_most_four_pages(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "contato.example", "cnpj_no_contato")
+
+    result = run(evaluator.evaluate(named, _candidate("contato.example", DomainSource.HEURISTIC)))
+
+    assert result.status is DomainLinkStatus.CONFIRMED
+    assert len(fakes.fetcher.calls) <= 4
+    link = run(links_of(db_session, named.id, "contato.example"))[0]
+    evidence = run(evidence_of_link(db_session, link.id))
+    assert evidence[0].kind is EvidenceKind.CNPJ_EXACT
+    assert evidence[0].source_url.endswith("/contato")
+
+
+def test_name_only_on_registry_email_confirms_email_and_mirror_website(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "nome.example", "so_nome")
+    candidate = _candidate("nome.example", DomainSource.REGISTRY_EMAIL, DomainLinkKind.EMAIL)
+
+    result = run(evaluator.evaluate(named, candidate))
+
+    assert result.status is DomainLinkStatus.CONFIRMED
+    links = run(links_of(db_session, named.id, "nome.example"))
+    assert sorted(link.kind.value for link in links) == ["EMAIL", "WEBSITE"]
+    assert {link.status for link in links} == {DomainLinkStatus.CONFIRMED}
+    assert {link.source for link in links} == {DomainSource.REGISTRY_EMAIL}
+    link_ids = [link.id for link in links]
+    shown = [
+        sorted((e.kind.value, e.excerpt) for e in run(evidence_of_link(db_session, link_id)))
+        for link_id in link_ids
+    ]
+    assert shown[0] == shown[1] != []
+
+
+def test_also_kinds_get_the_same_decision_and_evidence(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "exato.example", "com_cnpj_exato")
+
+    run(
+        evaluator.evaluate(
+            named,
+            _candidate("exato.example", DomainSource.INFORMED),
+            also_kinds=(DomainLinkKind.EMAIL,),
+        )
+    )
+
+    links = run(links_of(db_session, named.id, "exato.example"))
+    assert sorted(link.kind.value for link in links) == ["EMAIL", "WEBSITE"]
+    assert {link.status for link in links} == {DomainLinkStatus.CONFIRMED}
+    link_ids = [link.id for link in links]
+    ids = [[e.id for e in run(evidence_of_link(db_session, link_id))] for link_id in link_ids]
+    assert ids[0] == ids[1]
+    assert ids[0]
+
+
+def test_name_and_locality_on_heuristic_go_to_review_with_both_evidences(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "local.example", "so_nome_com_localidade")
+    home = (
+        "<html><head><title>Empresa Exemplo</title></head><body><h1>Empresa Exemplo</h1>"
+        '<a href="/contato">Contato</a></body></html>'
+    )
+    fakes.fetcher.add_html("https://local.example/", home)
+
+    result = run(evaluator.evaluate(named, _candidate("local.example", DomainSource.HEURISTIC)))
+
+    assert result.status is DomainLinkStatus.REVIEW_REQUIRED
+    assert result.counters == {}
+    link = run(links_of(db_session, named.id, "local.example"))[0]
+    evidence = run(evidence_of_link(db_session, link.id))
+    assert [e.kind for e in evidence] == [EvidenceKind.NAME_MATCH, EvidenceKind.CITY_STATE]
+    assert evidence[1].excerpt == "Niterói/RJ"
+
+
+def test_name_and_phone_area_code_record_only_the_ddd(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "ddd.example", "so_nome_com_ddd")
+
+    run(evaluator.evaluate(named, _candidate("ddd.example", DomainSource.HEURISTIC)))
+
+    link = run(links_of(db_session, named.id, "ddd.example"))[0]
+    evidence = run(evidence_of_link(db_session, link.id))
+    area = [e for e in evidence if e.kind is EvidenceKind.AREA_CODE]
+    assert [e.excerpt for e in area] == ["DDD 21"]
+    assert "5555" not in run(all_text(db_session))
+
+
+def test_other_root_cnpj_rejects_and_keeps_third_party_number_out(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _site(fakes, "outra.example", "com_cnpj_outra_raiz")
+
+    result = run(evaluator.evaluate(named, _candidate("outra.example")))
+
+    assert result.status is DomainLinkStatus.REJECTED
+    assert result.reasons == ("CNPJ_OTHER_ROOT",)
+    link = run(links_of(db_session, named.id, "outra.example"))[0]
+    assert link.status is DomainLinkStatus.REJECTED
+    evidence = run(evidence_of_link(db_session, link.id))
+    assert [e.excerpt for e in evidence if e.kind is EvidenceKind.CNPJ_OTHER_ROOT] == [
+        "CNPJ de outra raiz"
+    ]
+
+
+def test_decide_link_false_logs_decision_kept_without_confirmed_counter(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+    log_lines: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _site(fakes, "exato.example", "com_cnpj_exato")
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(links_repo, "decide_link", refuse)
+
+    result = run(evaluator.evaluate(named, _candidate("exato.example", DomainSource.HEURISTIC)))
+
+    assert result.outcome is EvaluationOutcome.DISCARDED
+    assert not any(key.startswith("domain.confirmed") for key in result.counters)
+    assert len(_events(log_lines, "domain.decision_kept")) == 1
+    assert _events(log_lines, "domain.decided") == []
+
+
+def test_decided_log_has_no_excerpt_or_page_text(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    run: Run,
+    fakes: Fakes,
+    log_lines: list[str],
+) -> None:
+    _site(fakes, "exato.example", "com_cnpj_exato")
+
+    run(evaluator.evaluate(named, _candidate("exato.example", DomainSource.HEURISTIC)))
+
+    events = _events(log_lines, "domain.decided")
+    assert len(events) == 1
+    assert events[0]["status"] == "CONFIRMED"
+    assert events[0]["decided_by"] == "RULE"
+    assert events[0]["reasons"] == ["CNPJ_EXACT"]
+    assert all("11.222.333" not in line and NAMED not in line for line in log_lines)
+
+
+def test_writes_happen_in_one_transaction_in_the_fixed_order(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    run: Run,
+    fakes: Fakes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _site(fakes, "exato.example", "com_cnpj_exato")
+    order: list[str] = []
+    sessions: set[int] = set()
+
+    def spy(module: Any, name: str) -> None:
+        original = getattr(module, name)
+
+        async def wrapper(session: AsyncSession, *args: Any, **kwargs: Any) -> Any:
+            order.append(name)
+            sessions.add(id(session))
+            assert session.in_transaction()
+            return await original(session, *args, **kwargs)
+
+        monkeypatch.setattr(module, name, wrapper)
+
+    spy(domains_repo, "get_or_create_domain")
+    spy(links_repo, "propose_link")
+    spy(evidence_repo, "add_evidence")
+    spy(links_repo, "attach_evidence")
+    spy(links_repo, "decide_link")
+
+    run(evaluator.evaluate(named, _candidate("exato.example", DomainSource.HEURISTIC)))
+
+    assert [name for i, name in enumerate(order) if i == 0 or name != order[i - 1]] == [
+        "get_or_create_domain",
+        "propose_link",
+        "add_evidence",
+        "attach_evidence",
+        "decide_link",
+    ]
+    assert len(sessions) == 1
