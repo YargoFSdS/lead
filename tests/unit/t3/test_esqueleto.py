@@ -107,14 +107,6 @@ def test_handlers_tem_a_etapa_certa() -> None:
     assert Blocklist({}) is not None
 
 
-def test_build_handler_continua_passagem() -> None:
-    from app.services._stub import PassThroughHandler
-    from app.services.domain_discovery import free_handler, paid_handler
-
-    assert isinstance(free_handler.build_handler(None), PassThroughHandler)  # type: ignore[arg-type]
-    assert isinstance(paid_handler.build_handler(None), PassThroughHandler)  # type: ignore[arg-type]
-
-
 def test_matcher_output_recusa_campo_extra() -> None:
     from app.services.company_matching.schema import MatcherOutput
 

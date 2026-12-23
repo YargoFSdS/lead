@@ -17,7 +17,13 @@ from app.services._stub import PassThroughHandler
 from app.wiring import build_handlers
 
 # Etapas cujo handler real já foi entregue pela trilha dona.
-ETAPAS_COM_HANDLER_REAL: tuple[Step, ...] = (Step.CONTACTS, Step.VALIDATE_FREE, Step.VALIDATE_PAID)
+ETAPAS_COM_HANDLER_REAL: tuple[Step, ...] = (
+    Step.DOMAIN_FREE,
+    Step.DOMAIN_PAID,
+    Step.CONTACTS,
+    Step.VALIDATE_FREE,
+    Step.VALIDATE_PAID,
+)
 
 
 @pytest.fixture

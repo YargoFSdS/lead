@@ -1,4 +1,4 @@
-"""Etapa DOMAIN_FREE (spec 03, R1, R2, R4, R6, R7). `build_handler` ainda é o stub (T3-49).
+"""Etapa DOMAIN_FREE (spec 03, R1, R2, R4, R6, R7).
 
 Esta classe nunca lê `deps.search`, `deps.matcher` nem `deps.budget` (R6).
 """
@@ -29,9 +29,8 @@ from app.domain.models import StepContext, StepResult
 from app.domain.ports import StepHandler
 from app.repositories import companies as companies_repo
 from app.repositories.models import CompanyRow
-from app.services._stub import PassThroughHandler
 from app.services.domain_discovery import queries
-from app.services.domain_discovery.blocklist import Blocklist
+from app.services.domain_discovery.blocklist import Blocklist, load_blocklist
 from app.services.domain_discovery.candidates import (
     Candidate,
     collect_known,
@@ -67,7 +66,7 @@ class _Run:
 
 
 def build_handler(deps: Deps) -> StepHandler:
-    return PassThroughHandler(Step.DOMAIN_FREE)
+    return DomainFreeHandler(deps, blocklist=load_blocklist())
 
 
 class DomainFreeHandler:
