@@ -10,6 +10,7 @@ import hashlib
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -25,9 +26,15 @@ from app.domain.enums import (
     EmailDomainKind,
     EvidenceKind,
     EvidenceSourceType,
+    ImportKind,
+    JobItemStatus,
     RegistryStatus,
     SharedReason,
+    Step,
 )
+from app.domain.models import JobOptions
+from app.repositories import imports as imports_repo
+from app.repositories import jobs as jobs_repo
 from app.repositories.models import (
     CompanyDomainEvidenceRow,
     CompanyDomainRow,
@@ -35,10 +42,16 @@ from app.repositories.models import (
     ContactRow,
     DomainRow,
     EvidenceRow,
+    JobItemRow,
     RegistryRecordRow,
 )
+from app.repositories.types import JobCreate
 from app.services.domain_discovery import queries
-from app.services.domain_discovery.constants import RULE_VERSION, STRONG_SOURCES
+from app.services.domain_discovery.constants import (
+    RULE_VERSION,
+    RULE_VERSION_SINCE,
+    STRONG_SOURCES,
+)
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -306,6 +319,15 @@ def test_candidato_informado_antes_de_since_nao_e_sinal_novo(
         source=DomainSource.INFORMED,
         created_at=EARLIER,
     )
+    # Já reavaliada com a regra atual (R1 iii): só a regra (i) está em teste aqui.
+    _job_item(
+        db_session,
+        run,
+        company,
+        step=Step.DOMAIN_FREE,
+        status=JobItemStatus.DONE,
+        updated_at=_DEPOIS_DA_REGRA,
+    )
 
     assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is False
 
@@ -338,6 +360,246 @@ def test_contato_registry_de_email_depois_de_since_e_sinal_novo(
         "novo@exemplo-lista.example",
         company=company,
         first_seen_at=LATER,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is True
+
+
+def _job_item(
+    db_session: AsyncSession,
+    run: Run,
+    company: CompanyRow,
+    *,
+    step: Step,
+    status: JobItemStatus,
+    updated_at: datetime,
+) -> None:
+    """Item de job da empresa, num job próprio (só para preparar o banco)."""
+    import_id, _ = run(
+        imports_repo.create_import(
+            db_session,
+            kind=ImportKind.COMPANIES,
+            filename="sinal.csv",
+            sha256=uuid.uuid4().hex * 2,
+            now=TEST_NOW,
+        )
+    )
+    job_id, _ = run(
+        jobs_repo.create_job(
+            db_session,
+            JobCreate(import_id=import_id, options=JobOptions(), budget_usd=Decimal("1")),
+            now=TEST_NOW,
+        )
+    )
+    db_session.add(
+        JobItemRow(
+            id=uuid.uuid4(),
+            job_id=job_id,
+            company_id=company.id,
+            step=step,
+            status=status,
+            priority=0,
+            created_at=updated_at,
+            updated_at=updated_at,
+        )
+    )
+    run(db_session.flush())
+
+
+# --- has_new_signal, regra nova (R1 iii, decisão de 2026-12-23) ------------------------------
+
+_ANTES_DA_REGRA = RULE_VERSION_SINCE - timedelta(hours=1)
+_DEPOIS_DA_REGRA = RULE_VERSION_SINCE + timedelta(hours=1)
+
+
+def test_registry_email_antigo_sem_job_item_e_sinal_novo(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "regra-nova.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CANDIDATE,
+        kind=DomainLinkKind.EMAIL,
+        source=DomainSource.REGISTRY_EMAIL,
+        created_at=EARLIER,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is True
+
+
+@pytest.mark.parametrize("status", [JobItemStatus.DONE, JobItemStatus.FAILED])
+def test_etapa_concluida_com_regra_atual_tira_o_sinal(
+    db_session: AsyncSession,
+    run: Run,
+    make_company: CompanyMaker,
+    cnpj_factory: CnpjFactory,
+    status: JobItemStatus,
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "ja-reavaliado.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CANDIDATE,
+        kind=DomainLinkKind.EMAIL,
+        source=DomainSource.REGISTRY_EMAIL,
+        created_at=EARLIER,
+    )
+    _job_item(
+        db_session,
+        run,
+        company,
+        step=Step.DOMAIN_FREE,
+        status=status,
+        updated_at=_DEPOIS_DA_REGRA,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is False
+
+
+def test_etapa_concluida_antes_da_regra_atual_nao_tira_o_sinal(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "reavaliado-antes.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CANDIDATE,
+        kind=DomainLinkKind.EMAIL,
+        source=DomainSource.REGISTRY_EMAIL,
+        created_at=EARLIER,
+    )
+    _job_item(
+        db_session,
+        run,
+        company,
+        step=Step.DOMAIN_FREE,
+        status=JobItemStatus.DONE,
+        updated_at=_ANTES_DA_REGRA,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is True
+
+
+@pytest.mark.parametrize("status", [JobItemStatus.RUNNING, JobItemStatus.SKIPPED])
+def test_etapa_nao_concluida_depois_da_regra_nao_tira_o_sinal(
+    db_session: AsyncSession,
+    run: Run,
+    make_company: CompanyMaker,
+    cnpj_factory: CnpjFactory,
+    status: JobItemStatus,
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "nao-concluido.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CANDIDATE,
+        kind=DomainLinkKind.EMAIL,
+        source=DomainSource.REGISTRY_EMAIL,
+        created_at=EARLIER,
+    )
+    _job_item(
+        db_session,
+        run,
+        company,
+        step=Step.DOMAIN_FREE,
+        status=status,
+        updated_at=_DEPOIS_DA_REGRA,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is True
+
+
+def test_etapa_de_outro_passo_nao_tira_o_sinal(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "outro-passo.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CANDIDATE,
+        kind=DomainLinkKind.EMAIL,
+        source=DomainSource.REGISTRY_EMAIL,
+        created_at=EARLIER,
+    )
+    _job_item(
+        db_session,
+        run,
+        company,
+        step=Step.DOMAIN_PAID,
+        status=JobItemStatus.DONE,
+        updated_at=_DEPOIS_DA_REGRA,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is True
+
+
+def test_so_vinculo_heuristico_nao_e_sinal_da_regra_nova(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "so-heuristica.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CANDIDATE,
+        source=DomainSource.HEURISTIC,
+        created_at=EARLIER,
+    )
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is False
+
+
+def test_informado_decidido_por_humano_nao_e_sinal_da_regra_nova(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "decidido-humano.example")
+    link = _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.CONFIRMED,
+        source=DomainSource.INFORMED,
+        created_at=EARLIER,
+    )
+    link.decided_by = DecidedBy.HUMAN
+    run(db_session.flush())
+
+    assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is False
+
+
+def test_rejeitado_por_regra_e_sinal_da_regra_nova(
+    db_session: AsyncSession, run: Run, make_company: CompanyMaker, cnpj_factory: CnpjFactory
+) -> None:
+    company = make_company(cnpj=cnpj_factory.numeric())
+    domain = _domain(db_session, run, "rejeitado-regra.example")
+    _link(
+        db_session,
+        run,
+        company,
+        domain,
+        status=DomainLinkStatus.REJECTED,
+        source=DomainSource.INFORMED,
+        created_at=EARLIER,
     )
 
     assert run(queries.has_new_signal(db_session, company.id, since=SINCE)) is True

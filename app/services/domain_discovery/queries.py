@@ -15,6 +15,8 @@ from app.domain.enums import (
     DomainLinkStatus,
     DomainSource,
     EvidenceKind,
+    JobItemStatus,
+    Step,
 )
 from app.repositories.models import (
     CompanyDomainEvidenceRow,
@@ -23,9 +25,14 @@ from app.repositories.models import (
     ContactRow,
     DomainRow,
     EvidenceRow,
+    JobItemRow,
     RegistryRecordRow,
 )
-from app.services.domain_discovery.constants import RULE_VERSION, STRONG_SOURCES
+from app.services.domain_discovery.constants import (
+    RULE_VERSION,
+    RULE_VERSION_SINCE,
+    STRONG_SOURCES,
+)
 from app.services.domain_discovery.views import EvidenceView, LinkView, RegistryView
 
 _INHERITED_REASON = "INHERITED_FROM_ROOT"
@@ -111,7 +118,12 @@ async def link_view(
 
 
 async def has_new_signal(session: AsyncSession, company_id: UUID, *, since: datetime) -> bool:
-    """R1 (D3-6): vínculo informado novo ou contato de e-mail do cadastro novo desde `since`."""
+    """R1 (D3-6, iii): sinal que fura a validade de `domain_ttl_days`.
+
+    (i) vínculo informado candidato criado desde `since`; (ii) contato de e-mail do cadastro
+    novo desde `since`; (iii) regra nova (R1 iii, decisão de 2026-12-23): vínculo de origem forte
+    que não foi decidido por HUMAN e ainda não passou pela etapa DOMAIN_FREE com a regra atual.
+    """
     link_stmt = (
         select(CompanyDomainRow.id)
         .where(
@@ -135,7 +147,32 @@ async def has_new_signal(session: AsyncSession, company_id: UUID, *, since: date
         )
         .limit(1)
     )
-    return (await session.execute(contact_stmt)).first() is not None
+    if (await session.execute(contact_stmt)).first() is not None:
+        return True
+    concluiu_com_regra_atual = (
+        select(JobItemRow.id)
+        .where(
+            JobItemRow.company_id == company_id,
+            JobItemRow.step == Step.DOMAIN_FREE,
+            JobItemRow.status.in_([JobItemStatus.DONE, JobItemStatus.FAILED]),
+            JobItemRow.updated_at >= RULE_VERSION_SINCE,
+        )
+        .exists()
+    )
+    regra_nova_stmt = (
+        select(CompanyDomainRow.id)
+        .where(
+            CompanyDomainRow.company_id == company_id,
+            CompanyDomainRow.source.in_(list(STRONG_SOURCES)),
+            or_(
+                CompanyDomainRow.decided_by.is_(None),
+                CompanyDomainRow.decided_by != DecidedBy.HUMAN,
+            ),
+            ~concluiu_com_regra_atual,
+        )
+        .limit(1)
+    )
+    return (await session.execute(regra_nova_stmt)).first() is not None
 
 
 async def domain_links(

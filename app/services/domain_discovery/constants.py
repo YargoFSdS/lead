@@ -1,10 +1,15 @@
 """Constantes da T3 (spec 03, §6.0). Mudar qualquer limiar muda RULE_VERSION (R53)."""
 
 import json
+from datetime import UTC, datetime
+from typing import Final
 
 from app.domain.enums import DomainSource
 
 RULE_VERSION = "t3-rules-4"
+# Instante (UTC) em que o RULE_VERSION atual entrou em produção (R1 iii). Muda junto com ele. Fica
+# fora de RULES_FINGERPRINT: é quando a regra vale, não o que ela decide.
+RULE_VERSION_SINCE: Final = datetime(2026, 12, 23, 17, 0, tzinfo=UTC)
 HEURISTIC_TLDS: tuple[str, ...] = (".com.br", ".com")
 MIN_LABEL_CHARS = 4
 IDENTITY_MAX_PAGES = 4  # e nunca mais que settings.max_pages_per_domain
