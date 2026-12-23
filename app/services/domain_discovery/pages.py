@@ -77,18 +77,121 @@ _REMOVED_TAGS = frozenset(
     }
 )
 _HIDDEN_STYLES = ("display:none", "visibility:hidden")
-_NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)")
+
+# Critério de font-size/opacity portado da spec 04 R26 (T4 text.py), sem importá-lo.
+_CSS_COMMENT_RE = re.compile(r"/\*.*?(?:\*/|$)", re.DOTALL)  # sem fechamento vai até o fim
+_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))", re.DOTALL)
+_CSS_NUMBER = r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?"  # só dígitos ASCII
+_CSS_NUMBER_RE = re.compile(_CSS_NUMBER)
+_CSS_UNIT_RE = re.compile(r"[a-z%]*")
+# Pedaços de uma expressão matemática: função, número com unidade ou pontuação. Varredura
+# sequencial (sem retrocesso entre pedaços): linear.
+_CSS_EXPR_TOKEN_RE = re.compile(
+    rf"(?:-webkit-|-moz-)?(?:calc|min|max|clamp)\(|({_CSS_NUMBER})([a-z%]*)|[\s),+*/-]"
+)
+_CSS_MATH_START_RE = re.compile(r"(?:-webkit-|-moz-)?(?:calc|min|max|clamp)\(")
+_ZERO_BELOW = 0.01  # abaixo disto o valor não é legível: vale como zero (R26)
+_FONT_MIN_PX = 1.0  # font-size abaixo de 1px conta como oculto (R26)
+_FONT_MIN_PT = 0.75  # 1px = 0,75pt
 
 
-def _zero_declared(style: str) -> bool:
+def _unescape_css(match: re.Match[str]) -> str:
+    code = match.group(1)
+    if code is None:
+        return match.group(2)
+    value = int(code, 16)
+    return chr(value) if 0 < value <= 0x10FFFF and not 0xD800 <= value <= 0xDFFF else "\ufffd"
+
+
+def _clean_css(style: str) -> str:
+    """Minúsculas, sem comentários e com escapes `\\30 ` resolvidos (como o navegador lê)."""
+    return _CSS_ESCAPE_RE.sub(_unescape_css, _CSS_COMMENT_RE.sub("", style)).lower()
+
+
+def _is_small(number: float, unit: str, prop: str) -> bool:
+    """Valor pequeno demais para ler: font-size abaixo de 1px (0,75pt); resto abaixo de 0,01."""
+    if prop == "font-size":
+        if unit == "px":
+            return number < _FONT_MIN_PX
+        if unit == "pt":
+            return number < _FONT_MIN_PT
+    return number < _ZERO_BELOW
+
+
+def _expression_is_zero(value: str, prop: str) -> bool:
+    """`calc/min/max/clamp(...)` em que TODOS os termos são zero; qualquer outra coisa não é."""
+    terms: list[tuple[float, str]] = []
+    pos = 0
+    while pos < len(value):
+        match = _CSS_EXPR_TOKEN_RE.match(value, pos)
+        if match is None:
+            return False  # `var(...)`, `attr(...)`, palavras: não dá para saber
+        if match.group(1) is not None:
+            terms.append((float(match.group(1)), match.group(2)))
+        pos = match.end()
+    return bool(terms) and all(n >= 0 and _is_small(n, u, prop) for n, u in terms)
+
+
+def _hidden_value(value: str, prop: str) -> bool | None:
+    """Verdadeiro/falso se o valor oculta; None se é inválido (o navegador ignora a declaração)."""
+    value = value.strip()
+    if _CSS_MATH_START_RE.match(value):
+        return _expression_is_zero(value, prop)
+    match = _CSS_NUMBER_RE.match(value)
+    if match is None:
+        return False
+    number = float(match.group())
+    if prop == "font-size" and number < 0:
+        return None  # font-size negativo é inválido
+    return _is_small(number, _CSS_UNIT_RE.match(value, match.end()).group(), prop)  # type: ignore[union-attr]
+
+
+def _font_shorthand_hidden(value: str) -> bool | None:
+    """`font: [estilo] [peso] tamanho[/altura] família`: o tamanho é o primeiro número com unidade
+    (ou o zero sem unidade); um número inteiro sem unidade e diferente de zero é peso."""
+    for token in value.split():
+        head = token.partition("/")[0]
+        match = _CSS_NUMBER_RE.match(head)
+        if match is None:
+            if _CSS_MATH_START_RE.match(head):
+                return _hidden_value(head, "font-size")
+            continue
+        if head == match.group() and float(head) != 0:
+            continue  # peso (700): segue procurando o tamanho
+        return _hidden_value(head, "font-size")
+    return False
+
+
+def _zero_hides(style: str) -> bool:
+    """Verdadeiro se, depois da cascata, font-size/opacity/font ficam ilegíveis (R26); linear.
+
+    Vale a última declaração; `!important` só perde para outro `!important` posterior; valor
+    inválido é ignorado. `font` e `font-size` disputam o mesmo tamanho.
+    """
+    state: dict[str, tuple[bool, bool]] = {}  # chave -> (oculto, importante)
     for declaration in style.split(";"):
         name, sep, value = declaration.partition(":")
-        if not sep or "".join(name.split()) not in ("font-size", "opacity"):
+        if not sep:
             continue
-        match = _NUMBER_RE.match(value.strip())
-        if match is not None and float(match.group()) == 0:
-            return True
-    return False
+        name = "".join(name.split())
+        value, bang, flag = value.partition("!")
+        important = bool(bang) and flag.strip().startswith("important")
+        key = "size" if name in ("font-size", "font") else name
+        if name == "font-size":
+            hidden = _hidden_value(value, "font-size")
+        elif name == "opacity":
+            hidden = _hidden_value(value, "opacity")
+        elif name == "font":
+            hidden = _font_shorthand_hidden(value)
+        else:
+            continue
+        if hidden is None:
+            continue
+        previous = state.get(key)
+        if previous is not None and previous[1] and not important:
+            continue
+        state[key] = (hidden, important)
+    return any(hidden for hidden, _ in state.values())
 
 
 def _hidden_here(node: LexborNode) -> bool:
@@ -104,9 +207,9 @@ def _hidden_here(node: LexborNode) -> bool:
         return True
     style = attrs.get("style")
     if style:
-        style = style.lower()
-        compact = "".join(style.split())
-        return any(m in compact for m in _HIDDEN_STYLES) or _zero_declared(style)
+        css = _clean_css(style)
+        compact = "".join(css.split())
+        return any(m in compact for m in _HIDDEN_STYLES) or _zero_hides(css)
     return False
 
 

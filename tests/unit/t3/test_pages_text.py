@@ -42,6 +42,17 @@ def test_tag_removida(fragment: str) -> None:
         'style="opacity: 0.0"',
         'style="  DISPLAY : NONE  "',
         'style="Font-Size : 0px"',
+        'style="opacity:0.009"',
+        'style="opacity:1e-9"',
+        'style="opacity:-1"',
+        'style="font-size:0.001px"',
+        'style="font-size:0.5px"',
+        'style="font-size:calc(0px)"',
+        'style="font-size:min(0px,0px)"',
+        'style="font:0/0 a"',
+        'style="display:/**/none"',
+        'style="/*x*/opacity:0"',
+        'style="display:n\\6f ne"',
     ],
 )
 def test_marca_de_ocultacao(attrs: str) -> None:
@@ -50,6 +61,11 @@ def test_marca_de_ocultacao(attrs: str) -> None:
 
 def test_descendente_de_oculto_some() -> None:
     assert _body("<div hidden><p><b>SEGREDO</b></p></div><p>ok</p>") == "ok"
+
+
+def test_h1_com_opacidade_minima_nao_vira_heading() -> None:
+    page = extract_visible_text('<h1 style="opacity:0.009">Empresa Exemplo Niteroi/RJ</h1>')
+    assert page.headings == ()
 
 
 def test_opacidade_parcial_fica() -> None:
