@@ -1,4 +1,4 @@
-"""Avaliação de domínios contra o golden (stub da Fase 0; T3 substitui). Spec 00, §5.9."""
+"""Avaliação de domínios contra o golden (R51, R52). Spec 00, §5.9; spec 03, §6.8."""
 
 import csv
 from collections.abc import Mapping, Sequence
@@ -7,15 +7,38 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.errors import PermanentError
+from app.core.logging import get_logger
 from app.core.normalize import CnpjError, normalize_cnpj, registrable_domain
+from app.domain.constants import OPERATION_MATCH, OPERATION_SEARCH
 from app.domain.deps import Deps
 from app.domain.enums import CompanyDomainState, DecidedBy, DomainLinkStatus
 from app.domain.models import EvalReport
+from app.repositories.companies import get_company_by_cnpj
+from app.repositories.models import (
+    CompanyDomainRow,
+    CompanyRow,
+    DomainRow,
+    JobItemRow,
+    ProviderUsageRow,
+)
+
+logger = get_logger(__name__)
 
 
 async def evaluate_domains(deps: Deps, *, golden: Path) -> EvalReport:
-    raise NotImplementedError("T3: evaluate_domains")
+    """Mede o que está no banco (R51). Não roda etapa, não chama provedor, não grava nada."""
+    rows = load_golden(golden)
+    async with deps.session_factory() as session, session.begin():
+        company_ids, links, states, cost = await _ler_banco(session, [row.cnpj for row in rows])
+    for row in rows:
+        if row.cnpj not in company_ids:
+            # Só a linha: o CNPJ da amostra não vai para o log.
+            logger.info("eval.company_missing", extra={"line": row.line})
+    return compute_report(rows, company_ids, links, states, cost)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +56,68 @@ class EvalLink:
     fqdn: str
     status: DomainLinkStatus
     decided_by: DecidedBy | None
+
+
+async def _ler_banco(
+    session: AsyncSession, cnpjs: Sequence[str]
+) -> tuple[dict[str, UUID], list[EvalLink], dict[UUID, CompanyDomainState], Decimal]:
+    """Lê, só em leitura, o que `compute_report` precisa das empresas que existem no banco."""
+    company_ids: dict[str, UUID] = {}
+    for cnpj in dict.fromkeys(cnpjs):
+        company = await get_company_by_cnpj(session, cnpj)
+        if company is not None:
+            company_ids[cnpj] = company.id
+    ids = list(company_ids.values())
+    if not ids:
+        return company_ids, [], {}, Decimal(0)
+
+    link_rows = (
+        await session.execute(
+            select(
+                CompanyDomainRow.company_id,
+                CompanyDomainRow.status,
+                CompanyDomainRow.decided_by,
+                DomainRow.fqdn,
+            )
+            .join(DomainRow, DomainRow.id == CompanyDomainRow.domain_id)
+            .where(CompanyDomainRow.company_id.in_(ids))
+        )
+    ).all()
+    links = [
+        EvalLink(
+            company_id=row.company_id,
+            fqdn=row.fqdn,
+            status=row.status,
+            decided_by=row.decided_by,
+        )
+        for row in link_rows
+    ]
+
+    state_rows = (
+        await session.execute(
+            select(CompanyRow.id, CompanyRow.domain_state).where(CompanyRow.id.in_(ids))
+        )
+    ).all()
+    states = {row.id: row.domain_state for row in state_rows}
+
+    # R51: custo de busca e matcher dos jobs que têm item de empresa de `total`.
+    job_ids = select(JobItemRow.job_id).where(JobItemRow.company_id.in_(ids))
+    cost_sum: Decimal | None = (
+        await session.execute(
+            select(
+                func.sum(
+                    func.coalesce(
+                        ProviderUsageRow.actual_cost_usd, ProviderUsageRow.estimated_cost_usd
+                    )
+                )
+            ).where(
+                ProviderUsageRow.operation.in_((OPERATION_SEARCH, OPERATION_MATCH)),
+                ProviderUsageRow.job_id.in_(job_ids),
+            )
+        )
+    ).scalar_one()
+    cost = Decimal(0) if cost_sum is None else Decimal(cost_sum)
+    return company_ids, links, states, cost
 
 
 _GOLDEN_COLUMNS = ("cnpj", "expected_domain")

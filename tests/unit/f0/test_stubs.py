@@ -96,12 +96,6 @@ N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] =
         "T2",
         lambda f, d: f(d, directory=Path("."), snapshot="2026-12"),
     ),
-    (
-        "app.services.domain_discovery.evaluation",
-        "evaluate_domains",
-        "T3",
-        lambda f, d: f(d, golden=Path("golden.csv")),
-    ),
     ("app.providers.search.factory", "build_search_provider", "T3", lambda f, d: f(d.settings)),
     ("app.providers.llm.factory", "build_company_matcher", "T3", lambda f, d: f(d.settings)),
 ]

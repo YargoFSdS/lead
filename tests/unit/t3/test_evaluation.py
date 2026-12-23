@@ -3,18 +3,27 @@
 A impressão digital das regras (R53) fica em `test_rules_fingerprint.py` (T3-48).
 """
 
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
 
 from app.core.errors import PermanentError
+from app.domain.deps import Deps
 from app.domain.enums import CompanyDomainState, DecidedBy, DomainLinkStatus
+from app.services.domain_discovery import evaluation
 from app.services.domain_discovery.evaluation import (
     EvalLink,
     GoldenRow,
     compute_report,
+    evaluate_domains,
     load_golden,
 )
 
@@ -270,3 +279,90 @@ def test_load_golden_erro_de_formato_traz_so_o_numero_da_linha(
 
     assert excinfo.value.code == "DOMAIN_GOLDEN_INVALID"
     assert str(excinfo.value) == f"linha {linha_esperada}"
+
+
+# ---------- evaluate_domains: só lê, sem provedor (R51) ----------
+
+
+class _SessaoQueNaoEscreve:
+    """Sessão dublê: qualquer escrita ou flush falha o teste."""
+
+    def add(self, _obj: object) -> None:
+        raise AssertionError("evaluate_domains não pode escrever")
+
+    async def flush(self) -> None:
+        raise AssertionError("evaluate_domains não pode dar flush")
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[None]:
+        yield None
+
+
+def _fabrica_de_sessao() -> Callable[[], AbstractAsyncContextManager[_SessaoQueNaoEscreve]]:
+    sessao = _SessaoQueNaoEscreve()
+
+    @asynccontextmanager
+    async def _abre() -> AsyncIterator[_SessaoQueNaoEscreve]:
+        yield sessao
+
+    return _abre
+
+
+def _deps_com_provedores_espiados(session_factory: Any) -> Deps:
+    return Deps(
+        settings=MagicMock(),
+        clock=MagicMock(),
+        session_factory=session_factory,
+        tariffs=MagicMock(),
+        search=MagicMock(),
+        matcher=MagicMock(),
+        email_verifier=MagicMock(),
+        fetcher=MagicMock(),
+        dns=MagicMock(),
+        classifier=MagicMock(),
+        suppression=MagicMock(),
+        budget=MagicMock(),
+        rate_limits=MagicMock(),
+        review_applier=MagicMock(),
+    )
+
+
+def test_evaluate_domains_nao_escreve_nem_toca_provedores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def leitura_falsa(_session: object, _cnpjs: Sequence[str]) -> Any:
+        return {"11222333000181": UUID(int=1)}, [], {}, Decimal("0")
+
+    monkeypatch.setattr(evaluation, "_ler_banco", leitura_falsa)
+    caminho = _golden(tmp_path, "cnpj,expected_domain\n11.222.333/0001-81,dominio1.example\n")
+    deps = _deps_com_provedores_espiados(_fabrica_de_sessao())
+
+    report = asyncio.run(evaluate_domains(deps, golden=caminho))
+
+    assert report.total == 1
+    for provedor in (deps.search, deps.matcher, deps.fetcher, deps.budget):
+        assert provedor.mock_calls == []
+
+
+def test_evaluate_domains_cnpj_ausente_loga_linha_sem_cnpj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def leitura_falsa(_session: object, _cnpjs: Sequence[str]) -> Any:
+        return {"11222333000181": UUID(int=1)}, [], {}, Decimal("0")
+
+    monkeypatch.setattr(evaluation, "_ler_banco", leitura_falsa)
+    caminho = _golden(
+        tmp_path,
+        "cnpj,expected_domain\n11.222.333/0001-81,dominio1.example\n22.333.444/0001-81,\n",
+    )
+    deps = _deps_com_provedores_espiados(_fabrica_de_sessao())
+
+    with caplog.at_level(logging.INFO):
+        report = asyncio.run(evaluate_domains(deps, golden=caminho))
+
+    assert report.total == 1
+    ausentes = [r for r in caplog.records if r.getMessage() == "eval.company_missing"]
+    assert [getattr(r, "line", None) for r in ausentes] == [3]
+    textos = " ".join(r.getMessage() + " " + str(r.__dict__) for r in caplog.records)
+    assert "22333444000181" not in textos
+    assert "22.333.444/0001-81" not in textos
