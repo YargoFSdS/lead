@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import uuid
+
+import pytest
 
 from app.domain.models import SearchResult
 from app.repositories.models import CompanyRow
@@ -10,6 +13,7 @@ from app.services.domain_discovery.blocklist import BlockCategory, Blocklist
 from app.services.domain_discovery.search_flow import build_queries, filter_results
 
 CNPJ = "11222333000181"
+CNPJ_FORMATTED = "11.222.333/0001-81"
 BLOCKLIST = Blocklist({"rede-social.example": BlockCategory.SOCIAL})
 
 
@@ -122,3 +126,32 @@ def test_filtro_descarta_repeticoes_e_urls_invalidas() -> None:
 def test_filtro_corta_no_limite() -> None:
     urls = [f"https://site{i}.example/" for i in range(8)]
     assert _filter(urls, limit=5) == [f"site{i}.example" for i in range(5)]
+
+
+_PHONE_LIKE = re.compile(r"\d(?:[\s.\-/()]*\d){7,}")
+
+
+@pytest.mark.parametrize(
+    ("trade", "expected"),
+    [
+        ("DISK GAS 21 99999-8888", "DISK GAS"),
+        ("DISK GAS +55 21 99999-8888", "DISK GAS"),
+        ("JOAO SILVA joao.silva@gmail.com", "JOAO SILVA"),
+        ("JOAO SILVA JOAO.SILVA@GMAIL.COM", "JOAO SILVA"),
+        ("JOSE (21) 3333-4444 ME", "JOSE"),
+        ("(21) 3333-4444 Padaria Central", "Padaria Central"),
+        ("Padaria Central 2133334444", "Padaria Central"),
+    ],
+)
+def test_consulta_nao_leva_telefone_nem_email_do_nome(trade: str, expected: str) -> None:
+    company = _company(legal=trade, trade=trade, city=None, state=None)
+    built = build_queries(company, max_queries=2)
+    assert built[0] == expected
+    for query in built:
+        assert "@" not in query
+        assert _PHONE_LIKE.search(query.replace(CNPJ_FORMATTED, "")) is None
+
+
+def test_nome_so_com_contato_nao_gera_consulta() -> None:
+    company = _company(legal="(21) 99999-8888", trade="a@b.com", city=None, state=None)
+    assert build_queries(company, max_queries=2) == []

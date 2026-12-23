@@ -16,7 +16,12 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
-from app.core.errors import ProviderAuthError, RetryableError
+from app.core.errors import (
+    BudgetExceededError,
+    ProviderAuthError,
+    ProviderTimeoutError,
+    RetryableError,
+)
 from app.domain.enums import (
     CompanyDomainState,
     DecidedBy,
@@ -34,6 +39,7 @@ from app.repositories.models import CompanyDomainRow, CompanyRow, DomainRow
 from app.services.domain_discovery.paid_handler import DomainPaidHandler
 from tests.acceptance.t3.test_matching_service_db import _elegivel
 from tests.conftest import TEST_NOW, Fakes
+from tests.fixtures.t3.sites import register_site
 
 Run = Callable[..., Any]
 MakeCompany = Callable[..., CompanyRow]
@@ -394,3 +400,34 @@ def test_time_budget_after_answered_search_does_not_raise_and_marks_searched(
     assert fakes.matcher.calls == []
     assert _reload(db_session, run, company).last_search_at is not None
     assert any(r.getMessage() == "domain.time_budget_gave_up" for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ProviderTimeoutError("", error_code="MATCHER_UNAVAILABLE"),
+        BudgetExceededError("sem saldo"),
+    ],
+)
+def test_busca_paga_nao_repete_quando_matcher_do_passo_6_falha(
+    company: CompanyRow,
+    handlers: dict[Step, Any],
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+    failure: Exception,
+) -> None:
+    """R37/R56: `last_search_at` fica gravado logo após a busca respondida."""
+    host = "empresa-exemplo.example"
+    register_site(fakes.fetcher, host, "so_nome_com_localidade")
+    fakes.search.set_default([SearchResult(position=1, url=f"https://{host}/")])
+    fakes.matcher.fail_next(failure)
+    fakes.matcher.set_decision(host, MatchDecision.REJECTED)
+
+    with pytest.raises(type(failure)):
+        _handle(handlers, run, company, llm=True)
+    assert len(fakes.search.calls) == 1
+    assert _reload(db_session, run, company).last_search_at is not None
+
+    _handle(handlers, run, company, llm=True)  # retentativa
+    assert len(fakes.search.calls) == 1

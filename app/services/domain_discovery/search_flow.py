@@ -14,6 +14,7 @@ from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS, OPERATION_SEARCH
 from app.domain.deps import Deps
 from app.domain.enums import DomainLinkKind, DomainLinkStatus, DomainSource
 from app.domain.models import SearchResult, StepContext
+from app.repositories import companies as companies_repo
 from app.repositories.models import CompanyRow
 from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import Blocklist
@@ -21,11 +22,13 @@ from app.services.domain_discovery.candidates import Candidate
 from app.services.domain_discovery.constants import SEARCH_MAX_CANDIDATES, SEARCH_RESULT_LIMIT
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
 from app.services.domain_discovery.heuristic import LEGAL_SUFFIXES
+from app.services.domain_discovery.name_similarity import redact_contacts
 from app.services.domain_discovery.step_common import TimeBudget, add_counters
 
 logger = logging.getLogger(__name__)
 
 _WORD = re.compile(r"[^\W_]+")
+_MARKER = re.compile(r"\[(?:email|telefone|documento)\]")
 _SUFFIXES: tuple[tuple[str, ...], ...] = tuple(
     sorted((tuple(s.split()) for s in LEGAL_SUFFIXES), key=len, reverse=True)
 )
@@ -37,10 +40,13 @@ def _fold(word: str) -> str:
 
 
 def _search_name(raw: str | None) -> str:
-    """R33: sem CPF e sem sufixos societários do fim; acentos e maiúsculas preservados."""
+    """R33: sem CPF, e-mail e telefone (removidos, não mascarados) nem sufixos do fim.
+
+    Acentos e maiúsculas preservados.
+    """
     if not raw:
         return ""
-    text = strip_cpf(raw)
+    text = strip_cpf(_MARKER.sub(" ", redact_contacts(raw)))
     matches = list(_WORD.finditer(text))
     tokens = [_fold(m.group()) for m in matches]
     end = len(tokens)
@@ -187,7 +193,10 @@ async def run_search(
     is_free_email: Callable[[str], bool],
     budget: TimeBudget,
 ) -> SearchOutcome:
-    """R32–R37: consulta, filtra e avalia até o primeiro CONFIRMED. Não grava estado."""
+    """R32–R37: consulta, filtra e avalia até o primeiro CONFIRMED.
+
+    Só grava `last_search_at`, logo após a primeira busca respondida.
+    """
     counters: dict[str, int] = {}
     answered = False
     plan = build_queries(company, max_queries=deps.settings.max_searches_per_company)
@@ -199,6 +208,9 @@ async def run_search(
         add_counters(counters, {"search.requests": 1})
         results = await _call_search(deps, ctx, query)
         answered = True
+        # R37/R56: a busca paga já foi liquidada; lembra dela antes de qualquer outra falha.
+        async with deps.session_factory() as session, session.begin():
+            await companies_repo.mark_searched(session, company.id, now=deps.clock.now())
         candidates = await _candidates_of(
             deps, company, results, blocklist=blocklist, is_free_email=is_free_email
         )
