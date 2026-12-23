@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import BinaryIO, Literal
 from uuid import UUID
 
+from app.api.post_import import PostImportResult
 from app.core.errors import PermanentError
 from app.core.hashing import sha256_hex
 from app.domain.deps import Deps
@@ -135,3 +136,22 @@ class FakeScore:
         if self.modo == "confiança":
             return round(data.department_confidence * 100)
         return self.valor
+
+
+@dataclass
+class FakePostImport:
+    """Substitui `after_companies_import` (spec 08, R4 item 8) em `ApiServices`.
+
+    `modo="nao_reconhece"` (padrão) devolve `registry_loaded=False`; `"carrega"` devolve True;
+    `"falha"` levanta `PermanentError` com `codigo`, sem gravar nada.
+    """
+
+    modo: Literal["nao_reconhece", "carrega", "falha"] = "nao_reconhece"
+    codigo: str = ""
+    calls: list[UUID] = field(default_factory=list)
+
+    async def __call__(self, deps: Deps, *, import_id: UUID, stream: BinaryIO) -> PostImportResult:
+        self.calls.append(import_id)
+        if self.modo == "falha":
+            raise PermanentError("", error_code=self.codigo)
+        return PostImportResult(registry_loaded=self.modo == "carrega")
