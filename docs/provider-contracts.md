@@ -24,6 +24,16 @@ A preencher pela T3 a partir da spec `03-dominio.md`.
 ## OpenAI — CompanyMatcher
 A preencher pela T3.
 
+## Ollama (modelo local) — CompanyMatcher
+- Decisão do dono, 2026-12-23 (spec 03 R54a): alternativa sem custo e sem cartão à OpenAI.
+- Fonte: documentação do Ollama, "OpenAI compatibility" (`docs/api/openai-compatibility.mdx`) e "Structured outputs" (`docs/capabilities/structured-outputs.mdx`), lidas via Context7 em 2026-12-23.
+- `POST /v1/chat/completions` aceita `model`, `messages`, `temperature`, `max_completion_tokens` e `response_format` com JSON Schema (saída estruturada por gramática no llama.cpp). `POST /v1/responses` existe desde a 0.13.3, mas **não** lista `text.format`: por isso o cliente usa chat completions.
+- Versão em produção: imagem `ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d` (0.40.25).
+- Destino: `http://ollama:11434/v1`, só na rede interna `llm` do Compose. Sem chave (o SDK exige um valor; enviamos `"ollama"`, que o servidor ignora).
+- Modelo: `qwen2.5:7b` (4,7 GB em disco, ≈ 7 GB de RAM). Medido na VPS (EPYC, 6 CPUs, AVX-512): ≈ 10–11 s por chamada do matcher com o prompt de sistema em cache; primeira carga ≈ 70 s (`OLLAMA_KEEP_ALIVE=-1` mantém carregado).
+- Custo: zero por chamada; a tarifa `ollama/match` registra US$ 0,000001 só porque o carregador recusa zero para provedor real.
+- O que nunca sai do servidor: tudo; o modelo roda na própria VPS.
+
 ## MillionVerifier — EmailVerifier
 A preencher pela T6 a partir da spec `06-validacao.md`.
 

@@ -45,7 +45,7 @@ class Settings(BaseSettings):
 
     search_provider: Literal["fake", "brave"] = "fake"
     brave_api_key: SecretStr = SecretStr("")
-    llm_provider: Literal["fake", "openai"] = "fake"
+    llm_provider: Literal["fake", "openai", "ollama"] = "fake"
     llm_model: str = ""
     openai_api_key: SecretStr = SecretStr("")
     email_verifier_provider: Literal["fake", "millionverifier"] = "fake"
@@ -83,15 +83,18 @@ class Settings(BaseSettings):
             (self.email_verifier_provider, self.millionverifier_api_key),
         )
         for provedor, chave in pares:
-            if provedor != "fake" and (
+            # ollama é local e gratuito: sem chave e sem allow_paid_providers (spec 03, R54a).
+            if provedor not in ("fake", "ollama") and (
                 not self.allow_paid_providers or not chave.get_secret_value()
             ):
                 raise ValueError(
                     "CONFIG_PAID_PROVIDER_NOT_ALLOWED: provedor real exige chave "
                     "e ALLOW_PAID_PROVIDERS=true"
                 )
-        if self.llm_provider == "openai" and self.llm_model == "":
-            raise ValueError("CONFIG_LLM_MODEL_REQUIRED: LLM_MODEL é obrigatório com openai")
+        if self.llm_provider in ("openai", "ollama") and self.llm_model == "":
+            raise ValueError(
+                "CONFIG_LLM_MODEL_REQUIRED: LLM_MODEL é obrigatório com openai e ollama"
+            )
         if self.app_env == "production":
             pepper = self.suppression_pepper.get_secret_value().strip()
             if not (

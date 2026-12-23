@@ -44,6 +44,12 @@ def test_openai_devolve_matcher_real_sem_vazar_a_chave() -> None:
     assert CHAVE not in repr(matcher)
 
 
+def test_ollama_devolve_matcher_real_sem_chave() -> None:
+    matcher = build_company_matcher(_settings(llm_provider="ollama", llm_model="qwen2.5:7b"))
+    assert isinstance(matcher, LlmCompanyMatcher)
+    assert matcher.name == "ollama"
+
+
 @pytest.mark.parametrize("valor", ["fake", "desconhecido"])
 def test_busca_nao_suportada(valor: str) -> None:
     with pytest.raises(ConfigError) as info:

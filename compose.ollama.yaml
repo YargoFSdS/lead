@@ -1,0 +1,33 @@
+# Modelo de IA local para o matcher (spec 03 R54a, decisão do dono 2026-12-23).
+# Uso: acrescente ":compose.ollama.yaml" ao COMPOSE_FILE do .env e LLM_PROVIDER=ollama, LLM_MODEL=qwen2.5:7b.
+# A rede `llm` é interna: o Ollama não tem saída para a internet nem porta publicada; só o worker o alcança.
+# Baixar ou trocar o modelo é passo de operação (o serviço não tem saída):
+#   docker run --rm -v ollama_models:/root/.ollama --entrypoint sh ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d -c "ollama serve & sleep 3; ollama pull qwen2.5:7b"
+services:
+  ollama:
+    image: ollama/ollama@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d  # 0.40.25
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "-1"       # modelo fica carregado: a primeira carga leva ~70 s
+      OLLAMA_NUM_PARALLEL: "1"      # CPU: uma resposta por vez (o worker também limita a 1)
+    volumes:
+      - ollama_models:/root/.ollama
+    networks: [llm]
+    cpus: "6"
+    mem_limit: 12g
+    restart: unless-stopped
+
+  worker:
+    networks: [llm]                 # somada às redes do compose.yaml (db_worker, egress)
+    depends_on:
+      ollama:
+        condition: service_started
+
+networks:
+  llm:
+    internal: true
+
+volumes:
+  ollama_models:
+    external: true
+    name: ollama_models
