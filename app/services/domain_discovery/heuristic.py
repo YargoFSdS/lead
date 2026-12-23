@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from app.core.normalize import strip_cpf
+from app.core.normalize import is_free_email_domain, strip_cpf
 from app.services.domain_discovery.constants import MIN_LABEL_CHARS
 
 # Listas públicas: entram na impressão digital das regras (T3-48, R53).
@@ -63,7 +63,6 @@ STOPWORDS: tuple[str, ...] = ("de", "da", "do", "das", "dos", "e", "em", "para",
 
 _ELEVEN_DIGITS = re.compile(r"[0-9]{11}")
 _MARKER = re.compile(r"\[(?:email|telefone|documento)\]")
-_PHONE_DIGITS = 8  # chunk com tantos dígitos (mesmo colados a letras) é descartado inteiro
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _VALID_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 # Sufixos mais longos primeiro, para que "s a" seja testado antes de "a".
@@ -72,21 +71,63 @@ _SUFFIXES_BY_LENGTH: tuple[tuple[str, ...], ...] = tuple(
 )
 
 
+_AT_ENCODED = re.compile(r"%40|&#0*64;|&#x0*40;", re.IGNORECASE)
+_AT_WORDS = frozenset({"arroba", "at"})
+_AT_BRACKETED = re.compile(r"\[at\]|\(at\)", re.IGNORECASE)
+_DOT_LIKE = str.maketrans({",": ".", ";": ".", "。": ".", "｡": ".", "．": "."})
+_MAX_CHUNK_DIGITS = 3  # pedaço com 4+ dígitos nunca é nome
+_NAME_PHONE_DIGITS = 8  # nome com tantos dígitos somados perde todo pedaço com dígito
+
+
+def _is_free_domain_chunk(chunk: str) -> bool:
+    """O pedaço é, ou termina em, domínio de e-mail gratuito ("gmail.com", "silva2gmail.com")."""
+    text = chunk.lower().translate(_DOT_LIKE).strip(".()[]<>\"'")
+    if "." not in text:
+        return False
+    return any(is_free_email_domain(text[k:]) for k in range(len(text)))
+
+
+def _drop_email_like(chunks: list[str]) -> list[str]:
+    """Descarta pedaços de e-mail fora do padrão (sem TLD, com espaço, ofuscado) e vizinhos."""
+    drop: set[int] = set()
+    for i, chunk in enumerate(chunks):
+        low = chunk.lower()
+        if "@" in chunk or _AT_BRACKETED.search(chunk):
+            drop.add(i)
+            if chunk.startswith("@") or low.startswith(("[at]", "(at)")) or chunk == "@":
+                drop.add(i - 1)
+            if chunk.endswith("@") or low.endswith(("[at]", "(at)")) or chunk == "@":
+                drop.add(i + 1)
+        elif low.strip(".,;:") in _AT_WORDS:
+            drop.update((i - 1, i, i + 1))
+        elif _is_free_domain_chunk(chunk):
+            drop.update((i - 1, i))
+    return [c for i, c in enumerate(chunks) if i not in drop]
+
+
 def sanitize_name(raw: str) -> str:
     """R8/R33: tira CPF, e-mail e telefone do nome (removidos, não mascarados).
 
-    Chunks (separados por espaço) com 8+ dígitos somados são descartados inteiros, para que
-    nenhum pedaço de telefone sobreviva, mesmo colado a letras ("Fone2132221234", "1234zap").
+    Depois do NFKC, todo pedaço (separado por espaço) com "@" sai, junto com os vizinhos quando o
+    "@" está solto ou na borda; "X arroba|at|[at]|(at) Y" e domínio de e-mail gratuito (com o
+    pedaço anterior) também. Pedaço com 4+ dígitos sai sempre; com 8+ dígitos somados no nome,
+    sai todo pedaço com dígito (telefone partido, mesmo colado a letras). Números curtos
+    ("Padaria 2 Irmãos", "Auto Center 24h") ficam.
     """
     # Import tardio: name_similarity importa este módulo.
     from app.services.domain_discovery.name_similarity import redact_contacts
 
+    text = unicodedata.normalize("NFKC", raw)
+    text = _AT_ENCODED.sub("@", text)
+    text = " ".join(_drop_email_like(text.split()))
+    chunks = [c for c in redact_contacts(text).split() if not _MARKER.search(c)]
+    total = sum(ch.isdigit() for c in chunks for ch in c)
     kept: list[str] = []
-    for chunk in redact_contacts(raw).split():
-        if _MARKER.search(chunk):
-            continue  # contato, sozinho ou colado a letras ("1234zap"): descarta o chunk inteiro
-        if sum(ch.isdigit() for ch in chunk) < _PHONE_DIGITS:
-            kept.append(chunk)
+    for chunk in chunks:
+        digits = sum(ch.isdigit() for ch in chunk)
+        if digits > _MAX_CHUNK_DIGITS or (digits and total >= _NAME_PHONE_DIGITS):
+            continue
+        kept.append(chunk)
     return strip_cpf(" ".join(kept))
 
 

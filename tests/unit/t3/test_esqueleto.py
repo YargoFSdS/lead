@@ -57,7 +57,7 @@ def test_modulo_importa(modulo: str) -> None:
 
 
 CONSTANTES: list[tuple[str, Any]] = [
-    ("RULE_VERSION", "t3-rules-2"),
+    ("RULE_VERSION", "t3-rules-3"),
     ("HEURISTIC_TLDS", (".com.br", ".com")),
     ("MIN_LABEL_CHARS", 4),
     ("IDENTITY_MAX_PAGES", 4),

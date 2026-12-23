@@ -4,7 +4,7 @@ import json
 
 from app.domain.enums import DomainSource
 
-RULE_VERSION = "t3-rules-2"
+RULE_VERSION = "t3-rules-3"
 HEURISTIC_TLDS: tuple[str, ...] = (".com.br", ".com")
 MIN_LABEL_CHARS = 4
 IDENTITY_MAX_PAGES = 4  # e nunca mais que settings.max_pages_per_domain
@@ -28,7 +28,7 @@ STRONG_SOURCES: frozenset[DomainSource] = frozenset(
     {DomainSource.INFORMED, DomainSource.IMPORT_EMAIL, DomainSource.REGISTRY_EMAIL}
 )
 
-RULES_FINGERPRINT = "fd3cc867208b983a91b5de2c822f4e5b4fac118c99a15178e32045cebad84259"  # R53
+RULES_FINGERPRINT = "d5bf017e7123fe95c6206c0737cb43617775734442fde9094a77618848de90db"  # R53
 
 
 def rules_fingerprint() -> str:

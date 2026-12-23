@@ -11,6 +11,7 @@ from app.services.domain_discovery.heuristic import (
     generate_candidates,
     generate_labels,
     normalize_name,
+    sanitize_name,
     strip_legal_suffixes,
 )
 
@@ -190,3 +191,66 @@ def test_nome_util_preservado_ao_tirar_email() -> None:
         "Fulano joao.silva@gmail.com", "Razao Qualquer Ltda", tlds=HEURISTIC_TLDS, limit=50
     )
     assert "fulano.com.br" in candidates
+
+
+_EMAIL_LEAKS = [
+    "Padoca JOAOSILVA@HOTMAIL",
+    "Padoca joao.silva@gmail.c",
+    "Padoca JOAO.SILVA @GMAIL.COM",
+    "Padoca joao.silva@ gmail.com",
+    "Padoca joao.silva@gmail,com",
+    "Padoca joao.silva arroba gmail.com",
+    "Padoca joao.silva(at)gmail.com",
+    "Padoca joao.silva [at] gmail.com",
+    "Padoca joao.silva at gmail.com",
+    "Padoca joao.silva%40gmail.com",
+    "Padoca joao.silva&#64;gmail.com",
+    "Padoca joao.silva@gmail。com",
+    "Padoca joao.silva＠gmail.com",
+    "Padoca JOAO.SILVA@GMAILCOM",
+    "Padoca joao.silva gmail.com",
+]
+
+_PHONE_LEAKS = [
+    "Padoca fone3222 final1234",
+    "Padoca a3222 b1234",
+    "Padoca ddd21 fone3222 final1234",
+    "Padoca 3222 1234",
+    "Padoca 21 3222 1234",
+]
+
+
+@pytest.mark.parametrize("trade_name", _EMAIL_LEAKS + _PHONE_LEAKS)
+def test_contato_fora_do_padrao_nao_vira_candidato(trade_name: str) -> None:
+    candidates = generate_candidates(
+        trade_name, "Razao Qualquer Ltda", tlds=HEURISTIC_TLDS, limit=50
+    )
+    assert "padoca.com.br" in candidates
+    for candidate in candidates:
+        assert not re.search(r"\d{4}", candidate)
+        assert not re.search(r"\d", candidate.removesuffix(".com.br").removesuffix(".com"))
+        for word in ("gmail", "hotmail", "arroba", "joao", "silva", "fone", "final"):
+            assert word not in candidate
+
+
+@pytest.mark.parametrize("trade_name", _EMAIL_LEAKS + _PHONE_LEAKS)
+def test_sanitize_name_nao_deixa_contato(trade_name: str) -> None:
+    assert sanitize_name(trade_name) == "Padoca"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Padaria 2 Irmãos", "Padaria 2 Irmãos"),
+        ("Auto Center 24h", "Auto Center 24h"),
+        ("3M do Brasil", "3M do Brasil"),
+        ("Loja 7 Mares", "Loja 7 Mares"),
+        ("Casa Mail Center", "Casa Mail Center"),
+    ],
+)
+def test_numeros_curtos_e_nomes_legitimos_preservados(raw: str, expected: str) -> None:
+    assert sanitize_name(raw) == expected
+
+
+def test_dominio_gratuito_colado_ao_texto_sai() -> None:
+    assert sanitize_name("Padoca Central JOAO.SILVA2GMAIL.COM") == "Padoca"
