@@ -19,7 +19,7 @@ from app.repositories.models import CompanyRow
 from app.services.company_matching.service import MatchingService
 from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import Blocklist, load_blocklist
-from app.services.domain_discovery.candidates import inherit_from_root
+from app.services.domain_discovery.candidates import inherit_from_root, revoke_lost_inheritance
 from app.services.domain_discovery.constants import RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator
 from app.services.domain_discovery.search_flow import run_search
@@ -59,6 +59,19 @@ class DomainPaidHandler:
             company = await companies_repo.get_company(session, ctx.company_id)
         if company is None:
             raise PermanentError("company not found", error_code="COMPANY_NOT_FOUND")
+        if company.eligibility is Eligibility.ELIGIBLE:
+            # R4: revoga a herança sem origem antes das pré-condições (o estado é recalculado).
+            async with deps.session_factory() as session, session.begin():
+                revoked = await revoke_lost_inheritance(
+                    session,
+                    company,
+                    blocklist=self._blocklist,
+                    now=deps.clock.now(),
+                    ttl_days=deps.settings.domain_ttl_days,
+                )
+            if revoked:
+                async with deps.session_factory() as session:
+                    company = await companies_repo.get_company(session, ctx.company_id) or company
         skip = self._precondition_skip(ctx, company)  # R31, passos 1 e 2
         if skip is not None:
             return skip

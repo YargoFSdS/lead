@@ -4,7 +4,7 @@ Esta classe nunca lê `deps.search`, `deps.matcher` nem `deps.budget` (R6).
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -36,6 +36,8 @@ from app.services.domain_discovery.candidates import (
     collect_known,
     inherit_from_root,
     precheck,
+    revoke_lost_inheritance,
+    with_revoked,
 )
 from app.services.domain_discovery.constants import HEURISTIC_TLDS, RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
@@ -47,6 +49,7 @@ from app.services.domain_discovery.step_common import (
     next_step_for,
     state_counter,
 )
+from app.services.domain_discovery.views import LinkView
 
 logger = logging.getLogger(__name__)
 
@@ -91,14 +94,26 @@ class DomainFreeHandler:
         now = deps.clock.now()
         async with deps.session_factory() as session:
             company = await companies_repo.get_company(session, ctx.company_id)
-            if company is None:
-                raise PermanentError("company not found", error_code="COMPANY_NOT_FOUND")
-            skip = await self._skip_reason(session, company, now)
+        if company is None:
+            raise PermanentError("company not found", error_code="COMPANY_NOT_FOUND")
+        revoked: list[LinkView] = []
+        if company.eligibility is Eligibility.ELIGIBLE:
+            # R4: a revogação vem antes do pulo da R1; o que ela revoga é reavaliado agora.
+            async with deps.session_factory() as session, session.begin():
+                revoked = await revoke_lost_inheritance(
+                    session,
+                    company,
+                    blocklist=self._blocklist,
+                    now=now,
+                    ttl_days=deps.settings.domain_ttl_days,
+                )
+        async with deps.session_factory() as session:
+            company = await companies_repo.get_company(session, ctx.company_id) or company
+            skip = None if revoked else await self._skip_reason(session, company, now)
         if skip is not None:  # R1
             return skip
         run = _Run(company=company, attempt=ctx.attempt, budget=budget)
-        known_count = await self._evaluate_known(run)
-        await self._inherit(run, grant=False)  # R4: desfaz herança sem origem original
+        known_count = await self._evaluate_known(run, revoked)
         inherited = 0
         if not await self._has_confirmed(company.id):
             inherited = await self._inherit(run, grant=True)  # R2, passo 2
@@ -147,7 +162,7 @@ class DomainFreeHandler:
             return None
         return StepResult(outcome=StepOutcome.SKIPPED, next_step=next_step_for(self.step, state))
 
-    async def _evaluate_known(self, run: _Run) -> int:
+    async def _evaluate_known(self, run: _Run, revoked: Sequence[LinkView] = ()) -> int:
         """R2, passo 1: a camada conhecida inteira, pulando o que está decidido (Reavaliação)."""
         deps = self._deps
         company = run.company
@@ -155,7 +170,9 @@ class DomainFreeHandler:
             links = await queries.known_links(session, company.id)
             contacts = await queries.registry_contact_email_domains(session, company.id)
             registry = await queries.registry_view(session, company.cnpj)
-        known = collect_known(links, contacts, registry, is_free_email=self._is_free_email)
+        known = with_revoked(
+            collect_known(links, contacts, registry, is_free_email=self._is_free_email), revoked
+        )
         evaluator = CandidateEvaluator(
             deps, blocklist=self._blocklist, is_free_email=self._is_free_email
         )

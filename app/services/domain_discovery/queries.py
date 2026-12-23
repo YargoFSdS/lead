@@ -1,10 +1,10 @@
 """Leituras próprias da T3 (somente select, sem escrita)."""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import (
@@ -25,7 +25,7 @@ from app.repositories.models import (
     EvidenceRow,
     RegistryRecordRow,
 )
-from app.services.domain_discovery.constants import STRONG_SOURCES
+from app.services.domain_discovery.constants import RULE_VERSION, STRONG_SOURCES
 from app.services.domain_discovery.views import EvidenceView, LinkView, RegistryView
 
 _INHERITED_REASON = "INHERITED_FROM_ROOT"
@@ -137,9 +137,27 @@ async def has_new_signal(session: AsyncSession, company_id: UUID, *, since: date
     return (await session.execute(contact_stmt)).first() is not None
 
 
+async def domain_links(
+    session: AsyncSession, company_id: UUID, domain_id: UUID
+) -> list[CompanyDomainRow]:
+    """Todos os vínculos da empresa com o domínio, de qualquer tipo."""
+    stmt = (
+        select(CompanyDomainRow)
+        .where(CompanyDomainRow.company_id == company_id, CompanyDomainRow.domain_id == domain_id)
+        .execution_options(populate_existing=True)
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def root_confirmed_links(
-    session: AsyncSession, cnpj_root: str, *, exclude_company_id: UUID
+    session: AsyncSession,
+    cnpj_root: str,
+    *,
+    exclude_company_id: UUID,
+    now: datetime,
+    ttl_days: int,
 ) -> list[LinkView]:
+    """Origens de herança (R4): originais, decididas por HUMAN, ou por RULE fresca e vigente."""
     stmt = (
         select(CompanyDomainRow, DomainRow)
         .join(DomainRow, DomainRow.id == CompanyDomainRow.domain_id)
@@ -152,6 +170,14 @@ async def root_confirmed_links(
             # sozinho não basta: a R20 (CNPJ_SAME_ROOT, lido na página) também o grava `true`.
             CompanyDomainRow.source != DomainSource.GROUP,
             ~CompanyDomainRow.reasons.contains([_INHERITED_REASON]),
+            or_(
+                CompanyDomainRow.decided_by == DecidedBy.HUMAN,
+                and_(
+                    CompanyDomainRow.decided_by == DecidedBy.RULE,
+                    CompanyDomainRow.rule_version == RULE_VERSION,
+                    CompanyDomainRow.checked_at > now - timedelta(days=ttl_days),
+                ),
+            ),
         )
         .order_by(DomainRow.fqdn, CompanyDomainRow.created_at)
     )

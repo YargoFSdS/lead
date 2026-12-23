@@ -38,7 +38,7 @@ from app.repositories.models import (
     RegistryRecordRow,
 )
 from app.services.domain_discovery import queries
-from app.services.domain_discovery.constants import STRONG_SOURCES
+from app.services.domain_discovery.constants import RULE_VERSION, STRONG_SOURCES
 from tests.conftest import TEST_NOW
 from tests.fixtures.cnpj import CnpjFactory
 
@@ -88,6 +88,8 @@ def _link(
         reasons=reasons or [],
         created_at=created_at,
         updated_at=created_at,
+        rule_version=RULE_VERSION if decided_by is not None else None,
+        checked_at=created_at if decided_by is not None else None,
     )
     db_session.add(row)
     run(db_session.flush())
@@ -363,7 +365,11 @@ def test_root_confirmed_links_traz_so_confirmados_da_outra_empresa(
     _link(db_session, run, company, propria)
     _link(db_session, run, outra_raiz, _domain(db_session, run, "outra-raiz.example"))
 
-    links = run(queries.root_confirmed_links(db_session, root, exclude_company_id=company.id))
+    links = run(
+        queries.root_confirmed_links(
+            db_session, root, exclude_company_id=company.id, now=TEST_NOW, ttl_days=90
+        )
+    )
 
     by_fqdn = {link.fqdn: link.domain_is_shared for link in links}
     assert by_fqdn == {"raiz-confirmado.example": False, "raiz-compartilhado.example": True}

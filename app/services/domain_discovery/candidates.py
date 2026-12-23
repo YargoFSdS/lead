@@ -143,12 +143,14 @@ async def _revoke_lost_origins(
     origins: set[tuple[UUID, DomainLinkKind]],
     *,
     now: datetime,
-) -> None:
+) -> list[LinkView]:
     """R4: herança sem origem original vira `REVIEW_REQUIRED` (`INHERITANCE_REVOKED`).
 
     `decide_link` não grava `CANDIDATE`; `rule_version` fica no valor "não definido", então o
-    vínculo não é fresco e a avaliação própria roda de novo (`is_decision_fresh`).
+    vínculo não é fresco e a avaliação própria roda de novo (`is_decision_fresh`). Devolve os
+    vínculos revogados agora.
     """
+    revoked: list[LinkView] = []
     for link in await queries.inherited_group_links(session, company.id):
         if (link.domain_id, link.kind) in origins:
             continue
@@ -167,6 +169,7 @@ async def _revoke_lost_origins(
             now=now,
         )
         if applied:
+            revoked.append(link)
             logger.info(
                 "domain.inheritance_revoked",
                 extra={
@@ -175,6 +178,68 @@ async def _revoke_lost_origins(
                     "fqdn": link.fqdn,
                 },
             )
+    return revoked
+
+
+async def _eligible_origins(
+    session: AsyncSession,
+    company: CompanyRow,
+    *,
+    blocklist: Blocklist,
+    now: datetime,
+    ttl_days: int,
+) -> list[LinkView]:
+    links = await queries.root_confirmed_links(
+        session, company.cnpj_root, exclude_company_id=company.id, now=now, ttl_days=ttl_days
+    )
+    return [
+        link
+        for link in links
+        if not link.domain_is_shared and blocklist.category_of(link.fqdn) is None
+    ]
+
+
+async def revoke_lost_inheritance(
+    session: AsyncSession,
+    company: CompanyRow,
+    *,
+    blocklist: Blocklist,
+    now: datetime,
+    ttl_days: int = 90,
+) -> list[LinkView]:
+    """R4: só revoga a herança sem origem original fresca; devolve o que foi revogado."""
+    eligible = await _eligible_origins(
+        session, company, blocklist=blocklist, now=now, ttl_days=ttl_days
+    )
+    return await _revoke_lost_origins(
+        session, company, {(link.domain_id, link.kind) for link in eligible}, now=now
+    )
+
+
+def with_revoked(known: list[KnownCandidate], revoked: Sequence[LinkView]) -> list[KnownCandidate]:
+    """R4: vínculo revogado entra na avaliação própria, só por regra (fonte `HEURISTIC`).
+
+    `HEURISTIC` não é origem forte (nunca confirma só pelo nome) e nunca é `GROUP`, então a
+    avaliação não reintroduz herança. Se o FQDN já é candidato conhecido, só soma o tipo.
+    """
+    result = list(known)
+    for link in revoked:
+        index = next((i for i, k in enumerate(result) if k.candidate.fqdn == link.fqdn), None)
+        if index is None:
+            result.append(
+                KnownCandidate(
+                    candidate=Candidate(
+                        fqdn=link.fqdn, source=DomainSource.HEURISTIC, kind=link.kind
+                    ),
+                    also_kinds=(),
+                )
+            )
+            continue
+        item = result[index]
+        if link.kind is item.candidate.kind or link.kind in item.also_kinds:
+            continue
+        result[index] = KnownCandidate(item.candidate, (*item.also_kinds, link.kind))
+    return result
 
 
 async def inherit_from_root(
@@ -193,26 +258,22 @@ async def inherit_from_root(
     `grant=False` só revoga. Sem evidência ligada (`attach_evidence` não é chamado). Devolve
     quantos vínculos ficaram herdados agora; rodar de novo não conta o que já estava herdado.
     """
-    links = await queries.root_confirmed_links(
-        session, company.cnpj_root, exclude_company_id=company.id
+    eligible = await _eligible_origins(
+        session, company, blocklist=blocklist, now=now, ttl_days=ttl_days
     )
-    eligible = [
-        link
-        for link in links
-        if not link.domain_is_shared and blocklist.category_of(link.fqdn) is None
-    ]
     await _revoke_lost_origins(
         session, company, {(link.domain_id, link.kind) for link in eligible}, now=now
     )
     inherited = 0
     for link in eligible if grant else ():
-        before = await company_domains_repo.get_link(session, company.id, link.domain_id, link.kind)
-        if (
-            before is not None
-            and before.status in (DomainLinkStatus.REJECTED, DomainLinkStatus.REVIEW_REQUIRED)
-            and is_decision_fresh(before, now=now, rule_version=RULE_VERSION, ttl_days=ttl_days)
+        own = await queries.domain_links(session, company.id, link.domain_id)
+        if any(
+            row.status in (DomainLinkStatus.REJECTED, DomainLinkStatus.REVIEW_REQUIRED)
+            and is_decision_fresh(row, now=now, rule_version=RULE_VERSION, ttl_days=ttl_days)
+            for row in own  # guarda por domínio, em qualquer tipo (sem eco entre tipos)
         ):
             continue
+        before = next((row for row in own if row.kind is link.kind), None)
         already = (
             before is not None
             and before.inherited

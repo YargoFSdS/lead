@@ -78,6 +78,7 @@ from app.repositories.types import ContactUpsert, LinkDecision, LinkProposal, Re
 from app.services.company_matching.llm_matcher import LlmCompanyMatcher
 from app.services.domain_discovery.blocklist import BlockCategory, Blocklist
 from app.services.domain_discovery.candidates import Candidate
+from app.services.domain_discovery.constants import RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationResult
 from app.services.domain_discovery.free_handler import DomainFreeHandler
 from app.services.domain_discovery.heuristic import generate_candidates
@@ -607,6 +608,7 @@ def _decide(
     status: DomainLinkStatus,
     decided_by: DecidedBy,
     reasons: tuple[str, ...] = (),
+    rule_version: str | None = None,
 ) -> None:
     decision = LinkDecision(
         company_id=company_id,
@@ -616,6 +618,7 @@ def _decide(
         status=status,
         decided_by=decided_by,
         reasons=reasons,
+        rule_version=rule_version,
     )
     applied = run(links_repo.decide_link(session, decision, now=now))
     assert applied, f"decisão do vínculo com {fqdn} não foi aplicada"
@@ -831,7 +834,7 @@ def _dado_vinculo_confirmado_por_cnpj(
     _decide(
         db_session, run, clock.now(), company_id, fqdn,
         source=DomainSource.INFORMED, status=DomainLinkStatus.CONFIRMED,
-        decided_by=DecidedBy.RULE, reasons=("CNPJ_EXACT",),
+        decided_by=DecidedBy.RULE, reasons=("CNPJ_EXACT",), rule_version=RULE_VERSION,
     )  # fmt: skip
     _recompute(db_session, run, clock.now(), company_id)
 

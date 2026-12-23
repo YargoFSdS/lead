@@ -36,6 +36,7 @@ from app.domain.enums import (
 from app.domain.models import JobOptions, SearchResult, StepContext, StepResult
 from app.repositories import companies as companies_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, DomainRow
+from app.services.domain_discovery.constants import RULE_VERSION
 from app.services.domain_discovery.paid_handler import DomainPaidHandler
 from tests.acceptance.t3.test_matching_service_db import _elegivel
 from tests.conftest import TEST_NOW, Fakes
@@ -116,6 +117,8 @@ def _link(
             reasons=[],
             created_at=TEST_NOW,
             updated_at=TEST_NOW,
+            rule_version=RULE_VERSION,
+            checked_at=TEST_NOW,
         )
     )
     run(db_session.flush())

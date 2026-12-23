@@ -280,6 +280,8 @@ def test_vinculo_proprio_sobrescrito_pela_heranca_nao_serve_de_origem(
     _link(db_session, run, matriz, domain)
     # A filial A tinha vínculo INFORMED velho; a herança o confirma e a fonte forte permanece.
     velho = _link(db_session, run, filial_a, domain, status=DomainLinkStatus.REJECTED)
+    velho.checked_at = TEST_NOW - timedelta(days=200)  # rejeição velha: a herança a substitui
+    run(db_session.flush())
     run(inherit_from_root(db_session, filial_a, blocklist=NO_BLOCKLIST, now=TEST_NOW))
     run(db_session.refresh(velho))
     assert velho.source is DomainSource.INFORMED
@@ -290,3 +292,323 @@ def test_vinculo_proprio_sobrescrito_pela_heranca_nao_serve_de_origem(
     run(db_session.flush())
 
     assert run(inherit_from_root(db_session, filial_b, blocklist=NO_BLOCKLIST, now=TEST_NOW)) == 0
+
+
+# --- re-revisão de segurança (R4): guarda por domínio, origem fresca, revogação antes da R1 ---
+
+HOST = "grupo-exemplo.example"
+
+
+def _step_ctx(company_id: Any, step: Step = Step.DOMAIN_FREE, **opts: bool) -> StepContext:
+    return StepContext(
+        job_id=uuid.uuid4(),
+        job_item_id=uuid.uuid4(),
+        company_id=company_id,
+        step=step,
+        options=JobOptions(**opts),
+        attempt=1,
+    )
+
+
+def _par(make_company: Any, cnpj_factory: Any, db_session: Any, run: Run) -> tuple[Any, Any]:
+    matriz = make_company(
+        name="Empresa Exemplo Ltda", cnpj="11222333000181", city="Niterói", state="RJ"
+    )
+    filial = make_company(
+        name="Empresa Exemplo Ltda", cnpj=cnpj_factory.numeric(root="11222333", order="0002")
+    )
+    for company in (matriz, filial):
+        run(
+            companies_repo.set_eligibility(
+                db_session, company.id, Eligibility.ELIGIBLE, now=TEST_NOW
+            )
+        )
+    return matriz.id, filial.id
+
+
+def _propose(
+    db_session: Any, run: Run, cid: Any, kind: DomainLinkKind, source: DomainSource
+) -> None:
+    async def go() -> None:
+        domain = await domains_repo.get_or_create_domain(db_session, HOST)
+        await links_repo.propose_link(
+            db_session,
+            LinkProposal(company_id=cid, domain_id=domain.id, kind=kind, source=source),
+            now=TEST_NOW,
+        )
+
+    run(go())
+
+
+def _snapshot(
+    db_session: Any, run: Run, cid: Any
+) -> list[tuple[str, str, str, list[str], str | None]]:
+    return [
+        (
+            link.kind.value,
+            link.status.value,
+            link.source.value,
+            list(link.reasons),
+            link.rule_version,
+        )
+        for link in run(links_of(db_session, cid, HOST))
+    ]
+
+
+def _estado(db_session: Any, run: Run, cid: Any) -> Any:
+    async def go() -> Any:
+        await db_session.flush()
+        row = await companies_repo.get_company(db_session, cid)
+        await db_session.refresh(row)
+        return row.domain_state
+
+    return run(go())
+
+
+def test_guarda_por_dominio_vale_para_qualquer_tipo(
+    db_session: AsyncSession, run: Run, trio: tuple[CompanyRow, CompanyRow, CompanyRow]
+) -> None:
+    """Q1: a matriz rejeitou o domínio como WEBSITE; herdar o mesmo domínio como EMAIL é eco."""
+    matriz, filial, _ = trio
+    domain = _domain(db_session, run, "eco-entre-tipos.example")
+    _link(db_session, run, filial, domain, kind=DomainLinkKind.EMAIL)
+    propria = _link(db_session, run, matriz, domain, status=DomainLinkStatus.REJECTED)
+    propria.rule_version = RULE_VERSION
+    propria.checked_at = TEST_NOW - timedelta(days=1)
+    run(db_session.flush())
+
+    herdados = run(inherit_from_root(db_session, matriz, blocklist=NO_BLOCKLIST, now=TEST_NOW))
+
+    assert herdados == 0
+    assert run(links_repo.get_link(db_session, matriz.id, domain.id, DomainLinkKind.EMAIL)) is None
+
+
+@pytest.mark.parametrize(
+    ("campo", "valor"),
+    [
+        ("checked_at", TEST_NOW - timedelta(days=91)),
+        ("rule_version", "regra-antiga"),
+        ("decided_by", DecidedBy.LLM),
+    ],
+)
+def test_origem_velha_de_outra_regra_ou_de_llm_nao_serve(
+    db_session: AsyncSession,
+    run: Run,
+    trio: tuple[CompanyRow, CompanyRow, CompanyRow],
+    campo: str,
+    valor: Any,
+) -> None:
+    matriz, filial, _ = trio
+    domain = _domain(db_session, run, f"origem-ruim-{campo}.example".replace("_", "-"))
+    origem = _link(db_session, run, matriz, domain)
+    setattr(origem, campo, valor)
+    run(db_session.flush())
+
+    herdados = run(inherit_from_root(db_session, filial, blocklist=NO_BLOCKLIST, now=TEST_NOW))
+
+    assert herdados == 0
+    assert _get(db_session, run, filial, domain) is None
+
+
+def test_origem_decidida_por_humano_serve_sem_versao_de_regra(
+    db_session: AsyncSession, run: Run, trio: tuple[CompanyRow, CompanyRow, CompanyRow]
+) -> None:
+    matriz, filial, _ = trio
+    domain = _domain(db_session, run, "origem-humana.example")
+    origem = _link(db_session, run, matriz, domain, decided_by=DecidedBy.HUMAN)
+    origem.checked_at = TEST_NOW - timedelta(days=400)
+    run(db_session.flush())
+
+    assert run(inherit_from_root(db_session, filial, blocklist=NO_BLOCKLIST, now=TEST_NOW)) == 1
+
+
+def test_origem_que_envelhece_revoga_a_heranca(
+    db_session: AsyncSession, run: Run, trio: tuple[CompanyRow, CompanyRow, CompanyRow]
+) -> None:
+    matriz, filial, _ = trio
+    domain = _domain(db_session, run, "origem-envelhece.example")
+    _link(db_session, run, matriz, domain)
+    run(inherit_from_root(db_session, filial, blocklist=NO_BLOCKLIST, now=TEST_NOW))
+
+    later = TEST_NOW + timedelta(days=91)
+    run(inherit_from_root(db_session, filial, blocklist=NO_BLOCKLIST, now=later))
+
+    link = _get(db_session, run, filial, domain)
+    assert link is not None
+    assert link.status is DomainLinkStatus.REVIEW_REQUIRED
+    assert list(link.reasons) == ["INHERITANCE_REVOKED"]
+
+
+def test_q1_eco_entre_tipos_no_handler(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> None:
+    mid, fid = _par(make_company, cnpj_factory, db_session, run)
+    _propose(db_session, run, mid, DomainLinkKind.WEBSITE, DomainSource.INFORMED)
+    _propose(db_session, run, fid, DomainLinkKind.EMAIL, DomainSource.IMPORT_EMAIL)
+    free = handlers[Step.DOMAIN_FREE]
+    register_site(fakes.fetcher, HOST, "so_nome")
+    run(free.handle(_step_ctx(mid)))
+    run(free.handle(_step_ctx(fid)))
+    clock.advance(timedelta(days=91))
+    register_site(fakes.fetcher, HOST, "com_cnpj_outra_raiz")
+
+    result = run(free.handle(_step_ctx(mid)))
+
+    por_tipo = {k: s for k, s, _, _, _ in _snapshot(db_session, run, mid)}
+    assert por_tipo["WEBSITE"] == "REJECTED"
+    assert por_tipo.get("EMAIL") != "CONFIRMED"
+    assert result.next_step is not Step.CONTACTS
+
+
+def _filial_herda_e_matriz_rejeita(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> tuple[Any, Any]:
+    mid, fid = _par(make_company, cnpj_factory, db_session, run)
+    _propose(db_session, run, mid, DomainLinkKind.WEBSITE, DomainSource.INFORMED)
+    free = handlers[Step.DOMAIN_FREE]
+    register_site(fakes.fetcher, HOST, "so_nome")
+    run(free.handle(_step_ctx(mid)))
+    clock.advance(timedelta(days=60))
+    run(free.handle(_step_ctx(fid)))
+    assert _snapshot(db_session, run, fid)[0][1] == "CONFIRMED"
+    clock.advance(timedelta(days=31))  # dia 91: o domínio trocou de dono e a matriz rejeita
+    register_site(fakes.fetcher, HOST, "com_cnpj_outra_raiz")
+    run(free.handle(_step_ctx(mid)))
+    assert _snapshot(db_session, run, mid)[0][1] == "REJECTED"
+    return mid, fid
+
+
+def test_q2_revogacao_roda_antes_do_pulo_da_r1_no_free(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+    log_lines: list[str],
+) -> None:
+    _, fid = _filial_herda_e_matriz_rejeita(
+        make_company, cnpj_factory, handlers, db_session, run, fakes, clock
+    )
+
+    result = run(handlers[Step.DOMAIN_FREE].handle(_step_ctx(fid)))
+
+    assert [e for e in log_lines if "inheritance_revoked" in e]
+    link = _snapshot(db_session, run, fid)[0]
+    assert link[1] != "CONFIRMED"
+    assert "INHERITED_FROM_ROOT" not in link[3]
+    assert result.outcome.value != "SKIPPED"
+    assert result.next_step is not Step.CONTACTS
+
+
+def test_q2_revogacao_roda_antes_da_precondicao_no_paid(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+    log_lines: list[str],
+) -> None:
+    _, fid = _filial_herda_e_matriz_rejeita(
+        make_company, cnpj_factory, handlers, db_session, run, fakes, clock
+    )
+
+    result = run(
+        handlers[Step.DOMAIN_PAID].handle(
+            _step_ctx(fid, Step.DOMAIN_PAID, search_enabled=True, llm_enabled=True)
+        )
+    )
+
+    assert [e for e in log_lines if "inheritance_revoked" in e]
+    assert _snapshot(db_session, run, fid)[0][1] != "CONFIRMED"
+    assert _estado(db_session, run, fid).value != "CONFIRMED"
+    assert result.next_step is not Step.CONTACTS
+
+
+def test_q3_revogado_e_reavaliado_pela_regra_no_mesmo_run_pagina_com_outro_cnpj(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> None:
+    _, fid = _filial_herda_e_matriz_rejeita(
+        make_company, cnpj_factory, handlers, db_session, run, fakes, clock
+    )
+
+    run(handlers[Step.DOMAIN_FREE].handle(_step_ctx(fid)))
+
+    _, status, source, reasons, version = _snapshot(db_session, run, fid)[0]
+    assert (status, source) == ("REJECTED", "GROUP")  # a fonte nunca sobe nem vira origem
+    assert "CNPJ_OTHER_ROOT" in reasons
+    assert version == RULE_VERSION  # decidido pela regra: não fica travado
+
+
+def test_q3_revogado_com_pagina_neutra_fica_decidido_pela_regra_nao_travado(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> None:
+    _, fid = _filial_herda_e_matriz_rejeita(
+        make_company, cnpj_factory, handlers, db_session, run, fakes, clock
+    )
+    register_site(fakes.fetcher, HOST, "so_nome")  # a página não prova nem refuta o CNPJ
+
+    run(handlers[Step.DOMAIN_FREE].handle(_step_ctx(fid)))
+
+    _, status, source, reasons, version = _snapshot(db_session, run, fid)[0]
+    assert status in ("REVIEW_REQUIRED", "REJECTED")
+    assert reasons != ["INHERITANCE_REVOKED"]
+    assert version == RULE_VERSION
+    assert source == "GROUP"
+    assert status != "CONFIRMED"  # sem origem forte, só o nome não confirma
+
+
+def test_q4_paid_passo3_nao_ecoa(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> None:
+    mid, fid = _par(make_company, cnpj_factory, db_session, run)
+    _propose(db_session, run, mid, DomainLinkKind.WEBSITE, DomainSource.INFORMED)
+    free, paid = handlers[Step.DOMAIN_FREE], handlers[Step.DOMAIN_PAID]
+    register_site(fakes.fetcher, HOST, "so_nome")
+    run(free.handle(_step_ctx(mid)))
+    run(free.handle(_step_ctx(fid)))
+    clock.advance(timedelta(days=91))
+    register_site(fakes.fetcher, HOST, "com_cnpj_outra_raiz")
+    opts = {"search_enabled": True, "llm_enabled": True}
+    run(free.handle(_step_ctx(mid)))
+    run(paid.handle(_step_ctx(mid, Step.DOMAIN_PAID, **opts)))
+    assert _snapshot(db_session, run, mid)[0][1] == "REJECTED"
+
+    run(free.handle(_step_ctx(fid)))
+    assert _snapshot(db_session, run, fid)[0][1] != "CONFIRMED"
+    run(paid.handle(_step_ctx(mid, Step.DOMAIN_PAID, **opts)))
+
+    assert _snapshot(db_session, run, mid)[0][1] == "REJECTED"

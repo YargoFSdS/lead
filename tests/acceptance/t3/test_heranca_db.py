@@ -71,6 +71,8 @@ def _link(
         reasons=[],
         created_at=TEST_NOW,
         updated_at=TEST_NOW,
+        rule_version=RULE_VERSION if decided_by is DecidedBy.RULE else None,
+        checked_at=TEST_NOW,
     )
     db_session.add(row)
     run(db_session.flush())
