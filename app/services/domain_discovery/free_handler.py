@@ -12,7 +12,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import PermanentError, RetryableError
-from app.core.normalize import is_free_email_domain
+from app.core.normalize import is_free_email_domain, normalize_fqdn
 from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS
 from app.domain.deps import Deps
 from app.domain.enums import (
@@ -42,6 +42,7 @@ from app.services.domain_discovery.constants import HEURISTIC_TLDS, RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
 from app.services.domain_discovery.heuristic import generate_candidates, generate_labels
 from app.services.domain_discovery.step_common import (
+    TimeBudget,
     add_counters,
     finish_step,
     next_step_for,
@@ -61,6 +62,8 @@ class _Run:
     # Candidatos de origem forte que devolveram TRANSIENT, com o `retry_after_seconds` da página.
     # T3-40 decide o que fazer com eles (tabela R7); aqui só são anotados.
     transient_strong: list[tuple[Candidate, float | None]] = field(default_factory=list)
+    budget: TimeBudget | None = None
+    gave_up: bool = False  # R56: orçamento estourou na última tentativa; não inicia mais nada
 
 
 def build_handler(deps: Deps) -> StepHandler:
@@ -85,6 +88,7 @@ class DomainFreeHandler:
 
     async def handle(self, ctx: StepContext) -> StepResult:
         deps = self._deps
+        budget = TimeBudget(deps.clock)  # R56: começa aqui
         now = deps.clock.now()
         async with deps.session_factory() as session:
             company = await companies_repo.get_company(session, ctx.company_id)
@@ -93,12 +97,12 @@ class DomainFreeHandler:
             skip = await self._skip_reason(session, company, now)
         if skip is not None:  # R1
             return skip
-        run = _Run(company=company, attempt=ctx.attempt)
+        run = _Run(company=company, attempt=ctx.attempt, budget=budget)
         known_count = await self._evaluate_known(run)
         inherited = 0
         if not await self._has_confirmed(company.id):
             inherited = await self._inherit(run)  # R2, passo 2
-        if not await self._has_confirmed(company.id):
+        if not run.gave_up and not await self._has_confirmed(company.id):
             await self._run_heuristic(run)  # R2, passo 3 (T3-40)
         await self._settle_transient(run)  # R7, tabela "Falha temporária"
         async with deps.session_factory() as session, session.begin():
@@ -155,7 +159,7 @@ class DomainFreeHandler:
         evaluator = CandidateEvaluator(
             deps, blocklist=self._blocklist, is_free_email=self._is_free_email
         )
-        for item in known:
+        for index, item in enumerate(known):
             candidate = item.candidate
             async with deps.session_factory() as session:
                 link = await queries.link_view(session, company.id, candidate.fqdn, candidate.kind)
@@ -167,6 +171,8 @@ class DomainFreeHandler:
             )
             if verdict != "EVALUATE":
                 continue
+            if self._budget_stop(run, candidates_left=len(known) - index):
+                break
             result = await evaluator.evaluate(company, candidate, also_kinds=item.also_kinds)
             add_counters(run.counters, result.counters)
             if result.outcome is EvaluationOutcome.TRANSIENT:
@@ -239,13 +245,28 @@ class DomainFreeHandler:
         evaluator = CandidateEvaluator(
             deps, blocklist=self._blocklist, is_free_email=self._is_free_email
         )
-        for fqdn in await self._heuristic_candidates(company):
+        candidates = await self._heuristic_candidates(company)
+        for index, fqdn in enumerate(candidates):
+            async with deps.session_factory() as session:
+                link = await queries.link_view(session, company.id, fqdn, DomainLinkKind.WEBSITE)
+            verdict = precheck(
+                link,
+                now=deps.clock.now(),
+                rule_version=RULE_VERSION,
+                ttl_days=deps.settings.domain_ttl_days,
+            )
+            if verdict != "EVALUATE":  # R2, Reavaliação: decidido e fresco, sem DNS
+                continue
+            if self._budget_stop(run, candidates_left=len(candidates) - index):
+                return
             host, dns_status = await self._resolve(fqdn)
             if host is None:
                 if dns_status is DnsStatus.TEMPORARY_ERROR:
                     self._log_transient(company.id, fqdn, dns_status=dns_status.value)
                 else:
                     add_counters(run.counters, {"domain.heuristic_dns_miss": 1})
+                continue
+            if normalize_fqdn(fqdn) is None:  # sem sufixo público: nunca vira `domains`
                 continue
             candidate = Candidate(fqdn, DomainSource.HEURISTIC, DomainLinkKind.WEBSITE)
             result = await evaluator.evaluate(company, candidate, host=host)
@@ -254,6 +275,24 @@ class DomainFreeHandler:
                 self._log_transient(company.id, fqdn, fetch_status="TRANSIENT")
             elif result.status is DomainLinkStatus.CONFIRMED:
                 return
+
+    def _budget_stop(self, run: _Run, *, candidates_left: int) -> bool:
+        """R56: antes de iniciar um candidato. Tentativas 1 e 2 levantam; a última loga e para."""
+        if run.budget is None or not run.budget.exceeded():
+            return False
+        if run.attempt < JOB_ITEM_MAX_ATTEMPTS:
+            raise RetryableError("", error_code="DOMAIN_TIME_BUDGET")
+        run.gave_up = True
+        logger.info(
+            "domain.time_budget_gave_up",
+            extra={
+                "company_id": str(run.company.id),
+                "step": Step.DOMAIN_FREE.value,
+                "attempt": run.attempt,
+                "candidates_left": candidates_left,
+            },
+        )
+        return True
 
     async def _resolve(self, fqdn: str) -> tuple[str | None, DnsStatus]:
         """R11: `fqdn`, depois `www.<fqdn>`. Devolve o host que resolve (ou `None`) e o status."""

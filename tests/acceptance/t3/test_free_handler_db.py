@@ -6,6 +6,7 @@ Spec 03, R1, R2, R4, R6, R7. Testes `[db]` com `run`, `db_session`, `make_compan
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -20,6 +21,7 @@ from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import RetryableError
+from app.core.normalize import normalize_fqdn
 from app.domain.deps import Deps
 from app.domain.enums import (
     CompanyDomainState,
@@ -546,3 +548,88 @@ def test_strong_transient_with_another_confirmed_never_raises(
     result = _handle_attempt(handlers, run, company, 1)
 
     assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.CONTACTS)
+
+
+# ------------------------------------------ T3-41: orçamento de tempo e retomada (R56, R2)
+
+
+def _slow_parked_heuristics(
+    handlers: dict[Step, Any], run: Run, company: CompanyRow, fakes: Fakes, clock: Any,
+    seconds: float,
+) -> list[str]:  # fmt: skip
+    """Todos os candidatos de heurística resolvem, servem `estacionado` e custam `seconds`."""
+    all_names: list[str] = run(_handler(handlers)._heuristic_candidates(company))
+    names = [fqdn for fqdn in all_names if normalize_fqdn(fqdn) is not None]
+    for fqdn in all_names:
+        fakes.dns.add_host(fqdn)
+        register_site(fakes.fetcher, fqdn, "estacionado")
+    original = fakes.dns.resolve_host
+
+    async def slow(fqdn: str) -> Any:
+        if fqdn in names:  # só o candidato avaliado custa; ".test" não é FQDN válido
+            clock.advance(seconds)
+        return await original(fqdn)
+
+    fakes.dns.resolve_host = slow  # type: ignore[method-assign]
+    return names
+
+
+def test_time_under_budget_changes_nothing(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, clock: Any, log_lines: list[str],
+) -> None:  # fmt: skip
+    names = _slow_parked_heuristics(handlers, run, company, fakes, clock, 1.0)
+
+    result = _handle_attempt(handlers, run, company, 1)
+
+    assert result.counters["domain.free_exhausted"] == 1
+    assert _events(log_lines, "domain.time_budget_gave_up") == []
+    assert len(names) > 2
+
+
+def test_budget_exceeded_on_first_attempt_raises_and_stops_before_next_candidate(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, clock: Any,
+) -> None:  # fmt: skip
+    names = _slow_parked_heuristics(handlers, run, company, fakes, clock, 100.0)
+
+    with pytest.raises(RetryableError) as raised:
+        _handle_attempt(handlers, run, company, 1)
+
+    assert raised.value.code == "DOMAIN_TIME_BUDGET"
+    assert _reload(db_session, run, company).domain_state is CompanyDomainState.PENDING
+    assert [c for c in fakes.dns.host_calls if c in names] == names[:2]  # o terceiro nem começa
+    assert not any(names[2] in url for url in fakes.fetcher.calls)
+
+
+def test_budget_exceeded_on_last_attempt_gives_up_and_closes_by_r7(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, clock: Any, log_lines: list[str],
+) -> None:  # fmt: skip
+    _slow_parked_heuristics(handlers, run, company, fakes, clock, 100.0)
+
+    result = _handle_attempt(handlers, run, company, 3)
+
+    assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.DOMAIN_PAID)
+    assert result.counters["domain.free_exhausted"] == 1
+    events = _events(log_lines, "domain.time_budget_gave_up")
+    assert [(e["step"], e["attempt"]) for e in events] == [("DOMAIN_FREE", 3)]
+    assert events[0]["candidates_left"] >= 1
+    assert "company_name" not in events[0]
+
+
+def test_fresh_rejected_heuristic_is_skipped_without_dns_on_retry(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, clock: Any,
+) -> None:  # fmt: skip
+    names = _slow_parked_heuristics(handlers, run, company, fakes, clock, 100.0)
+    with pytest.raises(RetryableError):
+        _handle_attempt(handlers, run, company, 1)
+    fakes.dns.host_calls.clear()
+
+    with contextlib.suppress(RetryableError):  # 100 s por candidato: pode estourar de novo
+        _handle_attempt(handlers, run, company, 2)
+
+    asked = {call.removeprefix("www.") for call in fakes.dns.host_calls}
+    assert not asked & set(names[:2])
+    assert names[2] in asked
