@@ -53,6 +53,7 @@ from app.domain.enums import (
     Eligibility,
     EmailDomainKind,
     FetchStatus,
+    JobItemStatus,
     RegistryStatus,
     SharedReason,
     Step,
@@ -73,12 +74,12 @@ from app.repositories import company_domains as links_repo
 from app.repositories import contacts as contacts_repo
 from app.repositories import domains as domains_repo
 from app.repositories import registry as registry_repo
-from app.repositories.models import CompanyDomainRow, CompanyRow
+from app.repositories.models import CompanyDomainRow, CompanyRow, JobItemRow
 from app.repositories.types import ContactUpsert, LinkDecision, LinkProposal, RegistryRecordUpsert
 from app.services.company_matching.llm_matcher import LlmCompanyMatcher
 from app.services.domain_discovery.blocklist import BlockCategory, Blocklist
 from app.services.domain_discovery.candidates import Candidate
-from app.services.domain_discovery.constants import RULE_VERSION
+from app.services.domain_discovery.constants import RULE_VERSION, RULE_VERSION_SINCE
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationResult
 from app.services.domain_discovery.free_handler import DomainFreeHandler
 from app.services.domain_discovery.heuristic import generate_candidates
@@ -854,6 +855,59 @@ def _dado_vinculo_rejeitado_por_humano(
         source=DomainSource.INFORMED, status=DomainLinkStatus.REJECTED,
         decided_by=DecidedBy.HUMAN,
     )  # fmt: skip
+
+
+@given(
+    parsers.re(
+        r'^a empresa tem vínculo CANDIDATE de origem (?P<source>[A-Z_]+) com "(?P<fqdn>[^"]*)" '
+        r"criado há (?P<n>\d+) dias$"
+    )
+)
+def _dado_candidato_de_origem_forte_ha(
+    source: str,
+    fqdn: str,
+    n: str,
+    t3: T3World,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    # Vínculo sem decisão (`decided_by` nulo), criado no passado relativo ao relógio falso.
+    _propose(
+        t3,
+        db_session,
+        run,
+        clock.now() - timedelta(days=int(n)),
+        _fqdn_de(fqdn),
+        DomainSource(source),
+    )
+
+
+@given(parsers.re(r"^a etapa DOMAIN_FREE da empresa já foi concluída com a regra atual$"))
+def _dado_etapa_free_concluida_com_regra_atual(
+    t3: T3World,
+    ctx: ScenarioState,
+    db_session: AsyncSession,
+    run: Callable[..., Any],
+    clock: FrozenClock,
+) -> None:
+    # `updated_at` no instante da regra atual (R1 iii): vale mesmo com o relógio falso antes dela.
+    if t3.job_id is None and ctx.job_id is None:
+        create_scenario_job(ctx, db_session, run, clock.now(), options=JobOptions())
+    job_id = t3.job_id or ctx.job_id
+    db_session.add(
+        JobItemRow(
+            id=uuid.uuid4(),
+            job_id=job_id,
+            company_id=t3.main_id(),
+            step=Step.DOMAIN_FREE,
+            status=JobItemStatus.DONE,
+            priority=0,
+            created_at=RULE_VERSION_SINCE,
+            updated_at=RULE_VERSION_SINCE,
+        )
+    )
+    run(db_session.flush())
 
 
 @given(
