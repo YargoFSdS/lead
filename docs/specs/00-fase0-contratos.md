@@ -720,7 +720,7 @@ class Settings(BaseSettings):
 
     search_provider: Literal["fake", "brave"] = "fake"
     brave_api_key: SecretStr = SecretStr("")
-    llm_provider: Literal["fake", "openai"] = "fake"
+    llm_provider: Literal["fake", "openai", "ollama"] = "fake"  # ollama: modelo local, spec 03 R54a (2026-12-23)
     llm_model: str = ""
     openai_api_key: SecretStr = SecretStr("")
     email_verifier_provider: Literal["fake", "millionverifier"] = "fake"
@@ -758,8 +758,8 @@ Regras (R9):
 
 1. Nome do campo = nome da variável de ambiente em minúsculas. Nenhuma outra variável é lida. Inteiros DEVEM ser `> 0` (use `pydantic.PositiveInt`/`Field(gt=0)`); `job_default_budget_usd >= 0`.
 2. Validador, nesta ordem; a primeira violação levanta `ValueError` cuja mensagem **começa** com o código indicado (o pydantic o embrulha em `ValidationError`; `str(erro)` contém o código):
-   - Para cada par (`search_provider`,`brave_api_key`), (`llm_provider`,`openai_api_key`), (`email_verifier_provider`,`millionverifier_api_key`): se o provedor ≠ `"fake"` e (`allow_paid_providers` é falso **ou** a chave é vazia) → `CONFIG_PAID_PROVIDER_NOT_ALLOWED`.
-   - Se `llm_provider == "openai"` e `llm_model == ""` → `CONFIG_LLM_MODEL_REQUIRED`.
+   - Para cada par (`search_provider`,`brave_api_key`), (`llm_provider`,`openai_api_key`), (`email_verifier_provider`,`millionverifier_api_key`): se o provedor ≠ `"fake"` e (`allow_paid_providers` é falso **ou** a chave é vazia) → `CONFIG_PAID_PROVIDER_NOT_ALLOWED`. `llm_provider == "ollama"` não entra nessa regra: é local e gratuito, não tem chave (spec 03 R54a, 2026-12-23).
+   - Se `llm_provider` é `"openai"` ou `"ollama"` e `llm_model == ""` → `CONFIG_LLM_MODEL_REQUIRED`.
    - Se `app_env == "production"` e (`api_key` vazio **ou** `suppression_pepper` vazio **ou** `crawler_user_agent` vazio) → `CONFIG_MISSING_SECRET`.
    - **(ADR-0006)** Se `app_env == "production"` e `suppression_pepper`, codificado em UTF-8, tem menos de 32 bytes → `CONFIG_WEAK_SECRET`. Vem **depois** da regra anterior: pepper vazio continua sendo `CONFIG_MISSING_SECRET`. A mensagem não contém o valor do pepper. Fora de produção não há tamanho mínimo.
    - **(ADR-0006)** Em produção, `suppression_pepper` igual a `DEV_PEPPER` → `CONFIG_WEAK_SECRET` (mesma regra e mesma mensagem do pepper curto).

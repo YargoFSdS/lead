@@ -113,3 +113,8 @@ def test_matcher_output_recusa_campo_extra() -> None:
     with pytest.raises(ValidationError):
         MatcherOutput.model_validate({"results": [], "extra": 1})
     assert MatcherOutput.model_validate({"results": []}).results == []
+
+
+def test_timeout_local_do_ollama_fora_do_fingerprint() -> None:
+    assert c.LOCAL_LLM_TIMEOUT_SECONDS == 120
+    assert c.rules_fingerprint() == c.RULES_FINGERPRINT

@@ -49,3 +49,10 @@ operation = "match"
 unit = "request"
 usd_per_unit = "0.004"        # gpt-5.4-mini (dono, 2026-12-23): ~3 mil tokens de entrada a US$ 0,75/1M + ~300 de saída a US$ 4,50/1M, arredondado para cima
 valid_from = "2026-12-23"
+
+[[tariff]]
+provider = "ollama"
+operation = "match"
+unit = "request"
+usd_per_unit = "0.000001"     # modelo local na VPS: sem custo real; o carregador exige valor > 0 para provedor real (spec 03 R54a)
+valid_from = "2026-12-23"

@@ -184,3 +184,19 @@ def test_user_agent_sem_controle(ua: str) -> None:
     with pytest.raises(ValidationError, match="CONFIG_INVALID_VALUE"):
         _build(crawler_user_agent=ua)
     assert _build(crawler_user_agent="Bot/1.0 (+https://x.example)")
+
+
+def test_ollama_aceito_sem_chave_nem_permissao_paga() -> None:
+    ok = _build(llm_provider="ollama", llm_model="qwen2.5:7b", allow_paid_providers=False)
+    assert ok.llm_provider == "ollama"
+    assert ok.openai_api_key.get_secret_value() == ""
+
+
+def test_ollama_exige_modelo() -> None:
+    with pytest.raises(ValidationError, match="CONFIG_LLM_MODEL_REQUIRED"):
+        _build(llm_provider="ollama", llm_model="")
+
+
+def test_openai_continua_exigindo_chave() -> None:
+    with pytest.raises(ValidationError, match="CONFIG_PAID_PROVIDER_NOT_ALLOWED"):
+        _build(llm_provider="openai", llm_model="m", openai_api_key="", allow_paid_providers=True)
