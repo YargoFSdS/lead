@@ -1,7 +1,4 @@
-"""Etapa REGISTRY (spec 02 Parte I, R12 e R13; Parte II R12). Sem custo: só lê o banco.
-
-O stub `PassThroughHandler` continua ligado em `build_handler` até a T2-13.
-"""
+"""Etapa REGISTRY (spec 02 Parte I, R12 e R13; Parte II R12). Sem custo: só lê o banco."""
 
 from __future__ import annotations
 
@@ -13,7 +10,6 @@ from app.domain.models import StepContext, StepResult
 from app.domain.ports import StepHandler
 from app.repositories import companies as companies_repo
 from app.repositories import registry as registry_repo
-from app.services._stub import PassThroughHandler
 from app.services.registry import queries
 from app.services.registry.status import decide_eligibility
 
@@ -28,7 +24,7 @@ _CONTACT_COUNTERS: tuple[tuple[ContactType, str], ...] = (
 
 
 def build_handler(deps: Deps) -> StepHandler:
-    return PassThroughHandler(Step.REGISTRY, deps)
+    return RegistryStepHandler(deps)
 
 
 class RegistryStepHandler:
