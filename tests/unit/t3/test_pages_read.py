@@ -101,7 +101,7 @@ async def test_network_error_em_https_com_retry_pede_http_e_vale_o_resultado() -
     fetcher.add_status("https://x.example/", FetchStatus.NETWORK_ERROR)
     fetcher.add_html("http://x.example/", _html("Via http"))
     home = await read_home(fetcher, "x.example", allow_http_retry=True)
-    assert fetcher.calls == ["https://x.example/", "http://x.example/"]
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/", "http://x.example/"]
     assert home.status is ReadStatus.READ
     assert home.page is not None
     assert home.page.text.title == "Via http"
@@ -111,7 +111,7 @@ async def test_network_error_sem_retry_nao_pede_http() -> None:
     fetcher = FakePageFetcher()
     fetcher.add_status("https://x.example/", FetchStatus.NETWORK_ERROR)
     home = await read_home(fetcher, "x.example", allow_http_retry=False)
-    assert fetcher.calls == ["https://x.example/"]
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/"]
     assert home.status is ReadStatus.TRANSIENT
 
 
@@ -122,7 +122,95 @@ async def test_timeout_e_http_error_nunca_trocam_de_esquema(status: FetchStatus)
         "https://x.example/", status, http_status=503 if status is FetchStatus.HTTP_ERROR else None
     )
     await read_home(fetcher, "x.example", allow_http_retry=True)
+    assert "http://x.example/" not in fetcher.calls
+    assert all(url.startswith("https://") for url in fetcher.calls)
+
+
+async def test_www_ok_apos_timeout_vale_o_www() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.TIMEOUT)
+    fetcher.add_html("https://www.x.example/", _html("Via www"))
+    home = await read_home(fetcher, "x.example", allow_http_retry=False)
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/"]
+    assert home.status is ReadStatus.READ
+    assert home.page is not None
+    assert home.page.text.title == "Via www"
+
+
+async def test_www_ok_apos_network_error_vale_o_www_e_nao_pede_http() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.NETWORK_ERROR)
+    fetcher.add_html("https://www.x.example/", _html("Via www"))
+    fetcher.add_html("http://x.example/", _html("Via http"))
+    home = await read_home(fetcher, "x.example", allow_http_retry=True)
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/"]
+    assert home.page is not None
+    assert home.page.text.title == "Via www"
+
+
+async def test_www_404_apos_network_error_com_retry_chama_http_e_vale_o_http() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.NETWORK_ERROR)
+    fetcher.add_html("http://x.example/", _html("Via http"))
+    home = await read_home(fetcher, "x.example", allow_http_retry=True)
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/", "http://x.example/"]
+    assert home.status is ReadStatus.READ
+    assert home.page is not None
+    assert home.page.text.title == "Via http"
+
+
+async def test_www_falha_sem_retry_vale_a_primeira() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.NETWORK_ERROR)
+    fetcher.add_status("https://www.x.example/", FetchStatus.TIMEOUT, retry_after_seconds=3.0)
+    home = await read_home(fetcher, "x.example", allow_http_retry=False)
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/"]
+    assert home.status is ReadStatus.TRANSIENT
+    assert home.fetch_status is FetchStatus.NETWORK_ERROR
+    assert home.retry_after_seconds is None
+
+
+async def test_www_com_falha_definitiva_nao_vale_e_primeira_timeout_segue() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.TIMEOUT, retry_after_seconds=12.5)
+    fetcher.add_status("https://www.x.example/", FetchStatus.UNSUPPORTED_MIME)
+    home = await read_home(fetcher, "x.example", allow_http_retry=True)
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/"]
+    assert home.status is ReadStatus.TRANSIENT
+    assert home.fetch_status is FetchStatus.TIMEOUT
+    assert home.retry_after_seconds == 12.5
+
+
+async def test_http_error_na_primeira_nao_chama_www() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.HTTP_ERROR, http_status=503)
+    await read_home(fetcher, "x.example", allow_http_retry=True)
     assert fetcher.calls == ["https://x.example/"]
+
+
+async def test_home_ok_na_primeira_nao_chama_www() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_html("https://x.example/", _html("Direto"))
+    home = await read_home(fetcher, "x.example", allow_http_retry=True)
+    assert fetcher.calls == ["https://x.example/"]
+    assert home.status is ReadStatus.READ
+
+
+async def test_host_www_com_timeout_nao_chama_www_de_novo() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://www.x.example/", FetchStatus.TIMEOUT)
+    home = await read_home(fetcher, "x.example", host="www.x.example", allow_http_retry=True)
+    assert fetcher.calls == ["https://www.x.example/"]
+    assert home.status is ReadStatus.TRANSIENT
+
+
+async def test_host_canonico_igual_ao_fqdn_tenta_www() -> None:
+    fetcher = FakePageFetcher()
+    fetcher.add_status("https://x.example/", FetchStatus.TIMEOUT)
+    fetcher.add_html("https://www.x.example/", _html("Via www"))
+    home = await read_home(fetcher, "x.example", host="x.example", allow_http_retry=False)
+    assert fetcher.calls == ["https://x.example/", "https://www.x.example/"]
+    assert home.status is ReadStatus.READ
 
 
 @pytest.mark.parametrize(

@@ -496,7 +496,8 @@ O crawler decide só pelos campos de `FetchedPage` (`status`, `http_status`, `re
 
 | Situação (da home, salvo indicação) | Efeito |
 |---|---|
-| Origem `https` devolve `NETWORK_ERROR` | Uma única nova tentativa na origem `http://<fqdn>`. Qualquer outro estado não troca de origem. Vale o resultado da segunda tentativa |
+| Origem `https://<fqdn>` devolve `NETWORK_ERROR` ou `TIMEOUT` (decisão do dono, 2026-12-23) | Uma única tentativa em `https://www.<fqdn>/`, antes da troca de esquema. Vale só se voltar `OK`: o crawl segue com essa home (o `www.` é do site, R16). Qualquer outro resultado é ignorado e segue a linha de baixo com o resultado da primeira chamada. Motivo e limite (no máximo três chamadas à home) em spec 03 R12 |
+| Origem `https` devolve `NETWORK_ERROR` (e o `www.` não deu `OK`) | Uma única nova tentativa na origem `http://<fqdn>`. Qualquer outro estado não troca de origem. Vale o resultado da segunda tentativa |
 | `BLOCKED_ROBOTS` | `ROBOTS_DISALLOWED`, sem páginas |
 | Definitivo: `BLOCKED_SSRF`, `TOO_LARGE`, `UNSUPPORTED_MIME`, `TOO_MANY_REDIRECTS`, `HTTP_ERROR` com `http_status` fora de `RETRYABLE_HTTP_STATUSES`, ou home que termina fora do site (R16) | `HOME_UNAVAILABLE`, sem páginas |
 | Temporário: `TIMEOUT`, `NETWORK_ERROR` (depois da tentativa em `http`), `HTTP_ERROR` com `http_status` em `RETRYABLE_HTTP_STATUSES` | `TEMPORARY_FAILURE`, com o `retry_after_seconds` da página quando houver |

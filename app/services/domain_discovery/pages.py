@@ -327,13 +327,32 @@ def _readable(fetched: FetchedPage) -> bool:
     return fetched.status is FetchStatus.OK and bool(fetched.text) and not fetched.needs_js
 
 
+# R12: falhas de rede da home no FQDN canônico que pedem a tentativa em `www.` (spec 03 R12).
+_WWW_RETRY_STATUSES = frozenset({FetchStatus.NETWORK_ERROR, FetchStatus.TIMEOUT})
+
+
+async def _fetch_home(
+    fetcher: PageFetcher, fqdn: str, domain: str, *, allow_http_retry: bool
+) -> FetchedPage:
+    """Home do candidato: `https` no domínio pedido, `www.` (R12) e, se cabe, `http` (D3-2).
+
+    O `www.` só vale se for `OK`; qualquer outro resultado é ignorado e segue o fluxo antigo.
+    """
+    first = await fetcher.fetch(f"https://{domain}/")
+    if domain == fqdn and first.status in _WWW_RETRY_STATUSES:
+        www = await fetcher.fetch(f"https://www.{fqdn}/")
+        if www.status is FetchStatus.OK:
+            return www
+    if allow_http_retry and first.status is FetchStatus.NETWORK_ERROR:
+        return await fetcher.fetch(f"http://{domain}/")
+    return first
+
+
 async def read_home(
     fetcher: PageFetcher, fqdn: str, *, host: str | None = None, allow_http_retry: bool
 ) -> HomeRead:
     domain = host or fqdn
-    fetched = await fetcher.fetch(f"https://{domain}/")
-    if allow_http_retry and fetched.status is FetchStatus.NETWORK_ERROR:
-        fetched = await fetcher.fetch(f"http://{domain}/")
+    fetched = await _fetch_home(fetcher, fqdn, domain, allow_http_retry=allow_http_retry)
     if _readable(fetched) and fetched.text is not None:
         page = IdentityPage(
             kind=PageKind.HOME,

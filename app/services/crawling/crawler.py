@@ -181,11 +181,21 @@ class DomainCrawler:
         return _result(CrawlStatus.CRAWLED, counters, pages=tuple(paginas), needs_js=home.needs_js)
 
     async def _fetch_home(self, fqdn: str) -> FetchedPage:
-        """R19: a home https tenta http uma única vez, e só em NETWORK_ERROR."""
-        page = await self._fetcher.fetch(f"https://{fqdn}/")
-        if page.status is FetchStatus.NETWORK_ERROR:
-            page = await self._fetcher.fetch(f"http://{fqdn}/")
-        return page
+        """R19 (spec 04) e R12 da spec 03: home em três chamadas no máximo.
+
+        1. `https://<fqdn>/`.
+        2. Se deu NETWORK_ERROR ou TIMEOUT, uma vez `https://www.<fqdn>/`; só vale se voltar OK.
+        3. Qualquer outro resultado do www. é ignorado. Se a primeira deu NETWORK_ERROR, uma
+           vez `http://<fqdn>/`, e vale ela. Senão vale a primeira chamada.
+        """
+        primeira = await self._fetcher.fetch(f"https://{fqdn}/")
+        if primeira.status in (FetchStatus.NETWORK_ERROR, FetchStatus.TIMEOUT):
+            com_www = await self._fetcher.fetch(f"https://www.{fqdn}/")
+            if com_www.status is FetchStatus.OK:
+                return com_www
+        if primeira.status is FetchStatus.NETWORK_ERROR:
+            return await self._fetcher.fetch(f"http://{fqdn}/")
+        return primeira
 
 
 def _crawled_page(page: FetchedPage, kind: PageKind) -> CrawledPage:

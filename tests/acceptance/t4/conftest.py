@@ -11,7 +11,7 @@ import asyncio
 import dataclasses
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
-from pytest_bdd import given, parsers, then
+from pytest_bdd import given, parsers, then, when
 
 from app.core.clock import FrozenClock
 from app.core.settings import Settings
@@ -27,6 +27,8 @@ from app.domain.enums import DnsStatus
 from app.providers.http import html_worker
 from app.providers.http.ip_policy import IpPolicy
 from app.providers.http.safe_fetcher import SafeHttpFetcher
+from app.services.contact_extraction.extractor import SiteContact, extract_contacts
+from app.services.crawling.crawler import CrawledPage, CrawlStatus, DomainCrawler
 from tests.conftest import Fakes
 from tests.fixtures.t4.concorrencia import LockingRateLimits
 from tests.fixtures.t4.rede import FakeNet, Reply, Sent, html, redirect, status
@@ -36,6 +38,7 @@ from tests.fixtures.t4.sites import rotas_do_site
 FIXTURES_T4 = Path(__file__).parents[2] / "fixtures" / "t4"
 SITES_T4 = FIXTURES_T4 / "sites"
 _ESQUEMAS_DO_SITE = ("http", "https")
+RunFn = Callable[[Awaitable[Any]], Any]
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -410,6 +413,11 @@ def _entao_nenhuma_requisicao_no_caminho(caminho: str, t4: T4World) -> None:
     assert all(_caminho_de(s) != caminho for s in t4.net.sent)
 
 
+@then(parsers.re(r'nenhuma requisição HTTP foi para o host "(?P<host>[^"]*)"'))
+def _entao_nenhuma_requisicao_no_host(host: str, t4: T4World) -> None:
+    assert all(s.host != host for s in t4.net.sent)
+
+
 @then(
     parsers.re(
         r'exatamente (?P<n>\d+) requisição HTTP foi feita para o caminho "(?P<caminho>[^"]*)"'
@@ -430,3 +438,55 @@ def _html_em_linha() -> Iterator[None]:
     html_worker.use_inline(True)
     yield
     html_worker.use_inline(False)
+
+
+# --- Ação e verificações do crawl (T4-20; usadas por robots_e_crawl e home_www) ----------
+
+
+def _caminho_da_url(url: str) -> str:
+    return urlsplit(url).path or "/"
+
+
+def _host_da_url(url: str) -> str:
+    return urlsplit(url).hostname or ""
+
+
+def _contatos_da_pagina(pagina: CrawledPage) -> tuple[SiteContact, ...]:
+    resultado = extract_contacts(
+        pagina.html,
+        page_url=pagina.url,
+        page_kind=pagina.kind,
+        site_fqdn=_host_da_url(pagina.url),
+        captured_at=pagina.fetched_at,
+    )
+    return resultado.contacts
+
+
+def _paginas_do_resultado(t4: T4World) -> tuple[CrawledPage, ...]:
+    assert t4.crawl is not None, "nenhum crawl foi concluído"
+    paginas: tuple[CrawledPage, ...] = t4.crawl.pages
+    return paginas
+
+
+@when(parsers.re(r'o crawler percorre o domínio "(?P<fqdn>[^"]*)"(?: com o relógio falso)?'))
+def _quando_crawler_percorre(fqdn: str, t4: T4World, run: RunFn) -> None:
+    crawler = DomainCrawler(fetcher=t4.fetcher(), settings=t4.settings)
+    try:
+        t4.crawl = run(crawler.crawl(fqdn))
+    except NotImplementedError:
+        raise
+    except Exception as erro:
+        t4.error = erro
+
+
+@then(parsers.re(r"o resultado do crawl é (?P<status>[A-Z_]+)$"))
+def _entao_crawl_status(status: str, t4: T4World) -> None:
+    assert t4.crawl is not None, "nenhum crawl foi concluído"
+    assert t4.crawl.status == CrawlStatus(status)
+
+
+@then(parsers.re(r'os contatos de "(?P<caminho>[^"]*)" foram extraídos'))
+def _entao_crawl_contatos_extraidos(caminho: str, t4: T4World) -> None:
+    paginas = [p for p in _paginas_do_resultado(t4) if _caminho_da_url(p.url) == caminho]
+    assert paginas, f'a página "{caminho}" não está no resultado'
+    assert _contatos_da_pagina(paginas[0]), f'nenhum contato em "{caminho}"'
