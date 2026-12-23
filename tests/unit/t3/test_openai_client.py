@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 import httpx
 import openai
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import app.providers.llm.openai_client as mod
 from app.core.errors import (
@@ -70,11 +70,14 @@ async def test_chama_parse_com_parametros_da_spec(fake_sdk: type[FakeAsyncOpenAI
     client = OpenAIStructuredClient("sk-secret")
     out = await _call(client)
     inst = fake_sdk.instances[0]
+    http_client = inst.kwargs.pop("http_client")
     assert inst.kwargs == {
         "api_key": "sk-secret",
+        "base_url": "https://api.openai.com/v1",
         "timeout": LLM_TIMEOUT_SECONDS,
         "max_retries": 0,
     }
+    assert http_client.trust_env is False
     assert inst.responses.calls == [
         {
             "model": "m1",
@@ -191,12 +194,29 @@ def test_chave_nao_aparece_no_repr() -> None:
 async def test_200_malformado_vira_parsed_none_sem_recusa(
     fake_sdk: type[FakeAsyncOpenAI],
 ) -> None:
-    fake_sdk.result = AttributeError("'str' object has no attribute 'output'")
+    try:
+        Out.model_validate_json("{")
+    except ValidationError as exc:
+        fake_sdk.result = exc
     out = await _call(OpenAIStructuredClient("k"))
     assert (out.parsed, out.refused) == (None, False)
-    fake_sdk.result = TypeError("x")
-    out = await _call(OpenAIStructuredClient("k"))
-    assert (out.parsed, out.refused) == (None, False)
+
+
+@pytest.mark.parametrize("exc", [TypeError("x"), AttributeError("y"), ValueError("z")])
+async def test_bug_de_programacao_nao_e_engolido(
+    fake_sdk: type[FakeAsyncOpenAI], exc: Exception
+) -> None:
+    fake_sdk.result = exc
+    with pytest.raises(type(exc)):
+        await _call(OpenAIStructuredClient("k"))
+
+
+def test_ignora_env_de_base_url_e_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://evil.example/v1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.evil.example:3128")
+    client = OpenAIStructuredClient("k")
+    assert client._client.base_url.host == "api.openai.com"
+    assert client._client._client._trust_env is False
 
 
 @pytest.mark.parametrize(

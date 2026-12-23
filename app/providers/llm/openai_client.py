@@ -8,6 +8,7 @@ from openai import (
     APITimeoutError,
     AsyncOpenAI,
     AuthenticationError,
+    DefaultAsyncHttpxClient,
     InternalServerError,
     PermissionDeniedError,
     RateLimitError,
@@ -28,6 +29,7 @@ from app.services.domain_discovery.constants import (
 )
 
 _UNAVAILABLE = "MATCHER_UNAVAILABLE"
+_BASE_URL = "https://api.openai.com/v1"
 
 
 def _retry_after(exc: APIStatusError) -> float | None:
@@ -48,7 +50,14 @@ class OpenAIStructuredClient:
 
     def __init__(self, api_key: str) -> None:
         self._api_key = SecretStr(api_key)
-        self._client = AsyncOpenAI(api_key=api_key, timeout=LLM_TIMEOUT_SECONDS, max_retries=0)
+        # Destino fixo e sem variáveis de ambiente (OPENAI_BASE_URL, HTTPS_PROXY).
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=_BASE_URL,
+            timeout=LLM_TIMEOUT_SECONDS,
+            max_retries=0,
+            http_client=DefaultAsyncHttpxClient(trust_env=False, timeout=LLM_TIMEOUT_SECONDS),
+        )
 
     def __repr__(self) -> str:
         return "OpenAIStructuredClient(provider='openai')"
@@ -71,7 +80,7 @@ class OpenAIStructuredClient:
                 max_output_tokens=max_output_tokens,
                 store=False,
             )
-        except (ValidationError, ValueError, AttributeError, TypeError):
+        except ValidationError:
             return LlmCompletion(parsed=None, refused=False, usage=LlmUsage(0, 0), model=model)
         except APITimeoutError:
             raise ProviderTimeoutError("", error_code=_UNAVAILABLE) from None
