@@ -24,7 +24,7 @@ from app.repositories import companies as companies_repo
 from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow
-from app.repositories.types import LinkProposal
+from app.repositories.types import LinkDecision, LinkProposal
 from app.services.domain_discovery.blocklist import Blocklist
 from app.services.domain_discovery.candidates import inherit_from_root
 from app.services.domain_discovery.constants import RULE_VERSION
@@ -612,3 +612,103 @@ def test_q4_paid_passo3_nao_ecoa(
     run(paid.handle(_step_ctx(mid, Step.DOMAIN_PAID, **opts)))
 
     assert _snapshot(db_session, run, mid)[0][1] == "REJECTED"
+
+
+# --- rodada 4: rejeição humana vale sem frescor; revogado nunca fica travado ---
+
+
+def test_v1_rejeicao_humana_em_um_tipo_bloqueia_heranca_de_qualquer_tipo(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+) -> None:
+    mid, fid = _par(make_company, cnpj_factory, db_session, run)
+    _propose(db_session, run, mid, DomainLinkKind.EMAIL, DomainSource.IMPORT_EMAIL)
+    _propose(db_session, run, fid, DomainLinkKind.WEBSITE, DomainSource.INFORMED)
+
+    async def reject() -> bool:
+        domain = await domains_repo.get_or_create_domain(db_session, HOST)
+        return await links_repo.decide_link(
+            db_session,
+            LinkDecision(
+                company_id=fid,
+                domain_id=domain.id,
+                kind=DomainLinkKind.WEBSITE,
+                source=DomainSource.INFORMED,
+                status=DomainLinkStatus.REJECTED,
+                decided_by=DecidedBy.HUMAN,
+                inherited=False,
+                rule_version="manual-v1",
+                confidence=None,
+                reasons=("MANUAL_REVIEW",),
+            ),
+            now=TEST_NOW,
+        )
+
+    assert run(reject())
+    free = handlers[Step.DOMAIN_FREE]
+    register_site(fakes.fetcher, HOST, "so_nome")
+    run(free.handle(_step_ctx(mid)))
+
+    result = run(free.handle(_step_ctx(fid)))
+
+    por_tipo = {k: s for k, s, _, _, _ in _snapshot(db_session, run, fid)}
+    assert por_tipo == {"WEBSITE": "REJECTED"}
+    assert result.next_step is not Step.CONTACTS
+
+
+def test_v3_revogado_com_site_fora_do_ar_nao_fica_travado(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> None:
+    _, fid = _filial_herda_e_matriz_rejeita(
+        make_company, cnpj_factory, handlers, db_session, run, fakes, clock
+    )
+    fakes.fetcher.reset()  # tudo 404
+
+    run(handlers[Step.DOMAIN_FREE].handle(_step_ctx(fid)))
+
+    _, status, _, reasons, version = _snapshot(db_session, run, fid)[0]
+    assert status == "REJECTED"
+    assert reasons != ["INHERITANCE_REVOKED"]
+    assert version == RULE_VERSION
+    free, paid = handlers[Step.DOMAIN_FREE], handlers[Step.DOMAIN_PAID]
+    register_site(fakes.fetcher, HOST, "com_cnpj_outra_raiz")
+    for _ in range(3):
+        clock.advance(timedelta(days=91))
+        run(free.handle(_step_ctx(fid)))
+        run(paid.handle(_step_ctx(fid, Step.DOMAIN_PAID, search_enabled=True, llm_enabled=True)))
+    assert _snapshot(db_session, run, fid)[0][1] == "REJECTED"
+
+
+def test_v4_revogado_so_no_paid_e_reavaliado_na_proxima_rodada_free(
+    make_company: Any,
+    cnpj_factory: Any,
+    handlers: Any,
+    db_session: Any,
+    run: Run,
+    fakes: Any,
+    clock: Any,
+) -> None:
+    _, fid = _filial_herda_e_matriz_rejeita(
+        make_company, cnpj_factory, handlers, db_session, run, fakes, clock
+    )
+    free, paid = handlers[Step.DOMAIN_FREE], handlers[Step.DOMAIN_PAID]
+    run(paid.handle(_step_ctx(fid, Step.DOMAIN_PAID, search_enabled=True, llm_enabled=True)))
+    assert _snapshot(db_session, run, fid)[0][3] == ["INHERITANCE_REVOKED"]
+
+    clock.advance(timedelta(days=1))
+    run(free.handle(_step_ctx(fid)))
+
+    _, status, _, reasons, version = _snapshot(db_session, run, fid)[0]
+    assert status == "REJECTED"
+    assert "CNPJ_OTHER_ROOT" in reasons
+    assert version == RULE_VERSION

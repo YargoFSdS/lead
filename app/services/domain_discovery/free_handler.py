@@ -36,11 +36,16 @@ from app.services.domain_discovery.candidates import (
     collect_known,
     inherit_from_root,
     precheck,
+    reject_stuck_revoked,
     revoke_lost_inheritance,
     with_revoked,
 )
 from app.services.domain_discovery.constants import HEURISTIC_TLDS, RULE_VERSION
-from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
+from app.services.domain_discovery.evaluator import (
+    CandidateEvaluator,
+    EvaluationOutcome,
+    EvaluationResult,
+)
 from app.services.domain_discovery.heuristic import generate_candidates, generate_labels
 from app.services.domain_discovery.step_common import (
     TimeBudget,
@@ -109,7 +114,9 @@ class DomainFreeHandler:
                 )
         async with deps.session_factory() as session:
             company = await companies_repo.get_company(session, ctx.company_id) or company
-            skip = None if revoked else await self._skip_reason(session, company, now)
+            # R4: revogado ainda sem avaliação própria (inclusive pelo paid) nunca é pulado.
+            pending = revoked or await queries.pending_revoked_links(session, company.id)
+            skip = None if pending else await self._skip_reason(session, company, now)
         if skip is not None:  # R1
             return skip
         run = _Run(company=company, attempt=ctx.attempt, budget=budget)
@@ -170,6 +177,9 @@ class DomainFreeHandler:
             links = await queries.known_links(session, company.id)
             contacts = await queries.registry_contact_email_domains(session, company.id)
             registry = await queries.registry_view(session, company.cnpj)
+            pending = await queries.pending_revoked_links(session, company.id)
+        seen = {(link.link_id) for link in revoked}
+        revoked = [*revoked, *(link for link in pending if link.link_id not in seen)]
         known = with_revoked(
             collect_known(links, contacts, registry, is_free_email=self._is_free_email), revoked
         )
@@ -194,7 +204,34 @@ class DomainFreeHandler:
             add_counters(run.counters, result.counters)
             if result.outcome is EvaluationOutcome.TRANSIENT:
                 run.transient_strong.append((candidate, result.retry_after_seconds))
+            elif result.outcome is not EvaluationOutcome.DECIDED:
+                await self._reject_stuck(company.id, candidate.fqdn, revoked, result)
         return len(known)
+
+    async def _reject_stuck(
+        self,
+        company_id: UUID,
+        fqdn: str,
+        revoked: Sequence[LinkView],
+        result: EvaluationResult,
+    ) -> None:
+        """R4: revogado sem decisão da avaliação (ilegível, blocklist) não pode ficar travado."""
+        mine = [link for link in revoked if link.fqdn == fqdn]
+        if not mine:
+            return
+        category = self._blocklist.category_of(fqdn)
+        if category is not None:
+            reason = f"BLOCKLISTED:{category.value}"
+        elif result.reasons:
+            reason = result.reasons[0]
+        elif any(link.domain_is_shared for link in mine):
+            reason = "DOMAIN_SHARED"
+        else:
+            reason = "NO_READABLE_PAGE"
+        async with self._deps.session_factory() as session, session.begin():
+            await reject_stuck_revoked(
+                session, company_id, mine, reason=reason, now=self._deps.clock.now()
+            )
 
     async def _has_confirmed(self, company_id: UUID) -> bool:
         async with self._deps.session_factory() as session:

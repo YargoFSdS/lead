@@ -29,6 +29,7 @@ from app.services.domain_discovery.constants import RULE_VERSION, STRONG_SOURCES
 from app.services.domain_discovery.views import EvidenceView, LinkView, RegistryView
 
 _INHERITED_REASON = "INHERITED_FROM_ROOT"
+_REVOKED_REASON = "INHERITANCE_REVOKED"
 
 
 def _link_view(link: CompanyDomainRow, domain: DomainRow) -> LinkView:
@@ -195,6 +196,27 @@ async def inherited_group_links(session: AsyncSession, company_id: UUID) -> list
             CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
             CompanyDomainRow.reasons.contains([_INHERITED_REASON]),
             CompanyDomainRow.decided_by == DecidedBy.RULE,
+        )
+        .order_by(DomainRow.fqdn, CompanyDomainRow.created_at)
+    )
+    rows = (await session.execute(stmt)).all()
+    return [_link_view(link, domain) for link, domain in rows]
+
+
+async def pending_revoked_links(session: AsyncSession, company_id: UUID) -> list[LinkView]:
+    """Vínculos próprios revogados (R4) ainda sem avaliação própria da regra vigente."""
+    stmt = (
+        select(CompanyDomainRow, DomainRow)
+        .join(DomainRow, DomainRow.id == CompanyDomainRow.domain_id)
+        .where(
+            CompanyDomainRow.company_id == company_id,
+            CompanyDomainRow.status == DomainLinkStatus.REVIEW_REQUIRED,
+            CompanyDomainRow.decided_by == DecidedBy.RULE,
+            CompanyDomainRow.reasons.contains([_REVOKED_REASON]),
+            or_(
+                CompanyDomainRow.rule_version.is_(None),
+                CompanyDomainRow.rule_version != RULE_VERSION,
+            ),
         )
         .order_by(DomainRow.fqdn, CompanyDomainRow.created_at)
     )

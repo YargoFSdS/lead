@@ -216,6 +216,43 @@ async def revoke_lost_inheritance(
     )
 
 
+async def reject_stuck_revoked(
+    session: AsyncSession,
+    company_id: UUID,
+    links: Sequence[LinkView],
+    *,
+    reason: str,
+    now: datetime,
+) -> int:
+    """R4: revogado que a avaliação não decidiu (ilegível, blocklist) vira `REJECTED` pela regra.
+
+    Só toca vínculo ainda revogado e sem avaliação da regra vigente; o `REJECTED` grava a
+    `rule_version` vigente, então não volta a ser pendente (sem laço). Devolve quantos gravou.
+    """
+    pending = {link.link_id for link in await queries.pending_revoked_links(session, company_id)}
+    done = 0
+    for link in links:
+        if link.link_id not in pending:
+            continue
+        applied = await company_domains_repo.decide_link(
+            session,
+            LinkDecision(
+                company_id=company_id,
+                domain_id=link.domain_id,
+                kind=link.kind,
+                source=DomainSource.GROUP,
+                status=DomainLinkStatus.REJECTED,
+                decided_by=DecidedBy.RULE,
+                inherited=False,
+                rule_version=RULE_VERSION,
+                reasons=(reason,),
+            ),
+            now=now,
+        )
+        done += 1 if applied else 0
+    return done
+
+
 def with_revoked(known: list[KnownCandidate], revoked: Sequence[LinkView]) -> list[KnownCandidate]:
     """R4: vínculo revogado entra na avaliação própria, só por regra (fonte `HEURISTIC`).
 
@@ -269,7 +306,10 @@ async def inherit_from_root(
         own = await queries.domain_links(session, company.id, link.domain_id)
         if any(
             row.status in (DomainLinkStatus.REJECTED, DomainLinkStatus.REVIEW_REQUIRED)
-            and is_decision_fresh(row, now=now, rule_version=RULE_VERSION, ttl_days=ttl_days)
+            and (
+                row.decided_by is DecidedBy.HUMAN  # decisão humana vale sem frescor
+                or is_decision_fresh(row, now=now, rule_version=RULE_VERSION, ttl_days=ttl_days)
+            )
             for row in own  # guarda por domínio, em qualquer tipo (sem eco entre tipos)
         ):
             continue
