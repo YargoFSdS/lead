@@ -1,15 +1,55 @@
-"""Etapa DOMAIN_FREE (stub da Fase 0; T3 substitui). Spec 00, §5.9."""
+"""Etapa DOMAIN_FREE (spec 03, R1, R2, R4, R6, R7). `build_handler` ainda é o stub (T3-49).
 
+Esta classe nunca lê `deps.search`, `deps.matcher` nem `deps.budget` (R6).
+"""
+
+import logging
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from uuid import UUID
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import PermanentError
 from app.core.normalize import is_free_email_domain
 from app.domain.deps import Deps
-from app.domain.enums import Step
+from app.domain.enums import CompanyDomainState, Eligibility, Step, StepOutcome
 from app.domain.models import StepContext, StepResult
 from app.domain.ports import StepHandler
+from app.repositories import companies as companies_repo
+from app.repositories.models import CompanyRow
 from app.services._stub import PassThroughHandler
+from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import Blocklist
-from app.services.domain_discovery.constants import HEURISTIC_TLDS
+from app.services.domain_discovery.candidates import (
+    Candidate,
+    collect_known,
+    inherit_from_root,
+    precheck,
+)
+from app.services.domain_discovery.constants import HEURISTIC_TLDS, RULE_VERSION
+from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
+from app.services.domain_discovery.step_common import (
+    add_counters,
+    finish_step,
+    next_step_for,
+    state_counter,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _Run:
+    """Estado de uma execução da etapa (T3-40 e T3-41 acrescentam o que precisam)."""
+
+    company: CompanyRow
+    attempt: int
+    counters: dict[str, int] = field(default_factory=dict)
+    # Candidatos de origem forte que devolveram TRANSIENT, com o `retry_after_seconds` da página.
+    # T3-40 decide o que fazer com eles (tabela R7); aqui só são anotados.
+    transient_strong: list[tuple[Candidate, float | None]] = field(default_factory=list)
 
 
 def build_handler(deps: Deps) -> StepHandler:
@@ -33,4 +73,107 @@ class DomainFreeHandler:
         self._heuristic_tlds = heuristic_tlds
 
     async def handle(self, ctx: StepContext) -> StepResult:
-        raise NotImplementedError("T3: DomainFreeHandler.handle")
+        deps = self._deps
+        now = deps.clock.now()
+        async with deps.session_factory() as session:
+            company = await companies_repo.get_company(session, ctx.company_id)
+            if company is None:
+                raise PermanentError("company not found", error_code="COMPANY_NOT_FOUND")
+            skip = await self._skip_reason(session, company, now)
+        if skip is not None:  # R1
+            return skip
+        run = _Run(company=company, attempt=ctx.attempt)
+        known_count = await self._evaluate_known(run)
+        inherited = 0
+        if not await self._has_confirmed(company.id):
+            inherited = await self._inherit(run)  # R2, passo 2
+        if not await self._has_confirmed(company.id):
+            await self._run_heuristic(run)  # R2, passo 3 (T3-40)
+        async with deps.session_factory() as session, session.begin():
+            state = await finish_step(
+                session, company.id, Step.DOMAIN_FREE, searched=False, now=deps.clock.now()
+            )
+        counter = state_counter(state)
+        if counter is not None:
+            add_counters(run.counters, {counter: 1})
+        logger.info(
+            "domain.summary",
+            extra={
+                "company_id": str(company.id),
+                "step": Step.DOMAIN_FREE.value,
+                "attempt": ctx.attempt,
+                "known_candidates": known_count,
+                "inherited": inherited,
+                "state": state.value,
+                "rule_version": RULE_VERSION,
+            },
+        )
+        return StepResult(
+            outcome=StepOutcome.DONE,
+            next_step=next_step_for(Step.DOMAIN_FREE, state),
+            counters=run.counters,
+        )
+
+    async def _skip_reason(
+        self, session: AsyncSession, company: CompanyRow, now: datetime
+    ) -> StepResult | None:
+        """R1: `SKIPPED` quando não é elegível ou o estado gravado ainda vale sem sinal novo."""
+        if company.eligibility is not Eligibility.ELIGIBLE:
+            return StepResult(outcome=StepOutcome.SKIPPED, next_step=None)
+        state = company.domain_state
+        since = company.domain_state_at
+        if state is CompanyDomainState.PENDING or since is None:
+            return None
+        ttl = timedelta(days=self._deps.settings.domain_ttl_days)
+        if since + ttl <= now:
+            return None
+        if await queries.has_new_signal(session, company.id, since=since):
+            return None
+        return StepResult(outcome=StepOutcome.SKIPPED, next_step=next_step_for(self.step, state))
+
+    async def _evaluate_known(self, run: _Run) -> int:
+        """R2, passo 1: a camada conhecida inteira, pulando o que está decidido (Reavaliação)."""
+        deps = self._deps
+        company = run.company
+        async with deps.session_factory() as session:
+            links = await queries.known_links(session, company.id)
+            contacts = await queries.registry_contact_email_domains(session, company.id)
+            registry = await queries.registry_view(session, company.cnpj)
+        known = collect_known(links, contacts, registry, is_free_email=self._is_free_email)
+        evaluator = CandidateEvaluator(
+            deps, blocklist=self._blocklist, is_free_email=self._is_free_email
+        )
+        for item in known:
+            candidate = item.candidate
+            async with deps.session_factory() as session:
+                link = await queries.link_view(session, company.id, candidate.fqdn, candidate.kind)
+            verdict = precheck(
+                link,
+                now=deps.clock.now(),
+                rule_version=RULE_VERSION,
+                ttl_days=deps.settings.domain_ttl_days,
+            )
+            if verdict != "EVALUATE":
+                continue
+            result = await evaluator.evaluate(company, candidate, also_kinds=item.also_kinds)
+            add_counters(run.counters, result.counters)
+            if result.outcome is EvaluationOutcome.TRANSIENT:
+                run.transient_strong.append((candidate, result.retry_after_seconds))
+        return len(known)
+
+    async def _has_confirmed(self, company_id: UUID) -> bool:
+        async with self._deps.session_factory() as session:
+            confirmed, _ = await queries.link_status_summary(session, company_id)
+        return confirmed
+
+    async def _inherit(self, run: _Run) -> int:
+        deps = self._deps
+        async with deps.session_factory() as session, session.begin():
+            inherited = await inherit_from_root(
+                session, run.company, blocklist=self._blocklist, now=deps.clock.now()
+            )
+        add_counters(run.counters, {"domain.confirmed.group": inherited})
+        return inherited
+
+    async def _run_heuristic(self, run: _Run) -> None:
+        """R2, passo 3 (R8-R11): ponto de extensão da T3-40; por ora não faz nada."""
