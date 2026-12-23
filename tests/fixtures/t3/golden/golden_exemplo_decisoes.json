@@ -1,0 +1,15 @@
+{
+  "vinculos": [
+    {"cnpj": "01.781.332/0001-13", "fqdn": "empresa-exemplo.example", "kind": "WEBSITE", "source": "SEARCH", "status": "CONFIRMED", "decided_by": "RULE"},
+    {"cnpj": "03.488.391/0001-23", "fqdn": "padaria-boa-vista.example", "kind": "WEBSITE", "source": "SEARCH", "status": "CONFIRMED", "decided_by": "RULE"},
+    {"cnpj": "28.606.842/0001-00", "fqdn": "mercado-central.example", "kind": "WEBSITE", "source": "SEARCH", "status": "CONFIRMED", "decided_by": "RULE"},
+    {"cnpj": "12.629.682/0001-85", "fqdn": "oficina-do-bairro.example", "kind": "WEBSITE", "source": "SEARCH", "status": "CONFIRMED", "decided_by": "RULE"},
+    {"cnpj": "92.266.881/0001-05", "fqdn": "empresa-sem-site.example", "kind": "WEBSITE", "source": "SEARCH", "status": "CONFIRMED", "decided_by": "RULE"},
+    {"cnpj": "83.930.904/0001-43", "fqdn": "loja-tres-irmaos.example", "kind": "WEBSITE", "source": "SEARCH", "status": "REVIEW_REQUIRED", "decided_by": "LLM"},
+    {"cnpj": "21.352.942/0001-09", "fqdn": "transportes-rapidos.example", "kind": "WEBSITE", "source": "SEARCH", "status": "REVIEW_REQUIRED", "decided_by": "LLM"}
+  ],
+  "estados": [
+    {"cnpj": "83.930.904/0001-43", "domain_state": "REVIEW_REQUIRED"},
+    {"cnpj": "21.352.942/0001-09", "domain_state": "REVIEW_REQUIRED"}
+  ]
+}

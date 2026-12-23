@@ -1,0 +1,1 @@
+{"type": "ErrorResponse", "error": {"id": "0a1b2c3d-0000-0000-0000-000000000003", "status": 422, "code": "SUBSCRIPTION_TOKEN_INVALID", "detail": "The provided subscription token is invalid", "meta": {}}, "time": 1766400000}

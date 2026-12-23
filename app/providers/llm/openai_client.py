@@ -1,15 +1,50 @@
-"""Cliente OpenAI de saída estruturada (spec 03, §6.9)."""
+"""Cliente OpenAI de saída estruturada (spec 03, §6.9, R50)."""
 
-from pydantic import BaseModel
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    AuthenticationError,
+    InternalServerError,
+    PermissionDeniedError,
+    RateLimitError,
+)
+from pydantic import BaseModel, SecretStr, ValidationError
 
-from app.providers.llm.base import LlmCompletion
+from app.core.errors import (
+    ProviderAuthError,
+    ProviderPermanentError,
+    ProviderRateLimitedError,
+    ProviderTemporaryError,
+    ProviderTimeoutError,
+)
+from app.providers.llm.base import LlmCompletion, LlmUsage
+from app.services.domain_discovery.constants import LLM_TIMEOUT_SECONDS
+
+_UNAVAILABLE = "MATCHER_UNAVAILABLE"
+
+
+def _retry_after(exc: APIStatusError) -> float | None:
+    raw = exc.response.headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
 
 
 class OpenAIStructuredClient:
     provider: str = "openai"
 
     def __init__(self, api_key: str) -> None:
-        self._api_key = api_key
+        self._api_key = SecretStr(api_key)
+        self._client = AsyncOpenAI(api_key=api_key, timeout=LLM_TIMEOUT_SECONDS, max_retries=0)
+
+    def __repr__(self) -> str:
+        return "OpenAIStructuredClient(provider='openai')"
 
     async def complete_structured(
         self,
@@ -20,4 +55,43 @@ class OpenAIStructuredClient:
         model: str,
         max_output_tokens: int,
     ) -> LlmCompletion:
-        raise NotImplementedError("T3: OpenAIStructuredClient.complete_structured")
+        try:
+            response = await self._client.responses.parse(
+                model=model,
+                instructions=system,
+                input=user,
+                text_format=schema,
+                max_output_tokens=max_output_tokens,
+                store=False,
+            )
+        except ValidationError:
+            return LlmCompletion(parsed=None, refused=False, usage=LlmUsage(0, 0), model=model)
+        except APITimeoutError:
+            raise ProviderTimeoutError("", error_code=_UNAVAILABLE) from None
+        except APIConnectionError:
+            raise ProviderTemporaryError("", error_code=_UNAVAILABLE) from None
+        except RateLimitError as exc:
+            raise ProviderRateLimitedError(
+                "", error_code=_UNAVAILABLE, retry_after_seconds=_retry_after(exc)
+            ) from None
+        except InternalServerError:
+            raise ProviderTemporaryError("", error_code=_UNAVAILABLE) from None
+        except (AuthenticationError, PermissionDeniedError):
+            raise ProviderAuthError("", error_code="MATCHER_AUTH") from None
+        except APIStatusError as exc:
+            if exc.status_code >= 500:
+                raise ProviderTemporaryError("", error_code=_UNAVAILABLE) from None
+            raise ProviderPermanentError("", error_code="MATCHER_BAD_REQUEST") from None
+        usage = response.usage
+        tokens = (
+            LlmUsage(usage.input_tokens, usage.output_tokens)
+            if usage is not None
+            else LlmUsage(0, 0)
+        )
+        parsed = response.output_parsed
+        return LlmCompletion(
+            parsed=parsed if isinstance(parsed, BaseModel) else None,
+            refused=parsed is None,
+            usage=tokens,
+            model=model,
+        )

@@ -1,10 +1,12 @@
 """Extração e gravação de evidências (spec 03, R15, R17, R18)."""
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from app.core.normalize import CnpjError, cnpj_root, normalize_cnpj
 from app.repositories.types import EvidenceCreate
 from app.services.domain_discovery.name_similarity import NameMatch
 
@@ -26,12 +28,34 @@ class PageFindings:
     name: NameMatch | None
 
 
+_LETTER_OR_DIGIT = r"[^\W_]"
+# Padrão A (formatado, alfanumérico, sem distinção de caixa) ou B (14 dígitos seguidos);
+# letra ou dígito colado antes ou depois invalida o achado.
+_CNPJ_TOKEN_RE = re.compile(
+    rf"(?<!{_LETTER_OR_DIGIT})"
+    r"(?:[0-9A-Za-z]{2}\.[0-9A-Za-z]{3}\.[0-9A-Za-z]{3}/[0-9A-Za-z]{4}-[0-9]{2}|[0-9]{14})"
+    rf"(?!{_LETTER_OR_DIGIT})"
+)
+
+
 def extract_cnpjs(text: str) -> list[str]:
-    raise NotImplementedError("T3: extract_cnpjs")
+    valid: list[str] = []
+    for match in _CNPJ_TOKEN_RE.finditer(text):
+        try:
+            valid.append(normalize_cnpj(match.group(0)))
+        except CnpjError:
+            continue
+    return list(dict.fromkeys(valid))
 
 
 def classify_cnpjs(found: Sequence[str], company_cnpj: str) -> CnpjFindings:
-    raise NotImplementedError("T3: classify_cnpjs")
+    company_root = cnpj_root(company_cnpj)
+    return CnpjFindings(
+        exact=company_cnpj in found,
+        same_root=any(c != company_cnpj and cnpj_root(c) == company_root for c in found),
+        other_root=any(cnpj_root(c) != company_root for c in found),
+        distinct_roots=len({cnpj_root(c) for c in found}),
+    )
 
 
 def find_locality(text: str, city: str | None, state: str | None) -> str | None:
