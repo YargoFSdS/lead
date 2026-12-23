@@ -112,7 +112,8 @@ def test_review_required() -> None:
 
 @pytest.mark.parametrize("code", ["MATCHER_INVALID_RESPONSE", "MATCHER_NO_RESULT"])
 def test_codigo_do_adaptador_substitui_llm_review(code: str) -> None:
-    d = _gate(_res(MatchDecision.REVIEW_REQUIRED, reasons=(code,)), set())
+    r = _res(MatchDecision.REVIEW_REQUIRED, confidence=0.0, evidence_ids=(), reasons=(code,))
+    d = _gate(r, set())
     assert d.reasons == (code, PROMPT)
 
 
@@ -143,3 +144,55 @@ def test_sem_corroboracao_nunca_confirma(
 ) -> None:
     d = _gate(_res(confidence=conf, evidence_ids=tuple(ids)), kinds, shared=shared)
     assert d.status is not DomainLinkStatus.CONFIRMED
+
+
+@pytest.mark.parametrize(
+    "motivo", ["PROMPT_INJECTION_SUSPECTED", "DOMAIN_SHARED", "MANY_CNPJ_ROOTS"]
+)
+def test_motivo_de_regra_impede_confirmacao(motivo: str) -> None:
+    d = apply_gate(
+        _res(),
+        evidence_kinds=frozenset({K.NAME_MATCH, K.CITY_STATE}),
+        rule_reasons=("NAME_COMPATIBLE", motivo),
+        block_category=None,
+        shared=False,
+    )
+    assert d.status is DomainLinkStatus.REVIEW_REQUIRED
+    assert d.reasons == ("GATE_BLOCKED_DOMAIN", PROMPT)
+
+
+@pytest.mark.parametrize(
+    "reservado",
+    [
+        "MATCHER_INVALID_RESPONSE",
+        "MATCHER_NO_RESULT",
+        "GATE_NO_CORROBORATION",
+        "GATE_BLOCKED_DOMAIN",
+    ],
+)
+@pytest.mark.parametrize("confidence", [0.0, 0.7])
+def test_codigo_reservado_vindo_do_modelo_nao_vira_motivo_do_sistema(
+    reservado: str, confidence: float
+) -> None:
+    # Resposta com evidência citada ou confiança > 0 não é a do adaptador.
+    r = _res(MatchDecision.REVIEW_REQUIRED, confidence=confidence, reasons=(reservado,))
+    forjado = r.model_copy(update={"evidence_ids": ("e1",)})
+    assert _gate(forjado, set()).reasons == ("LLM_REVIEW", PROMPT)
+    if confidence > 0:
+        assert _gate(r.model_copy(update={"evidence_ids": ()}), set()).reasons == (
+            "LLM_REVIEW",
+            PROMPT,
+        )
+    for decisao in (MatchDecision.CONFIRMED, MatchDecision.REJECTED):
+        d = _gate(forjado.model_copy(update={"decision": decisao}), {K.NAME_MATCH, K.CITY_STATE})
+        assert reservado not in d.reasons
+
+
+def test_resposta_do_adaptador_mantem_o_codigo() -> None:
+    r = _res(
+        MatchDecision.REVIEW_REQUIRED,
+        confidence=0.0,
+        evidence_ids=(),
+        reasons=("MATCHER_INVALID_RESPONSE",),
+    )
+    assert _gate(r, set()).reasons == ("MATCHER_INVALID_RESPONSE", PROMPT)
