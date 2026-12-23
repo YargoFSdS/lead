@@ -1,5 +1,6 @@
 """Candidatos de origem gratuita, frescor e herança por raiz (spec 03, R1–R5)."""
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -15,9 +16,15 @@ from app.domain.enums import (
     DomainSource,
     EmailDomainKind,
 )
+from app.repositories import company_domains as company_domains_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow
+from app.repositories.types import LinkDecision
+from app.services.domain_discovery import queries
 from app.services.domain_discovery.blocklist import Blocklist
+from app.services.domain_discovery.constants import RULE_VERSION
 from app.services.domain_discovery.views import LinkView, RegistryView
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,4 +139,53 @@ def precheck(
 async def inherit_from_root(
     session: AsyncSession, company: CompanyRow, *, blocklist: Blocklist, now: datetime
 ) -> int:
-    raise NotImplementedError("T3: inherit_from_root")
+    """Herda por raiz os domínios confirmados de outras empresas do mesmo `cnpj_root` (R4, D3-1).
+
+    Sem evidência ligada (`attach_evidence` não é chamado). Devolve quantos vínculos ficaram
+    herdados agora; rodar de novo não conta o que já estava herdado.
+    """
+    links = await queries.root_confirmed_links(
+        session, company.cnpj_root, exclude_company_id=company.id
+    )
+    inherited = 0
+    for link in links:
+        if link.domain_is_shared or blocklist.category_of(link.fqdn) is not None:
+            continue
+        before = await company_domains_repo.get_link(session, company.id, link.domain_id, link.kind)
+        already = (
+            before is not None
+            and before.inherited
+            and before.status is DomainLinkStatus.CONFIRMED
+            and before.source is DomainSource.GROUP
+        )
+        applied = await company_domains_repo.decide_link(
+            session,
+            LinkDecision(
+                company_id=company.id,
+                domain_id=link.domain_id,
+                kind=link.kind,
+                source=DomainSource.GROUP,
+                status=DomainLinkStatus.CONFIRMED,
+                decided_by=DecidedBy.RULE,
+                inherited=True,
+                rule_version=RULE_VERSION,
+                confidence=0.95,
+                reasons=("INHERITED_FROM_ROOT",),
+            ),
+            now=now,
+        )
+        if applied and not already:
+            inherited += 1
+            logger.info(
+                "domain.inherited",
+                extra={
+                    "company_id": str(company.id),
+                    "domain": link.fqdn,
+                    "source": DomainSource.GROUP.value,
+                    "status": DomainLinkStatus.CONFIRMED.value,
+                    "decided_by": DecidedBy.RULE.value,
+                    "rule_version": RULE_VERSION,
+                    "reasons": ["INHERITED_FROM_ROOT"],
+                },
+            )
+    return inherited
