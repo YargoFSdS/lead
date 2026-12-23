@@ -1,5 +1,7 @@
 """Constantes da T3 (spec 03, §6.0). Mudar qualquer limiar muda RULE_VERSION (R53)."""
 
+import json
+
 from app.domain.enums import DomainSource
 
 RULE_VERSION = "t3-rules-1"
@@ -25,8 +27,73 @@ STRONG_SOURCES: frozenset[DomainSource] = frozenset(
     {DomainSource.INFORMED, DomainSource.IMPORT_EMAIL, DomainSource.REGISTRY_EMAIL}
 )
 
-RULES_FINGERPRINT = ""  # valor registrado na T3-48
+RULES_FINGERPRINT = "392c150cc42913c6b7eccc32dbf566a3da5882587c50082cc1982c76db746088"  # R53
 
 
 def rules_fingerprint() -> str:
-    raise NotImplementedError("T3: rules_fingerprint")
+    """SHA-256 da representação canônica das regras (R53). Fica de fora o tempo do step (R56).
+
+    A tabela de decisão da §6.4 (`decision.py`) é lógica, não lista: fica fora do hash e está
+    travada pelos testes de `test_decision.py`.
+    """
+    # Imports dentro da função: os módulos das listas importam este arquivo (evita ciclo).
+    from app.core.hashing import sha256_hex
+    from app.services.company_matching import dossier, prompt
+    from app.services.domain_discovery import blocklist, heuristic, name_similarity, pages
+
+    canonico: dict[str, object] = {
+        "constantes": {
+            "RULE_VERSION": RULE_VERSION,
+            "HEURISTIC_TLDS": list(HEURISTIC_TLDS),
+            "MIN_LABEL_CHARS": MIN_LABEL_CHARS,
+            "IDENTITY_MAX_PAGES": IDENTITY_MAX_PAGES,
+            "NAME_MATCH_THRESHOLD": NAME_MATCH_THRESHOLD,
+            "CORE_PHRASE_SCORE": CORE_PHRASE_SCORE,
+            "MIN_NAME_KEY_CHARS": MIN_NAME_KEY_CHARS,
+            "MAX_DISTINCT_ROOTS_ON_SITE": MAX_DISTINCT_ROOTS_ON_SITE,
+            "EXCERPT_MAX_CHARS": EXCERPT_MAX_CHARS,
+            "NAME_EXCERPT_MAX_CHARS": NAME_EXCERPT_MAX_CHARS,
+            "SEARCH_RESULT_LIMIT": SEARCH_RESULT_LIMIT,
+            "SEARCH_MAX_CANDIDATES": SEARCH_MAX_CANDIDATES,
+            "MATCHER_MAX_CANDIDATES": MATCHER_MAX_CANDIDATES,
+            "MATCHER_MAX_EVIDENCE": MATCHER_MAX_EVIDENCE,
+            "PROMPT_VERSION": prompt.PROMPT_VERSION,
+            "LLM_MAX_OUTPUT_TOKENS": LLM_MAX_OUTPUT_TOKENS,
+            "LLM_TIMEOUT_SECONDS": LLM_TIMEOUT_SECONDS,
+            "BRAVE_TIMEOUT_SECONDS": BRAVE_TIMEOUT_SECONDS,
+        },
+        "strong_sources": sorted(source.value for source in STRONG_SOURCES),
+        "generic_words": list(heuristic.GENERIC_WORDS),
+        "legal_suffixes": list(heuristic.LEGAL_SUFFIXES),
+        "stopwords": list(heuristic.STOPWORDS),
+        "termos_r12": [[kind.value, list(termos)] for kind, termos in pages._CATEGORY_TERMS],
+        "padroes_r15_r17": {
+            "nome_excerpt_max_chars": name_similarity.NAME_EXCERPT_MAX_CHARS,
+            "contexto_corpo_chars": name_similarity.BODY_CONTEXT_CHARS,
+            "separadores_titulo": name_similarity._TITLE_SEPARATORS.pattern,
+            "url": name_similarity._URL.pattern,
+            "email": name_similarity._EMAIL.pattern,
+            "host": name_similarity._HOST.pattern,
+        },
+        "padroes_r42": {
+            "verbos_ignorar": sorted(dossier._VERBS_IGNORE),
+            "objetos_ignorar": sorted(dossier._OBJECTS_IGNORE),
+            "prefixos_papel": [list(prefixo) for prefixo in dossier._ROLE_PREFIXES],
+            "palavras_papel": sorted(dossier._ROLE_WORDS),
+            "verbos_resposta": sorted(dossier._VERBS_ANSWER),
+            "objetos_resposta": sorted(dossier._OBJECTS_ANSWER),
+            "nomes_de_campo": [list(campo) for campo in dossier._FIELD_NAMES],
+            "frases_de_sistema": [list(frase) for frase in dossier._SYSTEM_PHRASES],
+        },
+        "motivos_gate": sorted(
+            [
+                "GATE_NO_CORROBORATION",
+                "GATE_NO_NAME_EVIDENCE",
+                "GATE_CNPJ_CONFLICT",
+                "GATE_BLOCKED_DOMAIN",
+                "GATE_NO_EVIDENCE_CITED",
+            ]
+        ),
+        "blocklist_sha256": sha256_hex(blocklist._DEFAULT_PATH.read_bytes()),
+    }
+    return sha256_hex(json.dumps(canonico, sort_keys=True, ensure_ascii=False))

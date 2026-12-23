@@ -97,12 +97,6 @@ def test_fontes_fortes() -> None:
     } == c.STRONG_SOURCES
 
 
-def test_rules_fingerprint_ainda_nao_implementado() -> None:
-    assert c.RULES_FINGERPRINT == ""
-    with pytest.raises(NotImplementedError, match=r"^T3: rules_fingerprint$"):
-        c.rules_fingerprint()
-
-
 def test_handlers_tem_a_etapa_certa() -> None:
     from app.services.domain_discovery.blocklist import Blocklist
     from app.services.domain_discovery.free_handler import DomainFreeHandler
