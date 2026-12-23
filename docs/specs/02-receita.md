@@ -2,7 +2,7 @@
 
 > Alinhada à spec 00 e ao ADR-0003 em 2026-12-21; ajustada ao ADR-0005 (remoção de travas de privacidade) em 2026-12-21
 > Dono: T2. Lê: README §2, §4, §5, §6.2, §9, §14 e §17; `00-fase0-contratos.md`; `docs/adr/0003-decisoes-fase0.md`; `docs/adr/0005-remocao-travas-privacidade.md`; `docs/adr/0008-radarlead-como-entrada-da-t1.md`; `docs/provider-contracts.md` (seção "RadarLead — exportação CSV").
-> Status: aprovada (dono, 2026-12-23) — Parte I (escopo reduzido pelo ADR-0008). D3: implementar; D4: aceito no piloto; D8: aceito, condicionado à confirmação do Pedro (pergunta 3 do ADR-0008) antes do piloto; D9 e D10 como propostos. PM5 autorizado: os `.feature` da Parte II que não valem mais recebem `@suspenso`.
+> Status: aprovada (dono, 2026-12-23) — Parte I (escopo reduzido pelo ADR-0008). D3: implementar; D4: aceito no piloto; D8: aceito, condicionado à confirmação do Pedro (pergunta 3 do ADR-0008) antes do piloto; D9 e D10 como propostos. PM5 autorizado: os `.feature` da Parte II que não valem mais recebem `@suspenso`. Leitura da lista (R18, I.3, I.13): `csv` da biblioteca padrão em streaming, como na T1 (pedido t1-003), e não Polars — decisão do dono em 2026-12-23; onde o texto abaixo diz Polars, vale isto.
 
 # Parte I — Escopo reduzido: registro a partir da lista do RadarLead (vigente)
 

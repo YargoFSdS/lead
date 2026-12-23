@@ -1,5 +1,8 @@
 # language: pt
-@t2
+# SUSPENSO em 2026-12-23 (ADR-0008, PM5, autorizado pelo dono): modo dados abertos da Receita,
+# spec 02 Parte II. Nenhum test_*.py aponta para este arquivo; ele fica fora da coleta.
+# Não ative os steps. Volta a valer só se a Parte II for reativada.
+@t2 @suspenso
 Funcionalidade: Contatos do cadastro da Receita
   Para validar e exportar também os contatos que a empresa declarou no cadastro público
   Como operador do lote
