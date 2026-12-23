@@ -11,10 +11,20 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import PermanentError
+from app.core.errors import PermanentError, RetryableError
 from app.core.normalize import is_free_email_domain
+from app.domain.constants import JOB_ITEM_MAX_ATTEMPTS
 from app.domain.deps import Deps
-from app.domain.enums import CompanyDomainState, Eligibility, Step, StepOutcome
+from app.domain.enums import (
+    CompanyDomainState,
+    DnsStatus,
+    DomainLinkKind,
+    DomainLinkStatus,
+    DomainSource,
+    Eligibility,
+    Step,
+    StepOutcome,
+)
 from app.domain.models import StepContext, StepResult
 from app.domain.ports import StepHandler
 from app.repositories import companies as companies_repo
@@ -30,6 +40,7 @@ from app.services.domain_discovery.candidates import (
 )
 from app.services.domain_discovery.constants import HEURISTIC_TLDS, RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
+from app.services.domain_discovery.heuristic import generate_candidates, generate_labels
 from app.services.domain_discovery.step_common import (
     add_counters,
     finish_step,
@@ -89,6 +100,7 @@ class DomainFreeHandler:
             inherited = await self._inherit(run)  # R2, passo 2
         if not await self._has_confirmed(company.id):
             await self._run_heuristic(run)  # R2, passo 3 (T3-40)
+        await self._settle_transient(run)  # R7, tabela "Falha temporária"
         async with deps.session_factory() as session, session.begin():
             state = await finish_step(
                 session, company.id, Step.DOMAIN_FREE, searched=False, now=deps.clock.now()
@@ -175,5 +187,100 @@ class DomainFreeHandler:
         add_counters(run.counters, {"domain.confirmed.group": inherited})
         return inherited
 
+    async def _settle_transient(self, run: _Run) -> None:
+        """R7 (D3-2): origem forte com falha temporária, depois de avaliados todos os candidatos."""
+        if not run.transient_strong:
+            return
+        confirmed, review = await self._summary(run.company.id)
+        if confirmed or review:
+            return
+        if run.attempt < JOB_ITEM_MAX_ATTEMPTS:
+            delays = [after for _, after in run.transient_strong if after is not None]
+            raise RetryableError(
+                "",
+                error_code="DOMAIN_TRANSIENT",
+                retry_after_seconds=max(delays) if delays else None,
+            )
+        evaluator = CandidateEvaluator(
+            self._deps, blocklist=self._blocklist, is_free_email=self._is_free_email
+        )
+        for candidate, _ in run.transient_strong:
+            await evaluator.give_up_transient(run.company, candidate)
+
+    async def _summary(self, company_id: UUID) -> tuple[bool, bool]:
+        async with self._deps.session_factory() as session:
+            return await queries.link_status_summary(session, company_id)
+
+    async def _heuristic_candidates(self, company: CompanyRow) -> list[str]:
+        """R10: gera, filtra (blocklist, gratuito, compartilhado) e só então corta no limite."""
+        deps = self._deps
+        legal = company.legal_name or ""
+        labels = generate_labels(company.trade_name, legal)
+        generated = generate_candidates(
+            company.trade_name,
+            legal,
+            tlds=self._heuristic_tlds,
+            limit=max(len(labels), 1) * len(self._heuristic_tlds),
+        )
+        kept = [
+            fqdn
+            for fqdn in generated
+            if self._blocklist.category_of(fqdn) is None and not self._is_free_email(fqdn)
+        ]
+        async with deps.session_factory() as session:
+            shared = await queries.shared_among(session, kept) if kept else set()
+        kept = [fqdn for fqdn in kept if fqdn not in shared]
+        return kept[: deps.settings.max_heuristic_candidates]
+
     async def _run_heuristic(self, run: _Run) -> None:
-        """R2, passo 3 (R8-R11): ponto de extensão da T3-40; por ora não faz nada."""
+        """R2, passo 3 (R10, R11): DNS por candidato e a mesma avaliação dos demais."""
+        deps = self._deps
+        company = run.company
+        evaluator = CandidateEvaluator(
+            deps, blocklist=self._blocklist, is_free_email=self._is_free_email
+        )
+        for fqdn in await self._heuristic_candidates(company):
+            host, dns_status = await self._resolve(fqdn)
+            if host is None:
+                if dns_status is DnsStatus.TEMPORARY_ERROR:
+                    self._log_transient(company.id, fqdn, dns_status=dns_status.value)
+                else:
+                    add_counters(run.counters, {"domain.heuristic_dns_miss": 1})
+                continue
+            candidate = Candidate(fqdn, DomainSource.HEURISTIC, DomainLinkKind.WEBSITE)
+            result = await evaluator.evaluate(company, candidate, host=host)
+            add_counters(run.counters, result.counters)
+            if result.outcome is EvaluationOutcome.TRANSIENT:
+                self._log_transient(company.id, fqdn, fetch_status="TRANSIENT")
+            elif result.status is DomainLinkStatus.CONFIRMED:
+                return
+
+    async def _resolve(self, fqdn: str) -> tuple[str | None, DnsStatus]:
+        """R11: `fqdn`, depois `www.<fqdn>`. Devolve o host que resolve (ou `None`) e o status."""
+        first = await self._deps.dns.resolve_host(fqdn)
+        if first.status is DnsStatus.RESOLVES:
+            return fqdn, first.status
+        second = await self._deps.dns.resolve_host("www." + fqdn)
+        if second.status is DnsStatus.RESOLVES:
+            return "www." + fqdn, second.status
+        temporary = DnsStatus.TEMPORARY_ERROR in (first.status, second.status)
+        return None, DnsStatus.TEMPORARY_ERROR if temporary else second.status
+
+    @staticmethod
+    def _log_transient(
+        company_id: UUID,
+        fqdn: str,
+        *,
+        dns_status: str | None = None,
+        fetch_status: str | None = None,
+    ) -> None:
+        logger.info(
+            "domain.candidate_transient",
+            extra={
+                "company_id": str(company_id),
+                "domain": fqdn,
+                "source": DomainSource.HEURISTIC.value,
+                "dns_status": dns_status,
+                "fetch_status": fetch_status,
+            },
+        )

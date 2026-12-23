@@ -197,7 +197,8 @@ class T3World:
 
 
 @pytest.fixture
-def t3(fakes: Fakes) -> T3World:
+def t3(fakes: Fakes, log_lines: list[str]) -> T3World:
+    # log_lines cedo: o handler do When precisa gravar antes do Then ler.
     return T3World(search=NamedSearch(fakes.search), matcher=SwitchMatcher(fakes.matcher))
 
 

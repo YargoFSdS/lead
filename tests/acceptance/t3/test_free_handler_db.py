@@ -19,14 +19,18 @@ import pytest
 from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import RetryableError
 from app.domain.deps import Deps
 from app.domain.enums import (
     CompanyDomainState,
     ContactOrigin,
     ContactType,
+    DnsStatus,
     DomainLinkKind,
+    DomainLinkStatus,
     DomainSource,
     Eligibility,
+    FetchStatus,
     SharedReason,
     Step,
     StepOutcome,
@@ -275,14 +279,14 @@ def test_fresh_confirmed_link_costs_nothing_and_blocks_inheritance(
     assert first.next_step is Step.CONTACTS
     _state(db_session, run, company, "FREE_EXHAUSTED", 91)  # validade vencida
     fakes.fetcher.calls.clear()
-    before = run(links_of(db_session, company.id, "exato.example"))[0].updated_at
+    before = run(links_of(db_session, _id(company), "exato.example"))[0].updated_at
 
     result = _handle(handlers, run, company)
 
     assert fakes.fetcher.calls == []
     assert result.outcome is StepOutcome.DONE
     assert result.next_step is Step.CONTACTS
-    assert run(links_of(db_session, company.id, "exato.example"))[0].updated_at == before
+    assert run(links_of(db_session, _id(company), "exato.example"))[0].updated_at == before
 
 
 # ---------------------------------------------------------------- R4 e R7
@@ -314,7 +318,7 @@ def test_nothing_found_ends_free_exhausted_and_counts_only_on_done(
     result = _handle(handlers, run, company)
 
     assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.DOMAIN_PAID)
-    assert result.counters == {"domain.free_exhausted": 1}
+    assert result.counters == {"domain.heuristic_dns_miss": 6, "domain.free_exhausted": 1}
     assert _reload(db_session, run, company).domain_state is CompanyDomainState.FREE_EXHAUSTED
     summary = _events(log_lines, "domain.summary")
     assert len(summary) == 1
@@ -334,3 +338,211 @@ def test_review_required_counts_and_goes_to_paid(
 
     assert result.counters.get("domain.review_required") == 1
     assert result.next_step is Step.DOMAIN_PAID
+
+
+# ---------------------------------------------------------------- T3-40: heurística (R10, R11)
+
+HEUR = "empresaexemplo.example"  # primeiro candidato de "Empresa Exemplo Ltda"
+
+
+def _handle_attempt(
+    handlers: dict[Step, Any], run: Run, company: CompanyRow, attempt: int
+) -> StepResult:
+    result = run(_handler(handlers).handle(_ctx(_id(company), attempt)))
+    assert isinstance(result, StepResult)
+    return result
+
+
+def test_heuristic_www_only_resolves_fetches_www_and_links_canonical_fqdn(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    fakes.dns.add_host(f"www.{HEUR}")
+    register_site(fakes.fetcher, f"www.{HEUR}", "com_cnpj_exato")
+
+    result = _handle(handlers, run, company)
+
+    assert result.counters.get("domain.confirmed.heuristic") == 1
+    assert [url for url in fakes.fetcher.calls if url.startswith("https://www.")]
+    links = run(links_of(db_session, company.id, HEUR))
+    assert [link.status for link in links] == [DomainLinkStatus.CONFIRMED]
+    assert run(links_of(db_session, _id(company), f"www.{HEUR}")) == []
+
+
+def test_heuristic_stops_at_first_confirmed(
+    company: CompanyRow, handlers: dict[Step, Any], run: Run, fakes: Fakes
+) -> None:
+    fakes.dns.add_host(HEUR)
+    fakes.dns.add_host("exemplo.example")
+    register_site(fakes.fetcher, HEUR, "com_cnpj_exato")
+
+    _handle(handlers, run, company)
+
+    assert "exemplo.example" not in fakes.dns.host_calls
+    assert "empresaexemplo.test" not in fakes.dns.host_calls
+
+
+def test_heuristic_dns_miss_persists_nothing_and_fetches_no_page(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    result = _handle(handlers, run, company)
+
+    assert result.counters["domain.heuristic_dns_miss"] == 6
+    assert fakes.fetcher.calls == []
+    assert run(links_of(db_session, company.id, HEUR)) == []
+
+
+def test_heuristic_temporary_dns_error_is_not_a_miss_and_logs(
+    company: CompanyRow, handlers: dict[Step, Any], run: Run, fakes: Fakes,
+    log_lines: list[str],
+) -> None:  # fmt: skip
+    for host in (HEUR, f"www.{HEUR}"):
+        fakes.dns.set_host_status(host, DnsStatus.TEMPORARY_ERROR)
+
+    result = _handle(handlers, run, company)
+
+    assert result.counters["domain.heuristic_dns_miss"] == 5
+    events = _events(log_lines, "domain.candidate_transient")
+    assert [(e["domain"], e["dns_status"]) for e in events] == [(HEUR, "TEMPORARY_ERROR")]
+
+
+def test_heuristic_temporary_error_on_one_name_and_miss_on_other_is_transient(
+    company: CompanyRow, handlers: dict[Step, Any], run: Run, fakes: Fakes,
+    log_lines: list[str],
+) -> None:  # fmt: skip
+    fakes.dns.set_host_status(f"www.{HEUR}", DnsStatus.TEMPORARY_ERROR)
+
+    result = _handle(handlers, run, company)
+
+    assert result.counters["domain.heuristic_dns_miss"] == 5
+    assert len(_events(log_lines, "domain.candidate_transient")) == 1
+
+
+def test_heuristic_page_transient_discards_candidate_without_failing(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, log_lines: list[str],
+) -> None:  # fmt: skip
+    fakes.dns.add_host(HEUR)
+    fakes.fetcher.add_status(f"https://{HEUR}/", FetchStatus.TIMEOUT)
+
+    result = _handle_attempt(handlers, run, company, 3)
+
+    assert result.outcome is StepOutcome.DONE
+    assert run(links_of(db_session, company.id, HEUR)) == []
+    assert len(_events(log_lines, "domain.candidate_transient")) == 1
+
+
+def test_skipped_candidates_do_not_count_toward_the_limit(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    domain = run(domains_repo.get_or_create_domain(db_session, HEUR))
+    run(domains_repo.mark_shared(db_session, domain.id, SharedReason.MANUAL, now=TEST_NOW))
+    base = _handler(handlers)
+    settings = base._deps.settings.model_copy(update={"max_heuristic_candidates": 2})
+    handler = DomainFreeHandler(
+        dataclasses.replace(base._deps, settings=settings),
+        blocklist=base._blocklist,
+        is_free_email=base._is_free_email,
+        heuristic_tlds=base._heuristic_tlds,
+    )
+
+    run(handler.handle(_ctx(company.id)))
+
+    assert fakes.dns.host_calls == [
+        "empresaexemplo.test",
+        "www.empresaexemplo.test",
+        "exemplo.example",
+        "www.exemplo.example",
+    ]
+
+
+def test_blocklisted_and_free_email_candidates_are_skipped_without_counting(
+    company: CompanyRow, handlers: dict[Step, Any], run: Run, fakes: Fakes
+) -> None:
+    base = _handler(handlers)
+    handler = DomainFreeHandler(
+        base._deps,
+        blocklist=base._blocklist,
+        is_free_email=lambda fqdn: fqdn.startswith("empresaexemplo."),
+        heuristic_tlds=base._heuristic_tlds,
+    )
+
+    result = run(handler.handle(_ctx(company.id)))
+
+    assert result.counters["domain.heuristic_dns_miss"] == 4
+    assert all(
+        not host.startswith(("empresaexemplo", "www.empresaexemplo"))
+        for host in fakes.dns.host_calls
+    )
+
+
+# ------------------------------------------------ T3-40: falha temporária (R7, D3-2)
+
+
+def _strong_transient(
+    db_session: AsyncSession, run: Run, company: CompanyRow, fakes: Fakes, fqdn: str,
+    retry_after: float | None,
+) -> None:  # fmt: skip
+    _informed(db_session, run, company, fqdn)
+    fakes.fetcher.add_status(
+        f"https://{fqdn}/", FetchStatus.TIMEOUT, retry_after_seconds=retry_after
+    )
+
+
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_strong_transient_raises_domain_transient_with_largest_retry_after(
+    attempt: int, company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession,
+    run: Run, fakes: Fakes,
+) -> None:  # fmt: skip
+    _strong_transient(db_session, run, company, fakes, "a.example", 5.0)
+    _strong_transient(db_session, run, company, fakes, "b.example", 30.0)
+
+    with pytest.raises(RetryableError) as raised:
+        _handle_attempt(handlers, run, company, attempt)
+
+    assert raised.value.code == "DOMAIN_TRANSIENT"
+    assert raised.value.retry_after_seconds == 30.0
+    assert _reload(db_session, run, company).domain_state is CompanyDomainState.PENDING
+
+
+def test_strong_transient_without_retry_after_raises_with_none(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    _strong_transient(db_session, run, company, fakes, "a.example", None)
+
+    with pytest.raises(RetryableError) as raised:
+        _handle_attempt(handlers, run, company, 1)
+
+    assert raised.value.retry_after_seconds is None
+
+
+def test_strong_transient_on_last_attempt_gives_up_and_closes_by_r7(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes, log_lines: list[str],
+) -> None:  # fmt: skip
+    _strong_transient(db_session, run, company, fakes, "a.example", 5.0)
+
+    result = _handle_attempt(handlers, run, company, 3)
+
+    assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.DOMAIN_PAID)
+    assert result.counters["domain.free_exhausted"] == 1
+    assert [e["reason"] for e in _events(log_lines, "domain.unreadable")] == ["TRANSIENT_GAVE_UP"]
+    assert run(links_of(db_session, company.id, "a.example"))[0].status is (
+        DomainLinkStatus.CANDIDATE
+    )
+
+
+def test_strong_transient_with_another_confirmed_never_raises(
+    company: CompanyRow, handlers: dict[Step, Any], db_session: AsyncSession, run: Run,
+    fakes: Fakes,
+) -> None:  # fmt: skip
+    _strong_transient(db_session, run, company, fakes, "a.example", 5.0)
+    _informed(db_session, run, company, "exato.example")
+    register_site(fakes.fetcher, "exato.example", "com_cnpj_exato")
+
+    result = _handle_attempt(handlers, run, company, 1)
+
+    assert (result.outcome, result.next_step) == (StepOutcome.DONE, Step.CONTACTS)
