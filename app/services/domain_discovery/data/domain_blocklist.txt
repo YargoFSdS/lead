@@ -1,0 +1,43 @@
+# agregadores de CNPJ
+cnpj.biz AGGREGATOR
+econodata.com.br AGGREGATOR
+casadosdados.com.br AGGREGATOR
+cnpja.com AGGREGATOR
+consultacnpj.com AGGREGATOR
+empresaqui.com.br AGGREGATOR
+cnpj.info AGGREGATOR
+solutudo.com.br AGGREGATOR
+# redes sociais e mensageria
+facebook.com SOCIAL
+instagram.com SOCIAL
+linkedin.com SOCIAL
+x.com SOCIAL
+twitter.com SOCIAL
+youtube.com SOCIAL
+tiktok.com SOCIAL
+whatsapp.com SOCIAL
+wa.me SOCIAL
+linktr.ee SOCIAL
+# marketplaces
+mercadolivre.com.br MARKETPLACE
+shopee.com.br MARKETPLACE
+olx.com.br MARKETPLACE
+amazon.com.br MARKETPLACE
+magazineluiza.com.br MARKETPLACE
+ifood.com.br MARKETPLACE
+# diretórios e listas
+telelistas.net DIRECTORY
+guiamais.com.br DIRECTORY
+apontador.com.br DIRECTORY
+reclameaqui.com.br DIRECTORY
+jusbrasil.com.br DIRECTORY
+escavador.com DIRECTORY
+# hospedagem compartilhada sob o mesmo domínio registrável
+wixsite.com HOSTING
+blogspot.com HOSTING
+wordpress.com HOSTING
+negocio.site HOSTING
+# outros
+google.com OTHER
+wikipedia.org OTHER
+gov.br OTHER

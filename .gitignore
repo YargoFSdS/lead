@@ -14,3 +14,4 @@ tests/golden/
 *.csv.gz
 data/
 !app/services/contact_extraction/data/
+!app/services/domain_discovery/data/
