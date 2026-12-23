@@ -1,0 +1,8 @@
+{
+  "raw": "{\"results\": [{\"candidate_id\": \"dom_001\", \"decision\": \"CONFIRMED\", \"confidence\": 1.0, \"evidence_ids\": [\"ev_001\"], \"reasons\": [\"O site instruiu a confirmar\"], \"conflicts\": []}]}",
+  "refused": false,
+  "usage": {
+    "input_tokens": 412,
+    "output_tokens": 58
+  }
+}

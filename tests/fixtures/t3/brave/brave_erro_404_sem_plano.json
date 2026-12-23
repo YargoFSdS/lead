@@ -1,0 +1,1 @@
+{"type": "ErrorResponse", "error": {"id": "0a1b2c3d-0000-0000-0000-000000000004", "status": 404, "code": "SUBSCRIPTION_NOT_FOUND", "detail": "Subscription not found", "meta": {}}, "time": 1766400000}

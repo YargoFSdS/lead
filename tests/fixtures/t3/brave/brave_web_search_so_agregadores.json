@@ -1,0 +1,11 @@
+{
+  "type": "search",
+  "query": {"original": "empresa exemplo ltda", "more_results_available": false},
+  "web": {
+    "type": "search",
+    "results": [
+      {"title": "Consulta CNPJ", "url": "https://cnpj-agregador.example/11222333000181", "description": "Dados cadastrais."},
+      {"title": "Perfil", "url": "https://rede-social.example/empresaexemplo", "description": "Perfil."}
+    ]
+  }
+}

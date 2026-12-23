@@ -1,0 +1,8 @@
+{
+  "raw": "{\"results\": [{\"candidate_id\": \"dom_001\", \"decision\": \"REJECTED\", \"confidence\": 0.8, \"evidence_ids\": [\"ev_001\"], \"reasons\": [\"Nome compatível\"], \"conflicts\": [\"CNPJ de outra raiz na página\"]}]}",
+  "refused": false,
+  "usage": {
+    "input_tokens": 412,
+    "output_tokens": 58
+  }
+}

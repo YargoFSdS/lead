@@ -1,0 +1,13 @@
+{
+  "type": "search",
+  "query": {"original": "empresa exemplo", "more_results_available": false},
+  "web": {
+    "type": "search",
+    "results": [
+      {"title": "Sem descricao", "url": "https://sem-descricao.example/"},
+      {"title": "Sem url", "description": "Item sem url."},
+      {"title": "Protocolo ftp", "url": "ftp://arquivos.example/lista", "description": "Nao e http."},
+      {"title": "Completo", "url": "https://completo.example/", "description": "Item completo."}
+    ]
+  }
+}

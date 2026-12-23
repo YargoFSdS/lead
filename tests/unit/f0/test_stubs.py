@@ -23,7 +23,7 @@ from app.core.db import create_engine, create_session_factory
 from app.core.settings import Settings
 from app.core.tariffs import load_tariffs
 from app.domain.deps import Deps
-from app.domain.enums import Step, StepOutcome
+from app.domain.enums import Step
 from app.domain.models import JobOptions, StepContext
 from app.domain.pipeline import DEFAULT_NEXT
 from app.providers.fakes import (
@@ -81,52 +81,8 @@ def _ctx(step: Step) -> StepContext:
     )
 
 
-def _executa(resultado: Any) -> Any:
-    """Executa a corrotina devolvida por um stub async; devolve o resultado de stubs síncronos."""
-    if inspect.isawaitable(resultado):
-        return asyncio.run(resultado)
-    return resultado
-
-
-# (módulo, símbolo, trilha, chamada: (função, deps) -> resultado)
-N_STUBS: list[tuple[str, str, str, Callable[[Callable[..., Any], Deps], Any]]] = [
-    (
-        "app.services.domain_discovery.evaluation",
-        "evaluate_domains",
-        "T3",
-        lambda f, d: f(d, golden=Path("golden.csv")),
-    ),
-    ("app.providers.search.factory", "build_search_provider", "T3", lambda f, d: f(d.settings)),
-    ("app.providers.llm.factory", "build_company_matcher", "T3", lambda f, d: f(d.settings)),
-]
-
-
-@pytest.mark.parametrize(("caminho", "nome", "trilha", "chamada"), N_STUBS)
-def test_stub_nao_implementado_levanta_com_prefixo_da_trilha(
-    caminho: str, nome: str, trilha: str, chamada: Callable[[Callable[..., Any], Deps], Any]
-) -> None:
-    funcao = getattr(_modulo(caminho), nome)
-    with pytest.raises(NotImplementedError, match=rf"^{trilha}: ") as info:
-        _executa(chamada(funcao, _deps()))
-    assert str(info.value) == f"{trilha}: {nome}"
-
-
-# (módulo, etapa, handler esperado)
-PASSAGEM: list[tuple[str, Step]] = [
-    ("app.services.domain_discovery.free_handler", Step.DOMAIN_FREE),
-    ("app.services.domain_discovery.paid_handler", Step.DOMAIN_PAID),
-]
-
-
-@pytest.mark.parametrize(("caminho", "etapa"), PASSAGEM)
-def test_handler_de_passagem_devolve_done_com_proxima_etapa_padrao(
-    caminho: str, etapa: Step
-) -> None:
-    handler = _modulo(caminho).build_handler(_deps())
-    assert handler.step is etapa
-    resultado = asyncio.run(handler.handle(_ctx(etapa)))
-    assert resultado.outcome is StepOutcome.DONE
-    assert resultado.next_step is DEFAULT_NEXT[etapa]
+# N_STUBS saiu: todas as funções que a F0 deixou sem implementar já têm código real
+# (pedidos t2-001 e t3-001).
 
 
 def test_handler_registry_tem_etapa_registry() -> None:
