@@ -2,11 +2,14 @@
 
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from app.core.normalize import is_free_email_domain, normalize_fqdn
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.normalize import is_free_email_domain, normalize_fqdn, registrable_domain
 from app.domain.deps import Deps
 from app.domain.enums import DecidedBy, DomainLinkKind, DomainLinkStatus, DomainSource, FetchStatus
 from app.repositories import company_domains as links_repo
@@ -22,7 +25,12 @@ from app.services.domain_discovery.constants import (
     RULE_VERSION,
     STRONG_SOURCES,
 )
-from app.services.domain_discovery.decision import EvidenceSummary, RuleDecision, decide
+from app.services.domain_discovery.decision import (
+    EvidenceSummary,
+    RuleDecision,
+    decide,
+    overrides_llm_confirmation,
+)
 from app.services.domain_discovery.evidence import (
     PageFindings,
     build_evidence,
@@ -45,6 +53,10 @@ from app.services.domain_discovery.pages import (
     plain_text,
     read_home,
     read_secondary,
+)
+from app.services.domain_discovery.shared_domains import (
+    apply_registry_root_count,
+    apply_root_threshold,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,7 +124,11 @@ class CandidateEvaluator:
             allow_http_retry=candidate.source in STRONG_SOURCES,
         )
         if home.status is ReadStatus.READ:
-            return await self._decide(company, candidate, fqdn, (candidate.kind, *also_kinds), home)
+            kinds = (candidate.kind, *also_kinds)
+            target = _redirect_target(fqdn, home.final_url)
+            if target is None:
+                return await self._decide(company, candidate, fqdn, kinds, home)
+            return await self._redirected(company, candidate, fqdn, target, kinds, home)
         if home.status is ReadStatus.TRANSIENT:
             return EvaluationResult(
                 EvaluationOutcome.TRANSIENT,
@@ -164,17 +180,33 @@ class CandidateEvaluator:
         fqdn: str,
         kinds: tuple[DomainLinkKind, ...],
         home: HomeRead,
+        *,
+        redirected_from: str | None = None,
     ) -> EvaluationResult:
         pages = await self._read_pages(company, home)
         keys = name_keys(company.trade_name, company.legal_name or "")
         findings = _findings(company, fqdn, pages, keys)
         summary = _summary(company, findings, keys)
         now = self._deps.clock.now()
+        threshold = self._deps.settings.shared_domain_root_threshold
+        kept: list[DomainLinkKind] = []
+        newly_shared = False
         async with self._deps.session_factory() as session, session.begin():
             domain = await domains_repo.get_or_create_domain(session, fqdn)
-            verdict = decide(
-                summary, candidate.source, block_category=None, shared=domain.is_shared
-            )
+            shared = domain.is_shared
+            if candidate.source is DomainSource.REGISTRY_EMAIL and redirected_from is None:
+                registry = await queries.registry_view(session, company.cnpj)  # R26
+                shared = (
+                    await apply_registry_root_count(
+                        session, domain.id, registry, threshold=threshold, now=now
+                    )
+                    or shared
+                )
+            verdict = decide(summary, candidate.source, block_category=None, shared=shared)
+            if redirected_from is not None:  # R13
+                verdict = replace(
+                    verdict, reasons=(*verdict.reasons, f"REDIRECTED_FROM:{redirected_from}")
+                )
             if verdict.status is DomainLinkStatus.CONFIRMED and DomainLinkKind.WEBSITE not in kinds:
                 kinds = (*kinds, DomainLinkKind.WEBSITE)  # R2: vínculo espelho de EMAIL
             link_ids = {
@@ -203,6 +235,9 @@ class CandidateEvaluator:
             applied: list[bool] = []
             for kind, link_id in link_ids.items():
                 await links_repo.attach_evidence(session, link_id, evidence_ids)
+                if await _keeps_llm_confirmation(session, company, domain.id, kind, verdict):
+                    kept.append(kind)  # R55: nada de decide_link
+                    continue
                 applied.append(
                     await links_repo.decide_link(
                         session,
@@ -210,7 +245,30 @@ class CandidateEvaluator:
                         now=now,
                     )
                 )
+            if verdict.status is DomainLinkStatus.CONFIRMED and any(applied):
+                newly_shared = await apply_root_threshold(  # R27
+                    session, domain.id, threshold=threshold, now=now
+                )
+            if redirected_from is not None:
+                await self._reject_original(session, company, redirected_from, fqdn, kinds, now)
+        for _ in kept:
+            logger.info(
+                "domain.decision_kept",
+                extra={
+                    "company_id": str(company.id),
+                    "domain_id": str(domain.id),
+                    "domain": fqdn,
+                    "reason": "LLM_CONFIRMATION_KEPT",
+                },
+            )
         if not any(applied):
+            if kept:
+                return EvaluationResult(
+                    EvaluationOutcome.DISCARDED,
+                    DomainLinkStatus.CONFIRMED,
+                    ("LLM_CONFIRMATION_KEPT",),
+                    {},
+                )
             logger.info(
                 "domain.decision_kept",
                 extra={
@@ -238,9 +296,115 @@ class CandidateEvaluator:
         counters: dict[str, int] = {}
         if verdict.status is DomainLinkStatus.CONFIRMED:
             counters[f"domain.confirmed.{candidate.source.value.lower()}"] = 1
+        if newly_shared:
+            counters["domain.shared"] = 1
         return EvaluationResult(
             EvaluationOutcome.DECIDED, verdict.status, verdict.reasons, counters
         )
+
+    async def _redirected(
+        self,
+        company: CompanyRow,
+        candidate: Candidate,
+        fqdn: str,
+        target: str,
+        kinds: tuple[DomainLinkKind, ...],
+        home: HomeRead,
+    ) -> EvaluationResult:
+        """R13: a home do candidato levou a outro domínio registrável."""
+        if self._is_free_email(target) or self._blocklist.category_of(target) is not None:
+            return await self._redirect_blocked(company.id, candidate, fqdn, kinds)
+        if await self._human_decided(company.id, target, candidate.kind):  # R5 no destino
+            return EvaluationResult(EvaluationOutcome.DISCARDED, None, (), {})
+        destination = Candidate(fqdn=target, source=candidate.source, kind=candidate.kind)
+        return await self._decide(company, destination, target, kinds, home, redirected_from=fqdn)
+
+    async def _redirect_blocked(
+        self,
+        company_id: UUID,
+        candidate: Candidate,
+        fqdn: str,
+        kinds: tuple[DomainLinkKind, ...],
+    ) -> EvaluationResult:
+        reasons = ("REDIRECT_BLOCKLISTED",)
+        counters = {"domain.blocklisted": 1}
+        now = self._deps.clock.now()
+        async with self._deps.session_factory() as session, session.begin():
+            domain = await domains_repo.get_or_create_domain(session, fqdn)
+            applied: list[bool] = []
+            for kind in kinds:
+                await links_repo.propose_link(
+                    session,
+                    LinkProposal(
+                        company_id=company_id,
+                        domain_id=domain.id,
+                        kind=kind,
+                        source=candidate.source,
+                    ),
+                    now=now,
+                )
+                applied.append(
+                    await links_repo.decide_link(
+                        session,
+                        LinkDecision(
+                            company_id=company_id,
+                            domain_id=domain.id,
+                            kind=kind,
+                            source=candidate.source,
+                            status=DomainLinkStatus.REJECTED,
+                            decided_by=DecidedBy.RULE,
+                            inherited=False,
+                            rule_version=RULE_VERSION,
+                            confidence=0.0,
+                            reasons=reasons,
+                        ),
+                        now=now,
+                    )
+                )
+        if not all(applied):
+            logger.info(
+                "domain.decision_kept",
+                extra={
+                    "company_id": str(company_id),
+                    "domain": fqdn,
+                    "reason": "REDIRECT_BLOCKLISTED",
+                },
+            )
+            return EvaluationResult(EvaluationOutcome.DISCARDED, None, (), counters)
+        return EvaluationResult(
+            EvaluationOutcome.DECIDED, DomainLinkStatus.REJECTED, reasons, counters
+        )
+
+    async def _reject_original(
+        self,
+        session: AsyncSession,
+        company: CompanyRow,
+        original: str,
+        target: str,
+        kinds: tuple[DomainLinkKind, ...],
+        now: datetime,
+    ) -> None:
+        """R13: o `CANDIDATE` que ficou no domínio original vira `REJECTED`."""
+        for kind in kinds:
+            view = await queries.link_view(session, company.id, original, kind)
+            if view is None or view.status is not DomainLinkStatus.CANDIDATE:
+                continue
+            await links_repo.decide_link(
+                session,
+                LinkDecision(
+                    company_id=company.id,
+                    domain_id=view.domain_id,
+                    kind=kind,
+                    source=view.source,
+                    status=DomainLinkStatus.REJECTED,
+                    decided_by=DecidedBy.RULE,
+                    inherited=False,
+                    rule_version=RULE_VERSION,
+                    confidence=0.0,
+                    reasons=(f"REDIRECTED_TO:{target}",),
+                ),
+                now=now,
+            )
 
     async def _read_pages(self, company: CompanyRow, home: HomeRead) -> list[IdentityPage]:
         if home.page is None:  # pragma: no cover - READ sempre traz a página
@@ -377,6 +541,33 @@ class CandidateEvaluator:
 
 
 _NO_READABLE = "NO_READABLE_PAGE"
+
+
+def _redirect_target(fqdn: str, final_url: str | None) -> str | None:
+    """FQDN de destino quando o domínio registrável mudou; `None` se não houve redirecionamento."""
+    if final_url is None:
+        return None
+    target = normalize_fqdn(final_url)
+    if target is None or registrable_domain(target) == registrable_domain(fqdn):
+        return None
+    return target
+
+
+async def _keeps_llm_confirmation(
+    session: AsyncSession,
+    company: CompanyRow,
+    domain_id: UUID,
+    kind: DomainLinkKind,
+    verdict: RuleDecision,
+) -> bool:
+    """R55: confirmação do LLM só cai com fato novo (`overrides_llm_confirmation`)."""
+    current = await links_repo.get_link(session, company.id, domain_id, kind)
+    if current is None:
+        return False
+    confirmed_by_llm = (
+        current.status is DomainLinkStatus.CONFIRMED and current.decided_by is DecidedBy.LLM
+    )
+    return confirmed_by_llm and not overrides_llm_confirmation(verdict)
 
 
 def _has_company_cnpj(company: CompanyRow, text: PageText) -> bool:

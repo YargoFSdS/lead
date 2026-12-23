@@ -15,24 +15,31 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.normalize import cnpj_is_head
 from app.domain.enums import (
     DecidedBy,
     DomainLinkKind,
     DomainLinkStatus,
     DomainSource,
+    EmailDomainKind,
     EvidenceKind,
     FetchStatus,
+    RegistryStatus,
+    SharedReason,
 )
 from app.repositories import company_domains as links_repo
 from app.repositories import domains as domains_repo
 from app.repositories import evidence as evidence_repo
+from app.repositories import registry as registry_repo
 from app.repositories.models import CompanyDomainRow, CompanyRow, DomainRow
+from app.repositories.types import LinkDecision, LinkProposal, RegistryRecordUpsert
 from app.services.domain_discovery.candidates import Candidate
 from app.services.domain_discovery.constants import RULE_VERSION
 from app.services.domain_discovery.evaluator import CandidateEvaluator, EvaluationOutcome
 from tests.conftest import TEST_NOW, Fakes
-from tests.fixtures.t3.banco import all_text, evidence_of_link, links_of
-from tests.fixtures.t3.sites import register_site
+from tests.fixtures.cnpj import CnpjFactory
+from tests.fixtures.t3.banco import all_text, domain_row, evidence_of_link, links_of
+from tests.fixtures.t3.sites import SITES_DIR, register_site
 
 Run = Callable[..., Any]
 MakeCompany = Callable[..., CompanyRow]
@@ -635,3 +642,432 @@ def test_writes_happen_in_one_transaction_in_the_fixed_order(
         "decide_link",
     ]
     assert len(sessions) == 1
+
+
+# ---------------------------------------------------------------- T3-37: R13, R26, R27, R55
+
+
+def _redirect_to_site(fakes: Fakes, origin: str, destination: str, fixture: str) -> None:
+    """A home de `origin` devolve a home de `fixture` com `final_url` em `destination`."""
+    html = (SITES_DIR / fixture / "home.html").read_text(encoding="utf-8")
+    fakes.fetcher.add_html(
+        f"https://{origin}/",
+        html.replace("{{host}}", destination),
+        final_url=f"https://{destination}/",
+    )
+    register_site(fakes.fetcher, destination, fixture)
+
+
+async def _propose(
+    session: AsyncSession,
+    company: CompanyRow,
+    fqdn: str,
+    source: DomainSource = DomainSource.INFORMED,
+    kind: DomainLinkKind = DomainLinkKind.WEBSITE,
+) -> uuid.UUID:
+    domain = await domains_repo.get_or_create_domain(session, fqdn)
+    return await links_repo.propose_link(
+        session,
+        LinkProposal(company_id=company.id, domain_id=domain.id, kind=kind, source=source),
+        now=TEST_NOW,
+    )
+
+
+async def _decide_as(
+    session: AsyncSession,
+    company: CompanyRow,
+    fqdn: str,
+    status: DomainLinkStatus,
+    decided_by: DecidedBy,
+    reasons: tuple[str, ...],
+) -> None:
+    domain = await domains_repo.get_or_create_domain(session, fqdn)
+    await _propose(session, company, fqdn)
+    applied = await links_repo.decide_link(
+        session,
+        LinkDecision(
+            company_id=company.id,
+            domain_id=domain.id,
+            kind=DomainLinkKind.WEBSITE,
+            source=DomainSource.INFORMED,
+            status=status,
+            decided_by=decided_by,
+            inherited=False,
+            rule_version=RULE_VERSION,
+            confidence=0.9,
+            reasons=reasons,
+        ),
+        now=TEST_NOW,
+    )
+    assert applied
+
+
+def test_redirect_to_blocklist_rejects_original_and_never_reads_destination(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    company_id = named.id
+    fakes.fetcher.add_html(
+        "https://origem.example/", "<html></html>", final_url="https://rede-social.example/x"
+    )
+
+    result = run(evaluator.evaluate(named, _candidate("origem.example", DomainSource.HEURISTIC)))
+
+    assert result.outcome is EvaluationOutcome.DECIDED
+    assert result.status is DomainLinkStatus.REJECTED
+    assert result.reasons == ("REDIRECT_BLOCKLISTED",)
+    assert fakes.fetcher.calls == ["https://origem.example/"]
+    link = run(links_of(db_session, company_id, "origem.example"))[0]
+    assert (link.status, link.decided_by) == (DomainLinkStatus.REJECTED, DecidedBy.RULE)
+    assert "REDIRECT_BLOCKLISTED" in link.reasons
+    assert run(links_of(db_session, company_id, "rede-social.example")) == []
+
+
+def test_redirect_to_free_email_provider_is_rejected(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    fakes.fetcher.add_html(
+        "https://origem.example/", "<html></html>", final_url="https://correio-gratis.example/"
+    )
+
+    result = run(evaluator.evaluate(named, _candidate("origem.example")))
+
+    assert result.reasons == ("REDIRECT_BLOCKLISTED",)
+    assert run(links_of(db_session, named.id, "correio-gratis.example")) == []
+
+
+def test_redirect_to_other_domain_links_the_destination_with_redirected_from(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    company_id = named.id
+    _redirect_to_site(fakes, "origem.example", "destino.example", "com_cnpj_exato")
+
+    result = run(evaluator.evaluate(named, _candidate("origem.example", DomainSource.HEURISTIC)))
+
+    assert result.status is DomainLinkStatus.CONFIRMED
+    link = run(links_of(db_session, company_id, "destino.example"))[0]
+    assert link.source is DomainSource.HEURISTIC
+    assert link.kind is DomainLinkKind.WEBSITE
+    assert link.status is DomainLinkStatus.CONFIRMED
+    assert list(link.reasons) == ["CNPJ_EXACT", "REDIRECTED_FROM:origem.example"]
+    assert run(evidence_of_link(db_session, link.id))
+    assert run(links_of(db_session, company_id, "origem.example")) == []
+
+
+def test_redirect_to_subdomain_of_same_registrable_domain_is_not_a_redirect(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    company_id = named.id
+    _redirect_to_site(fakes, "mesmo.example", "loja.mesmo.example", "com_cnpj_exato")
+
+    run(evaluator.evaluate(named, _candidate("mesmo.example")))
+
+    reasons = list(run(links_of(db_session, company_id, "mesmo.example"))[0].reasons)
+    assert reasons == ["CNPJ_EXACT"]
+    assert run(links_of(db_session, company_id, "loja.mesmo.example")) == []
+
+
+def test_redirect_rejects_the_candidate_link_left_on_the_original_domain(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    company_id = named.id
+    run(_propose(db_session, named, "origem.example", DomainSource.INFORMED))
+    _redirect_to_site(fakes, "origem.example", "destino.example", "com_cnpj_exato")
+
+    run(evaluator.evaluate(named, _candidate("origem.example", DomainSource.INFORMED)))
+
+    original = run(links_of(db_session, company_id, "origem.example"))[0]
+    assert (original.status, original.decided_by) == (DomainLinkStatus.REJECTED, DecidedBy.RULE)
+    assert list(original.reasons) == ["REDIRECTED_TO:destino.example"]
+    assert float(original.confidence or 0) == 0.0
+    destination = run(links_of(db_session, company_id, "destino.example"))[0]
+    assert destination.status is DomainLinkStatus.CONFIRMED
+
+
+def test_redirect_to_shared_destination_goes_to_review(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    shared = run(domains_repo.get_or_create_domain(db_session, "destino.example"))
+    run(domains_repo.mark_shared(db_session, shared.id, SharedReason.MANUAL, now=TEST_NOW))
+    _redirect_to_site(fakes, "origem.example", "destino.example", "com_cnpj_exato")
+
+    result = run(evaluator.evaluate(named, _candidate("origem.example")))
+
+    assert result.status is DomainLinkStatus.REVIEW_REQUIRED
+    link = run(links_of(db_session, named.id, "destino.example"))[0]
+    assert link.status is DomainLinkStatus.REVIEW_REQUIRED
+    assert "DOMAIN_SHARED" in link.reasons
+
+
+def test_sixth_root_marks_domain_shared_counts_it_and_demotes_all_six(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    make_company: MakeCompany,
+    cnpj_factory: CnpjFactory,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    for index in range(5):
+        other = make_company(name=f"Outra {index}", cnpj=cnpj_factory.numeric())
+        run(
+            _decide_as(
+                db_session,
+                other,
+                "plataforma.example",
+                DomainLinkStatus.CONFIRMED,
+                DecidedBy.RULE,
+                ("CNPJ_EXACT",),
+            )
+        )
+    _site(fakes, "plataforma.example", "com_cnpj_exato")
+
+    result = run(evaluator.evaluate(named, _candidate("plataforma.example")))
+
+    assert result.counters["domain.shared"] == 1
+    domain = run(domain_row(db_session, "plataforma.example"))
+    assert domain is not None
+    assert domain.is_shared
+    assert domain.shared_reason is SharedReason.LINK_ROOT_COUNT
+    statuses = {
+        link.status
+        for link in run(
+            db_session.scalars(
+                select(CompanyDomainRow)
+                .where(CompanyDomainRow.domain_id == domain.id)
+                .execution_options(populate_existing=True)
+            )
+        )
+    }
+    assert statuses == {DomainLinkStatus.REVIEW_REQUIRED}
+
+
+def test_exactly_at_threshold_does_not_mark_shared(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    make_company: MakeCompany,
+    cnpj_factory: CnpjFactory,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    for index in range(4):
+        other = make_company(name=f"Outra {index}", cnpj=cnpj_factory.numeric())
+        run(
+            _decide_as(
+                db_session,
+                other,
+                "limite.example",
+                DomainLinkStatus.CONFIRMED,
+                DecidedBy.RULE,
+                ("CNPJ_EXACT",),
+            )
+        )
+    _site(fakes, "limite.example", "com_cnpj_exato")
+
+    result = run(evaluator.evaluate(named, _candidate("limite.example")))
+
+    assert "domain.shared" not in result.counters
+    domain = run(domain_row(db_session, "limite.example"))
+    assert domain is not None
+    assert not domain.is_shared
+
+
+def _registry_row(
+    run: Run, db_session: AsyncSession, company: CompanyRow, fqdn: str, roots: int | None
+) -> None:
+    record = RegistryRecordUpsert(
+        cnpj=company.cnpj,
+        status=RegistryStatus.ACTIVE,
+        status_date=None,
+        is_head=cnpj_is_head(company.cnpj),
+        legal_nature_code=None,
+        cnae_main=None,
+        email_domain=fqdn,
+        email_domain_kind=EmailDomainKind.CORPORATE,
+        snapshot="2026-11",
+    )
+    run(registry_repo.bulk_upsert_registry_records(db_session, [record], now=TEST_NOW))
+    if roots is not None:
+        run(
+            registry_repo.set_email_domain_stats(
+                db_session, email_domain=fqdn, root_count=roots, kind=EmailDomainKind.CORPORATE
+            )
+        )
+
+
+def test_registry_root_count_above_threshold_marks_shared_before_evaluating(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _registry_row(run, db_session, named, "contab.example", 6)
+    _site(fakes, "contab.example", "com_cnpj_exato")
+    candidate = _candidate("contab.example", DomainSource.REGISTRY_EMAIL, DomainLinkKind.EMAIL)
+
+    result = run(evaluator.evaluate(named, candidate))
+
+    assert result.status is DomainLinkStatus.REVIEW_REQUIRED
+    assert "DOMAIN_SHARED" in result.reasons
+    assert "domain.shared" not in result.counters  # REGISTRY_ROOT_COUNT não soma (R27)
+    domain = run(domain_row(db_session, "contab.example"))
+    assert domain is not None
+    assert domain.shared_reason is SharedReason.REGISTRY_ROOT_COUNT
+
+
+def test_registry_root_count_null_or_missing_is_not_shared(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    _registry_row(run, db_session, named, "nulo.example", None)
+    _site(fakes, "nulo.example", "com_cnpj_exato")
+    _site(fakes, "semlinha.example", "com_cnpj_exato")
+
+    first = run(
+        evaluator.evaluate(
+            named,
+            _candidate("nulo.example", DomainSource.REGISTRY_EMAIL, DomainLinkKind.EMAIL),
+        )
+    )
+    second = run(
+        evaluator.evaluate(
+            named,
+            _candidate("semlinha.example", DomainSource.REGISTRY_EMAIL, DomainLinkKind.EMAIL),
+        )
+    )
+
+    assert first.status is DomainLinkStatus.CONFIRMED
+    assert second.status is DomainLinkStatus.CONFIRMED
+
+
+async def _confirm_by_llm(session: AsyncSession, company: CompanyRow, fqdn: str) -> uuid.UUID:
+    link_id = await _propose(session, company, fqdn)
+    await _decide_as(  # zona cinzenta da regra: único ponto de onde o LLM confirma
+        session,
+        company,
+        fqdn,
+        DomainLinkStatus.REVIEW_REQUIRED,
+        DecidedBy.RULE,
+        ("NAME_COMPATIBLE", "WEAK_ORIGIN"),
+    )
+    await _decide_as(
+        session,
+        company,
+        fqdn,
+        DomainLinkStatus.CONFIRMED,
+        DecidedBy.LLM,
+        ("LLM_CONFIRMED",),
+    )
+    return link_id
+
+
+def test_llm_confirmation_is_kept_on_gray_zone_and_new_evidence_is_linked(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+    log_lines: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link_id = run(_confirm_by_llm(db_session, named, "nome.example"))
+    _site(fakes, "nome.example", "so_nome")
+    calls: list[int] = []
+    original = links_repo.decide_link
+
+    async def spy(*args: Any, **kwargs: Any) -> bool:
+        calls.append(1)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(links_repo, "decide_link", spy)
+
+    result = run(evaluator.evaluate(named, _candidate("nome.example", DomainSource.HEURISTIC)))
+
+    assert calls == []
+    assert result.outcome is EvaluationOutcome.DISCARDED
+    assert result.status is DomainLinkStatus.CONFIRMED
+    assert result.reasons == ("LLM_CONFIRMATION_KEPT",)
+    link = run(links_of(db_session, named.id, "nome.example"))[0]
+    assert (link.status, link.decided_by) == (DomainLinkStatus.CONFIRMED, DecidedBy.LLM)
+    assert "LLM_CONFIRMATION_KEPT" not in link.reasons
+    assert run(evidence_of_link(db_session, link_id))
+    kept = _events(log_lines, "domain.decision_kept")
+    assert [event["reason"] for event in kept] == ["LLM_CONFIRMATION_KEPT"]
+
+
+def test_rule_wins_over_llm_confirmation_and_attaches_before_deciding(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run(_confirm_by_llm(db_session, named, "outra.example"))
+    _site(fakes, "outra.example", "com_cnpj_outra_raiz")
+    order: list[str] = []
+
+    def spy(name: str) -> None:
+        original = getattr(links_repo, name)
+
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            order.append(name)
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(links_repo, name, wrapper)
+
+    spy("attach_evidence")
+    spy("decide_link")
+
+    result = run(evaluator.evaluate(named, _candidate("outra.example", DomainSource.HEURISTIC)))
+
+    assert order == ["attach_evidence", "decide_link"]
+    assert result.status is DomainLinkStatus.REJECTED
+    link = run(links_of(db_session, named.id, "outra.example"))[0]
+    assert (link.status, link.decided_by) == (DomainLinkStatus.REJECTED, DecidedBy.RULE)
+
+
+def test_no_compatible_evidence_does_not_override_llm_confirmation(
+    evaluator: CandidateEvaluator,
+    named: CompanyRow,
+    db_session: AsyncSession,
+    run: Run,
+    fakes: Fakes,
+) -> None:
+    run(_confirm_by_llm(db_session, named, "estac.example"))
+    _site(fakes, "estac.example", "estacionado")
+
+    result = run(evaluator.evaluate(named, _candidate("estac.example", DomainSource.HEURISTIC)))
+
+    assert result.outcome is EvaluationOutcome.DISCARDED
+    assert result.status is DomainLinkStatus.CONFIRMED
+    link = run(links_of(db_session, named.id, "estac.example"))[0]
+    assert (link.status, link.decided_by) == (DomainLinkStatus.CONFIRMED, DecidedBy.LLM)
