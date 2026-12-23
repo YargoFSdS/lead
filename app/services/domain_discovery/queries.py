@@ -28,6 +28,8 @@ from app.repositories.models import (
 from app.services.domain_discovery.constants import STRONG_SOURCES
 from app.services.domain_discovery.views import EvidenceView, LinkView, RegistryView
 
+_INHERITED_REASON = "INHERITED_FROM_ROOT"
+
 
 def _link_view(link: CompanyDomainRow, domain: DomainRow) -> LinkView:
     return LinkView(
@@ -146,6 +148,27 @@ async def root_confirmed_links(
             CompanyRow.cnpj_root == cnpj_root,
             CompanyDomainRow.company_id != exclude_company_id,
             CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
+            # R4: só vínculo original serve de origem; herdado não reherda (sem eco). `inherited`
+            # sozinho não basta: a R20 (CNPJ_SAME_ROOT, lido na página) também o grava `true`.
+            CompanyDomainRow.source != DomainSource.GROUP,
+            ~CompanyDomainRow.reasons.contains([_INHERITED_REASON]),
+        )
+        .order_by(DomainRow.fqdn, CompanyDomainRow.created_at)
+    )
+    rows = (await session.execute(stmt)).all()
+    return [_link_view(link, domain) for link, domain in rows]
+
+
+async def inherited_group_links(session: AsyncSession, company_id: UUID) -> list[LinkView]:
+    """Vínculos `CONFIRMED` desta empresa vindos de herança (motivo `INHERITED_FROM_ROOT`)."""
+    stmt = (
+        select(CompanyDomainRow, DomainRow)
+        .join(DomainRow, DomainRow.id == CompanyDomainRow.domain_id)
+        .where(
+            CompanyDomainRow.company_id == company_id,
+            CompanyDomainRow.status == DomainLinkStatus.CONFIRMED,
+            CompanyDomainRow.reasons.contains([_INHERITED_REASON]),
+            CompanyDomainRow.decided_by == DecidedBy.RULE,
         )
         .order_by(DomainRow.fqdn, CompanyDomainRow.created_at)
     )

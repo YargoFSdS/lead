@@ -134,7 +134,11 @@ class DomainPaidHandler:
         deps = self._deps
         async with deps.session_factory() as session, session.begin():
             inherited = await inherit_from_root(
-                session, company, blocklist=self._blocklist, now=deps.clock.now()
+                session,
+                company,
+                blocklist=self._blocklist,
+                now=deps.clock.now(),
+                ttl_days=deps.settings.domain_ttl_days,
             )
         add_counters(counters, {"domain.confirmed.group": inherited})
         return inherited

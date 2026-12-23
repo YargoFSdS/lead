@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -136,22 +137,82 @@ def precheck(
     return "EVALUATE"
 
 
+async def _revoke_lost_origins(
+    session: AsyncSession,
+    company: CompanyRow,
+    origins: set[tuple[UUID, DomainLinkKind]],
+    *,
+    now: datetime,
+) -> None:
+    """R4: herança sem origem original vira `REVIEW_REQUIRED` (`INHERITANCE_REVOKED`).
+
+    `decide_link` não grava `CANDIDATE`; `rule_version` fica no valor "não definido", então o
+    vínculo não é fresco e a avaliação própria roda de novo (`is_decision_fresh`).
+    """
+    for link in await queries.inherited_group_links(session, company.id):
+        if (link.domain_id, link.kind) in origins:
+            continue
+        applied = await company_domains_repo.decide_link(
+            session,
+            LinkDecision(
+                company_id=company.id,
+                domain_id=link.domain_id,
+                kind=link.kind,
+                source=DomainSource.GROUP,
+                status=DomainLinkStatus.REVIEW_REQUIRED,
+                decided_by=DecidedBy.RULE,
+                inherited=False,
+                reasons=("INHERITANCE_REVOKED",),
+            ),
+            now=now,
+        )
+        if applied:
+            logger.info(
+                "domain.inheritance_revoked",
+                extra={
+                    "company_id": str(company.id),
+                    "domain_id": str(link.domain_id),
+                    "fqdn": link.fqdn,
+                },
+            )
+
+
 async def inherit_from_root(
-    session: AsyncSession, company: CompanyRow, *, blocklist: Blocklist, now: datetime
+    session: AsyncSession,
+    company: CompanyRow,
+    *,
+    blocklist: Blocklist,
+    now: datetime,
+    ttl_days: int = 90,
+    grant: bool = True,
 ) -> int:
     """Herda por raiz os domínios confirmados de outras empresas do mesmo `cnpj_root` (R4, D3-1).
 
-    Sem evidência ligada (`attach_evidence` não é chamado). Devolve quantos vínculos ficaram
-    herdados agora; rodar de novo não conta o que já estava herdado.
+    Só vínculo original (não herdado) serve de origem; decisão própria fresca (REJECTED ou
+    REVIEW_REQUIRED) nunca é sobrescrita; herança sem origem é revogada. Com
+    `grant=False` só revoga. Sem evidência ligada (`attach_evidence` não é chamado). Devolve
+    quantos vínculos ficaram herdados agora; rodar de novo não conta o que já estava herdado.
     """
     links = await queries.root_confirmed_links(
         session, company.cnpj_root, exclude_company_id=company.id
     )
+    eligible = [
+        link
+        for link in links
+        if not link.domain_is_shared and blocklist.category_of(link.fqdn) is None
+    ]
+    await _revoke_lost_origins(
+        session, company, {(link.domain_id, link.kind) for link in eligible}, now=now
+    )
     inherited = 0
-    for link in links:
-        if link.domain_is_shared or blocklist.category_of(link.fqdn) is not None:
-            continue
+    for link in eligible if grant else ():
         before = await company_domains_repo.get_link(session, company.id, link.domain_id, link.kind)
+        if (
+            before is not None
+            and before.status in (DomainLinkStatus.REJECTED, DomainLinkStatus.REVIEW_REQUIRED)
+            and is_decision_fresh(before, now=now, rule_version=RULE_VERSION, ttl_days=ttl_days)
+        ):
+            continue
         already = (
             before is not None
             and before.inherited

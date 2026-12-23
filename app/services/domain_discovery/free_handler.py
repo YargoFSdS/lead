@@ -98,9 +98,10 @@ class DomainFreeHandler:
             return skip
         run = _Run(company=company, attempt=ctx.attempt, budget=budget)
         known_count = await self._evaluate_known(run)
+        await self._inherit(run, grant=False)  # R4: desfaz herança sem origem original
         inherited = 0
         if not await self._has_confirmed(company.id):
-            inherited = await self._inherit(run)  # R2, passo 2
+            inherited = await self._inherit(run, grant=True)  # R2, passo 2
         if not run.gave_up and not await self._has_confirmed(company.id):
             await self._run_heuristic(run)  # R2, passo 3 (T3-40)
         await self._settle_transient(run)  # R7, tabela "Falha temporária"
@@ -183,11 +184,16 @@ class DomainFreeHandler:
             confirmed, _ = await queries.link_status_summary(session, company_id)
         return confirmed
 
-    async def _inherit(self, run: _Run) -> int:
+    async def _inherit(self, run: _Run, *, grant: bool) -> int:
         deps = self._deps
         async with deps.session_factory() as session, session.begin():
             inherited = await inherit_from_root(
-                session, run.company, blocklist=self._blocklist, now=deps.clock.now()
+                session,
+                run.company,
+                blocklist=self._blocklist,
+                now=deps.clock.now(),
+                ttl_days=deps.settings.domain_ttl_days,
+                grant=grant,
             )
         add_counters(run.counters, {"domain.confirmed.group": inherited})
         return inherited
